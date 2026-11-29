@@ -353,6 +353,9 @@ impl AndroidRuntime {
                     }
                 };
                 for soname in init_order {
+                    if failed_or_blocked.contains(&soname) {
+                        continue;
+                    }
                     let failed_dependency = self.native_linker.modules.get(&soname)
                         .and_then(|module| module.needed_libraries.iter()
                             .find(|dependency| failed_or_blocked.contains(*dependency)))
