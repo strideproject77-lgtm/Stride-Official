@@ -547,23 +547,27 @@ impl NativeGuestProcess {
         Ok(reports)
     }
 
-    /// Create guest-side JavaVM/JNIEnv storage inside the shared process stack.
-    /// The function table remains a guarded compatibility stub table; full
-    /// guest-callable JNI callback marshalling is a separate capability gate.
+    /// Create guest-side JavaVM/JNIEnv pointer structures in the shared process stack.
+    ///
+    /// The JNI function tables are deliberately initialized to null entries until
+    /// real per-slot guest-callable callbacks and JNI reference marshalling exist.
+    /// Pointing every slot at an arbitrary ELF entrypoint is not a safe stub: a
+    /// guest call could execute unrelated instructions with a fabricated ABI.
+    /// This setup therefore provides pointer layout only, not a functional JNI API.
     pub fn setup_guest_jni_environment(&mut self) -> Result<(u64, u64), NativeExecutionError> {
+        const VM_TABLE_ENTRIES: u64 = 10;
+        const ENV_TABLE_ENTRIES: u64 = 250;
         let vm_struct = self.stack_base.checked_add(0x100).ok_or(NativeExecutionError::EntryAddressOverflow)?;
         let vm_table = self.stack_base.checked_add(0x110).ok_or(NativeExecutionError::EntryAddressOverflow)?;
         let env_struct = self.stack_base.checked_add(0x200).ok_or(NativeExecutionError::EntryAddressOverflow)?;
         let env_table = self.stack_base.checked_add(0x210).ok_or(NativeExecutionError::EntryAddressOverflow)?;
-        let stub = self.executable_ranges.first().map(|range| range.0)
-            .ok_or(NativeExecutionError::MissingExecutableEntry)?;
         self.memory.write_u64(vm_struct, vm_table).map_err(NativeExecutionError::GuestMemory)?;
-        for index in 0..10u64 {
-            self.memory.write_u64(vm_table + index * 8, stub).map_err(NativeExecutionError::GuestMemory)?;
+        for index in 0..VM_TABLE_ENTRIES {
+            self.memory.write_u64(vm_table + index * 8, 0).map_err(NativeExecutionError::GuestMemory)?;
         }
         self.memory.write_u64(env_struct, env_table).map_err(NativeExecutionError::GuestMemory)?;
-        for index in 0..250u64 {
-            self.memory.write_u64(env_table + index * 8, stub).map_err(NativeExecutionError::GuestMemory)?;
+        for index in 0..ENV_TABLE_ENTRIES {
+            self.memory.write_u64(env_table + index * 8, 0).map_err(NativeExecutionError::GuestMemory)?;
         }
         Ok((vm_struct, env_struct))
     }
@@ -1153,9 +1157,12 @@ impl NativeGuestImage {
         Ok(())
     }
 
-    /// Setup a valid synthetic guest-side JavaVM and JNIEnv boundary in the image stack
-    /// region so JNI_OnLoad can safely dereference JavaVM and call GetEnv/RegisterNatives.
+    /// Set up the JavaVM/JNIEnv pointer-to-function-table layout for this image.
+    /// All callback slots remain null until their real JNI ABI handlers are wired;
+    /// no arbitrary ELF entrypoint is installed as a pretend callback.
     pub fn setup_guest_jni_environment(&mut self) -> Result<(u64, u64), NativeExecutionError> {
+        const VM_TABLE_ENTRIES: u64 = 10;
+        const ENV_TABLE_ENTRIES: u64 = 250;
         let vm_struct_addr = self.stack_base.checked_add(0x100)
             .ok_or(NativeExecutionError::EntryAddressOverflow)?;
         let vm_vtable_addr = self.stack_base.checked_add(0x110)
@@ -1165,27 +1172,16 @@ impl NativeGuestImage {
         let env_vtable_addr = self.stack_base.checked_add(0x210)
             .ok_or(NativeExecutionError::EntryAddressOverflow)?;
 
-        let stub_addr = self.plan.pages.iter().find_map(|page| {
-            if page.protection.executable {
-                Some(self.report.image_base.saturating_add(page.image_offset))
-            } else {
-                None
-            }
-        }).unwrap_or(self.entry_point);
-
-        // Point JavaVM* to vm_vtable_addr
         self.memory.write_u64(vm_struct_addr, vm_vtable_addr)
             .map_err(NativeExecutionError::GuestMemory)?;
-        for i in 0..10 {
-            self.memory.write_u64(vm_vtable_addr + (i * 8), stub_addr)
+        for index in 0..VM_TABLE_ENTRIES {
+            self.memory.write_u64(vm_vtable_addr + index * 8, 0)
                 .map_err(NativeExecutionError::GuestMemory)?;
         }
-
-        // Point JNIEnv* to env_vtable_addr
         self.memory.write_u64(env_struct_addr, env_vtable_addr)
             .map_err(NativeExecutionError::GuestMemory)?;
-        for i in 0..250 {
-            self.memory.write_u64(env_vtable_addr + (i * 8), stub_addr)
+        for index in 0..ENV_TABLE_ENTRIES {
+            self.memory.write_u64(env_vtable_addr + index * 8, 0)
                 .map_err(NativeExecutionError::GuestMemory)?;
         }
 
@@ -1673,5 +1669,11 @@ mod tests {
         assert_eq!(vm_vtable, image.stack_base + 0x110);
         let env_vtable = image.memory.read_u64(env_ptr).unwrap();
         assert_eq!(env_vtable, image.stack_base + 0x210);
+        // Pointer layout is valid, but unsupported callbacks must never point
+        // at arbitrary guest code or appear callable before a real bridge exists.
+        assert_eq!(image.memory.read_u64(vm_vtable).unwrap(), 0);
+        assert_eq!(image.memory.read_u64(vm_vtable + 9 * 8).unwrap(), 0);
+        assert_eq!(image.memory.read_u64(env_vtable).unwrap(), 0);
+        assert_eq!(image.memory.read_u64(env_vtable + 249 * 8).unwrap(), 0);
     }
 }
