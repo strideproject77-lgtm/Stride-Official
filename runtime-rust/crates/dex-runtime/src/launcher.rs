@@ -338,6 +338,7 @@ impl AndroidRuntime {
         // and process-owned exactly-once state are enforced by NativeGuestProcess.
         if self.native_process.is_some() {
             let loaded_order = self.native_linker.loaded_order.clone();
+            let mut failed_or_blocked = HashSet::new();
             for root_soname in &loaded_order {
                 let init_order = match self.native_linker.dependency_initialization_order(root_soname) {
                     Ok(order) => order,
@@ -352,6 +353,20 @@ impl AndroidRuntime {
                     }
                 };
                 for soname in init_order {
+                    let failed_dependency = self.native_linker.modules.get(&soname)
+                        .and_then(|module| module.needed_libraries.iter()
+                            .find(|dependency| failed_or_blocked.contains(*dependency)))
+                        .cloned();
+                    if let Some(dependency) = failed_dependency {
+                        failed_or_blocked.insert(soname.clone());
+                        self.diagnostics.record_detailed(
+                            DiagnosticSeverity::RuntimeError, "NativeExecution",
+                            "SHARED_STARTUP_DEPENDENCY_FAILED",
+                            &format!("Skipping {} because dependency {} failed native startup", soname, dependency),
+                            None, None,
+                        );
+                        continue;
+                    }
                     let process = match self.native_process.as_mut() {
                         Some(process) => process,
                         None => break,
@@ -363,6 +378,7 @@ impl AndroidRuntime {
                             None, None,
                         ),
                         Err(error) => {
+                            failed_or_blocked.insert(soname.clone());
                             self.diagnostics.record_detailed(
                                 DiagnosticSeverity::RuntimeError, "NativeExecution", "SHARED_INITIALIZER_FAILED",
                                 &format!("Shared constructor execution failed for {}: {:?}", soname, error),
@@ -384,6 +400,7 @@ impl AndroidRuntime {
                             ),
                             Ok(None) => {},
                             Err(error) => {
+                                failed_or_blocked.insert(soname.clone());
                                 self.diagnostics.record_detailed(
                                     DiagnosticSeverity::RuntimeError, "NativeExecution", "SHARED_JNI_ONLOAD_FAILED",
                                     &format!("Shared JNI_OnLoad failed for {}: {:?}", soname, error),
