@@ -284,9 +284,6 @@ impl NativeGuestProcess {
             .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
         bytes.resize(total_len, 0);
 
-        // Validate complete image intervals before copying bytes. Checking whether
-        // the destination bytes are non-zero is insufficient: an overlapping
-        // module whose preceding image contains only zero-filled BSS would pass.
         let mut module_exports = HashMap::new();
         let mut executable_ranges = Vec::new();
         for module in modules {
