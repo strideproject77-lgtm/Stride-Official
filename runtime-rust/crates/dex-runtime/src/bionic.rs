@@ -779,6 +779,16 @@ impl BionicEnvironment {
             Arm64AbiType::I32,
             |_| Err("pthread_create requires the guest-thread scheduler".into()))
             .expect("static Bionic ABI table fits");
+        self.register_abi("pthread_join",
+            &[Arm64AbiType::U64, Arm64AbiType::Pointer],
+            Arm64AbiType::I32,
+            |_| Err("pthread_join requires the guest-thread scheduler".into()))
+            .expect("static Bionic ABI table fits");
+        self.register_abi("pthread_detach",
+            &[Arm64AbiType::U64],
+            Arm64AbiType::I32,
+            |_| Err("pthread_detach requires the guest-thread scheduler".into()))
+            .expect("static Bionic ABI table fits");
 
         // These APIs receive pointers into the currently executing guest image.
         // Their guest thunks use GuestMemory, while the older managed-runtime
