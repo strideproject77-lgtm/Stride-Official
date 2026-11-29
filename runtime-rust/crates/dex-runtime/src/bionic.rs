@@ -230,21 +230,82 @@ impl BionicEnvironment {
         self.abi_call_names.get(name).copied()
     }
 
-    /// Dispatch a runtime-owned SVC ID using scalar AAPCS64 marshalling.
-    /// Pointer-bearing APIs remain unavailable until their memory is unified
-    /// with GuestMemory; they must not be routed through this scalar bridge.
+    /// Register a native-memory operation without replacing the existing
+    /// BionicAddressSpace handler used by managed-runtime callers.
+    fn register_guest_memory_abi(
+        &mut self,
+        name: &str,
+        arguments: &[Arm64AbiType],
+        returns: Arm64AbiType,
+    ) -> Result<u16, String> {
+        if let Some(existing) = self.abi_call_names.get(name) {
+            return Ok(*existing);
+        }
+        let id = self.next_abi_call_id;
+        if id == 0 { return Err("Bionic ABI call ID space exhausted".into()); }
+        self.next_abi_call_id = id.checked_add(1).unwrap_or(0);
+        self.abi_calls.insert(id, (name.to_owned(), arguments.to_vec(), returns));
+        self.abi_call_names.insert(name.to_owned(), id);
+        Ok(id)
+    }
+
+    /// Dispatch a runtime-owned SVC ID using AAPCS64 marshalling. Pointer-based
+    /// memory functions operate on the active guest image, never host pointers.
     pub fn invoke_abi(
         &self,
         id: u16,
         cpu: &mut Arm64Cpu,
-        guest_memory: &GuestMemory,
+        guest_memory: &mut GuestMemory,
     ) -> Result<(), String> {
         let (name, argument_types, return_type) = self.abi_calls.get(&id)
             .ok_or_else(|| format!("unknown Bionic ABI call ID {}", id))?;
-        let handler = self.symbols.get(name)
-            .ok_or_else(|| format!("Bionic ABI handler {} is not registered", name))?;
         let raw_arguments = read_aapcs64_arguments(cpu, guest_memory, argument_types)
             .map_err(|error| format!("{} argument marshalling failed: {:?}", name, error))?;
+
+        if matches!(name.as_str(), "memset" | "memcpy" | "memmove" | "memcmp" | "strlen") {
+            let integer = |index: usize| -> Result<u64, String> {
+                match raw_arguments.get(index) {
+                    Some(Arm64AbiValue::Integer(value)) => Ok(*value),
+                    _ => Err(format!("{} received an invalid integer/pointer argument {}", name, index)),
+                }
+            };
+            let result = match name.as_str() {
+                "memset" => {
+                    let destination = integer(0)?;
+                    let value = integer(1)? as u8;
+                    let length = usize::try_from(integer(2)?).map_err(|_| "memset length overflow")?;
+                    guest_memory.fill(destination, length, value)
+                        .map_err(|error| format!("memset guest-memory write failed: {:?}", error))?;
+                    destination
+                }
+                "memcpy" | "memmove" => {
+                    let destination = integer(0)?;
+                    let source = integer(1)?;
+                    let length = usize::try_from(integer(2)?).map_err(|_| "copy length overflow")?;
+                    guest_memory.copy(destination, source, length)
+                        .map_err(|error| format!("{} guest-memory copy failed: {:?}", name, error))?;
+                    destination
+                }
+                "memcmp" => {
+                    let left = integer(0)?;
+                    let right = integer(1)?;
+                    let length = usize::try_from(integer(2)?).map_err(|_| "memcmp length overflow")?;
+                    guest_memory.compare(left, right, length)
+                        .map_err(|error| format!("memcmp guest-memory read failed: {:?}", error))? as i64 as u64
+                }
+                "strlen" => {
+                    let pointer = integer(0)?;
+                    guest_memory.c_string_length(pointer)
+                        .map_err(|error| format!("strlen guest-memory read failed: {:?}", error))? as u64
+                }
+                _ => unreachable!(),
+            };
+            return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(result))
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
+        let handler = self.symbols.get(name)
+            .ok_or_else(|| format!("Bionic ABI handler {} is not registered", name))?;
         let mut arguments = Vec::with_capacity(raw_arguments.len());
         for (kind, value) in argument_types.iter().zip(raw_arguments) {
             let value = match (kind, value) {
@@ -606,6 +667,25 @@ impl BionicEnvironment {
         self.register("abort", |_args| {
             Err("Native library called Bionic abort()".into())
         });
+
+        // These APIs receive pointers into the currently executing guest image.
+        // Their guest thunks use GuestMemory, while the older managed-runtime
+        // handlers above continue using the isolated BionicAddressSpace.
+        self.register_guest_memory_abi("memset",
+            &[Arm64AbiType::Pointer, Arm64AbiType::I32, Arm64AbiType::U64],
+            Arm64AbiType::Pointer).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("memcpy",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::U64],
+            Arm64AbiType::Pointer).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("memmove",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::U64],
+            Arm64AbiType::Pointer).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("memcmp",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::U64],
+            Arm64AbiType::I32).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("strlen",
+            &[Arm64AbiType::Pointer],
+            Arm64AbiType::U64).expect("static Bionic ABI table fits");
     }
 }
 
@@ -1415,6 +1495,53 @@ mod tests {
         guest.run_export("guest_entry", &[], &mut cpu, 32).unwrap();
         let actual = f64::from_bits(cpu.v[0] as u64);
         assert!((actual - 0.5f64.sin()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bionic_guest_memory_apis_use_active_guest_memory() {
+        let env = BionicEnvironment::new();
+        let mut memory = GuestMemory::new(0x1000, 128).unwrap();
+        let mut cpu = Arm64Cpu::default();
+
+        let memset = env.abi_call_id("memset").unwrap();
+        cpu.x[0] = 0x1010;
+        cpu.x[1] = 0x41;
+        cpu.x[2] = 8;
+        env.invoke_abi(memset, &mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.x[0], 0x1010);
+        assert_eq!(memory.read_u8(0x1017).unwrap(), 0x41);
+
+        let memcpy = env.abi_call_id("memcpy").unwrap();
+        cpu.x[0] = 0x1020;
+        cpu.x[1] = 0x1010;
+        cpu.x[2] = 8;
+        env.invoke_abi(memcpy, &mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.x[0], 0x1020);
+        assert_eq!(memory.read_u8(0x1027).unwrap(), 0x41);
+
+        let memcmp = env.abi_call_id("memcmp").unwrap();
+        cpu.x[0] = 0x1010;
+        cpu.x[1] = 0x1020;
+        cpu.x[2] = 8;
+        env.invoke_abi(memcmp, &mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.x[0], 0);
+
+        memory.write_u8(0x1030, b's').unwrap();
+        memory.write_u8(0x1031, b't').unwrap();
+        memory.write_u8(0x1032, b'r').unwrap();
+        memory.write_u8(0x1033, 0).unwrap();
+        let strlen = env.abi_call_id("strlen").unwrap();
+        cpu.x[0] = 0x1030;
+        env.invoke_abi(strlen, &mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.x[0], 3);
+
+        // Overlapping ranges are supported for memmove semantics.
+        let memmove = env.abi_call_id("memmove").unwrap();
+        cpu.x[0] = 0x1012;
+        cpu.x[1] = 0x1010;
+        cpu.x[2] = 6;
+        env.invoke_abi(memmove, &mut cpu, &mut memory).unwrap();
+        assert_eq!(memory.read_u8(0x1017).unwrap(), 0x41);
     }
 
     #[test]
