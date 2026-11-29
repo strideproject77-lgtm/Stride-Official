@@ -1829,6 +1829,48 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_weak_undefined_symbol_uses_zero_only_after_lookup() {
+        let mut linker = NativeLinker::new();
+        let load_bias = 0x0000_7000_0000_0000u64;
+        let module = LoadedNativeModule {
+            name: "libweak_fallback.so".to_string(),
+            architecture: ElfArchitecture::Aarch64,
+            plan: NativeImagePlan { load_bias, image_virtual_start: 0x1000, image_size: 8, pages: Vec::new(), segment_copies: Vec::new(), architecture: ElfArchitecture::Aarch64 },
+            mapped_image: vec![0; 8],
+            relocations: vec![PlannedNativeRelocation {
+                relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1000, symbol_index: 1, relocation_type: 257, addend: Some(0x55) },
+                image_offset: Some(0),
+            }],
+            dynamic_symbols: vec![
+                DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
+                DynamicSymbol { index: 1, name: "optional_missing".into(), value: 0, size: 0, binding: 2, symbol_type: 2, section_index: 0 },
+            ],
+            load_bias,
+            exported_symbols: HashMap::new(),
+            needed_libraries: Vec::new(),
+            dynamic_tags: Vec::new(),
+            has_jni_onload: false,
+            jni_onload_address: None,
+        };
+        linker.modules.insert("libweak_fallback.so".to_string(), module);
+        linker.loaded_order.push("libweak_fallback.so".to_string());
+        let issues = linker.apply_relocations();
+        assert!(issues.is_empty(), "{issues:?}");
+        let value = u64::from_le_bytes(linker.modules["libweak_fallback.so"].mapped_image[0..8].try_into().unwrap());
+        assert_eq!(value, 0x55, "weak unresolved symbol contributes S=0, preserving RELA addend");
+    }
+
+    #[test]
+    fn defined_symbol_address_respects_absolute_and_common_section_indices() {
+        let absolute = DynamicSymbol { index: 1, name: "absolute".into(), value: 0x1234, size: 0, binding: 1, symbol_type: 1, section_index: ELF_SHN_ABS };
+        let common = DynamicSymbol { index: 2, name: "common".into(), value: 16, size: 32, binding: 1, symbol_type: 1, section_index: ELF_SHN_COMMON };
+        let regular = DynamicSymbol { index: 3, name: "regular".into(), value: 0x2000, size: 0, binding: 1, symbol_type: 1, section_index: 4 };
+        assert_eq!(defined_symbol_address(0x7000_0000, &absolute), Some(0x1234));
+        assert_eq!(defined_symbol_address(0x7000_0000, &common), None);
+        assert_eq!(defined_symbol_address(0x7000_0000, &regular), Some(0x7000_2000));
+    }
+
+    #[test]
     fn weak_undefined_symbol_resolves_from_needed_dependency_before_zero_fallback() {
         let mut linker = NativeLinker::new();
         let load_bias = 0x0000_7000_0000_0000u64;
