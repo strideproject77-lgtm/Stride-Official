@@ -283,37 +283,37 @@ impl BionicEnvironment {
             Ok(Value::Double(x.cos()))
         }).expect("unique Bionic ABI registration");
 
-        self.register("tan", |args| {
+        self.register_abi("tan", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(x.tan()))
-        });
+        }).expect("unique Bionic ABI registration");
 
         self.register_abi("sqrt", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(x.sqrt()))
         }).expect("unique Bionic ABI registration");
 
-        self.register("atan2", |args| {
+        self.register_abi("atan2", &[Arm64AbiType::F64, Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let y = args.get(0).map(|v| v.as_double()).unwrap_or(0.0);
             let x = args.get(1).map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(y.atan2(x)))
-        });
+        }).expect("unique Bionic ABI registration");
 
-        self.register("pow", |args| {
+        self.register_abi("pow", &[Arm64AbiType::F64, Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let base = args.get(0).map(|v| v.as_double()).unwrap_or(0.0);
             let exp = args.get(1).map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(base.powf(exp)))
-        });
+        }).expect("unique Bionic ABI registration");
 
-        self.register("floor", |args| {
+        self.register_abi("floor", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(x.floor()))
-        });
+        }).expect("unique Bionic ABI registration");
 
-        self.register("ceil", |args| {
+        self.register_abi("ceil", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(x.ceil()))
-        });
+        }).expect("unique Bionic ABI registration");
 
         // --- libc memory ---
         // These functions operate only on Stride-owned guest allocations. A
@@ -1249,6 +1249,17 @@ mod tests {
         assert!(linker.apply_relocations().is_empty());
         let image = &linker.modules["libfixture.so"].mapped_image;
         assert_eq!(u64::from_le_bytes(image[0..8].try_into().unwrap()), load_bias + 0x20);
+    }
+
+    #[test]
+    fn bionic_math_symbols_expose_typed_scalar_abi_signatures() {
+        let env = BionicEnvironment::new();
+        for name in ["sin", "cos", "tan", "sqrt", "floor", "ceil"] {
+            assert!(env.abi_call_id(name).is_some(), "{name} must have a scalar ABI thunk ID");
+        }
+        for name in ["atan2", "pow"] {
+            assert!(env.abi_call_id(name).is_some(), "{name} must have a two-argument scalar ABI thunk ID");
+        }
     }
 
     #[test]
