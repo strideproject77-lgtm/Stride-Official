@@ -505,7 +505,7 @@ impl NativeGuestProcess {
     pub fn detach_guest_thread(&mut self, thread_id: u64) -> Result<(), NativeExecutionError> {
         let thread = self.guest_threads.get_mut(&thread_id)
             .ok_or_else(|| NativeExecutionError::DynamicInfo(format!("unknown guest thread {thread_id}")))?;
-        match &thread.state {
+        match thread.state.clone() {
             NativeGuestThreadState::Runnable | NativeGuestThreadState::Exited(_) => {
                 thread.state = NativeGuestThreadState::Detached;
                 Ok(())
@@ -599,8 +599,10 @@ impl NativeGuestProcess {
                 .ok_or(NativeExecutionError::EntryAddressOverflow)?)
                 .ok_or(NativeExecutionError::EntryAddressOverflow)?;
             let name_ptr = self.memory.read_u64(record).map_err(NativeExecutionError::GuestMemory)?;
-            let signature_ptr = self.memory.read_u64(record + 8).map_err(NativeExecutionError::GuestMemory)?;
-            let function_ptr = self.memory.read_u64(record + 16).map_err(NativeExecutionError::GuestMemory)?;
+            let signature_slot = record.checked_add(8).ok_or(NativeExecutionError::EntryAddressOverflow)?;
+            let function_slot = record.checked_add(16).ok_or(NativeExecutionError::EntryAddressOverflow)?;
+            let signature_ptr = self.memory.read_u64(signature_slot).map_err(NativeExecutionError::GuestMemory)?;
+            let function_ptr = self.memory.read_u64(function_slot).map_err(NativeExecutionError::GuestMemory)?;
             if name_ptr == 0 || signature_ptr == 0 || function_ptr == 0 || !self.is_executable_address(function_ptr) {
                 return Err(NativeExecutionError::InvalidJniRegistration(format!("invalid JNI method pointer at entry {index}")));
             }
