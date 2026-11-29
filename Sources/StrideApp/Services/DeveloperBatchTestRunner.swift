@@ -61,7 +61,11 @@ final class DeveloperBatchTestRunner: ObservableObject {
     @Published private(set) var fullReportURL: URL?
     @Published private(set) var finishedCount = 0
     @Published private(set) var overallLog: [String] = []
+    @Published private(set) var isPublishing = false
+    @Published private(set) var publishStatus = "GitHub upload not configured"
+    @Published private(set) var publishCommitURL: URL?
 
+    private var reportStartedAt = Date()
     private var runTask: Task<Void, Never>?
     private var lastSnapshotWrite = Date.distantPast
     private var didAttemptRestore = false
@@ -157,6 +161,9 @@ final class DeveloperBatchTestRunner: ObservableObject {
         reportParts = []
         reportPartURLs = []
         fullReportURL = nil
+        reportStartedAt = Date()
+        publishStatus = GitHubTestLogPublisher.loadToken() == nil ? "GitHub upload not configured" : "Waiting for test run to finish"
+        publishCommitURL = nil
         overallLog = [
             "STRIDE DEVELOPER MODE — BATCH RUNTIME TEST",
             "Started: \(ISO8601DateFormatter().string(from: Date()))",
@@ -215,6 +222,7 @@ final class DeveloperBatchTestRunner: ObservableObject {
         appendOverall("QUEUE SUMMARY: \(finishedCount)/\(rows.count) apps received a result or cancellation state.")
         appendOverall("A 100% runtime readiness score means launch/lifecycle/instruction/frame checks passed; it is not a claim of full gameplay compatibility.")
         buildReportFiles()
+        await publishLatestReport()
         isRunning = false
         activeAppName = nil
         previewImage = nil
@@ -378,6 +386,37 @@ final class DeveloperBatchTestRunner: ObservableObject {
         overallLog.append(contentsOf: rows[index].logLines)
         appendOverall("")
         previewImage = nil
+    }
+
+    func retryPublish() {
+        guard !isPublishing, !isRunning else { return }
+        Task { await publishLatestReport() }
+    }
+
+    private func publishLatestReport() async {
+        guard !reportParts.isEmpty else {
+            publishStatus = "No completed report is available to upload"
+            return
+        }
+        guard GitHubTestLogPublisher.loadToken() != nil else {
+            publishStatus = "Add a GitHub token below to enable automatic upload"
+            return
+        }
+        isPublishing = true
+        publishStatus = "Uploading full report and \(reportParts.count) parts to \(GitHubTestLogPublisher.branch)…"
+        do {
+            let result = try await GitHubTestLogPublisher.publish(
+                fullReport: overallLog.joined(separator: "\n"),
+                parts: reportParts,
+                startedAt: reportStartedAt,
+                finishedAt: Date()
+            )
+            publishCommitURL = result.url
+            publishStatus = "Uploaded successfully · \(reportParts.count) parts committed"
+        } catch {
+            publishStatus = error.localizedDescription
+        }
+        isPublishing = false
     }
 
     private func readinessScore(
