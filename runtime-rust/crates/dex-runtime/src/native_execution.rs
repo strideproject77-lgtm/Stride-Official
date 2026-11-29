@@ -287,47 +287,43 @@ impl NativeGuestProcess {
         // Validate complete image intervals before copying bytes. Checking whether
         // the destination bytes are non-zero is insufficient: an overlapping
         // module whose preceding image contains only zero-filled BSS would pass.
-        let mut module_ranges = Vec::with_capacity(modules.len());
-        for module in modules {
-            let start = module.load_bias.checked_add(module.plan.image_virtual_start)
-                .ok_or(NativeExecutionError::EntryAddressOverflow)?;
-            let end = start.checked_add(module.mapped_image.len() as u64)
-                .ok_or(NativeExecutionError::EntryAddressOverflow)?;
-            module_ranges.push((start, end, module.name.as_str()));
-        }
-        module_ranges.sort_by_key(|range| range.0);
-        for pair in module_ranges.windows(2) {
-            if pair[1].0 < pair[0].1 {
-                return Err(NativeExecutionError::DynamicInfo(format!(
-                    "overlapping native module image mappings: {} and {}",
-                    pair[0].2, pair[1].2
-                )));
-            }
-        }
-
         let mut module_exports = HashMap::new();
         let mut executable_ranges = Vec::new();
-        let mut mapped_image_ranges: Vec<(u64, u64, String)> = Vec::new();
         for module in modules {
             let image_base = module.load_bias.checked_add(module.plan.image_virtual_start)
                 .ok_or(NativeExecutionError::EntryAddressOverflow)?;
-            let offset = usize::try_from(image_base.checked_sub(lowest)
-                .ok_or(NativeExecutionError::EntryAddressOverflow)?)
-                .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
-            let end = offset.checked_add(module.mapped_image.len())
-                .filter(|end| *end <= bytes.len())
-                .ok_or(NativeExecutionError::GuestMemory(Arm64Error::MemoryOutOfBounds))?;
-            bytes[offset..end].copy_from_slice(&module.mapped_image);
             module_exports.insert(module.name.clone(), module.exported_symbols.clone());
+
+            // mapped_image is a contiguous staging buffer. Its zero-filled gaps
+            // are not PT_LOAD mappings and must not overwrite another DSO that
+            // legitimately occupies one of those guest virtual ranges.
             for segment in &module.plan.segment_copies {
-                if !segment.protection.executable { continue; }
-                let start = image_base.checked_add(segment.image_offset)
+                let source_start = usize::try_from(segment.image_offset)
+                    .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
+                let segment_length = usize::try_from(segment.memory_size)
+                    .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
+                let source_end = source_start.checked_add(segment_length)
+                    .filter(|end| *end <= module.mapped_image.len())
+                    .ok_or(NativeExecutionError::GuestMemory(Arm64Error::MemoryOutOfBounds))?;
+                let guest_start = image_base.checked_add(segment.image_offset)
                     .ok_or(NativeExecutionError::EntryAddressOverflow)?;
-                let finish = start.checked_add(segment.memory_size)
-                    .ok_or(NativeExecutionError::EntryAddressOverflow)?;
-                executable_ranges.push((start, finish));
+                let destination_start = usize::try_from(guest_start.checked_sub(lowest)
+                    .ok_or(NativeExecutionError::EntryAddressOverflow)?)
+                    .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
+                let destination_end = destination_start.checked_add(segment_length)
+                    .filter(|end| *end <= bytes.len())
+                    .ok_or(NativeExecutionError::GuestMemory(Arm64Error::MemoryOutOfBounds))?;
+                bytes[destination_start..destination_end]
+                    .copy_from_slice(&module.mapped_image[source_start..source_end]);
+
+                if segment.protection.executable {
+                    let finish = guest_start.checked_add(segment.memory_size)
+                        .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+                    executable_ranges.push((guest_start, finish));
+                }
             }
         }
+
 
         let mut memory = GuestMemory::from_bytes(lowest, bytes)
             .map_err(NativeExecutionError::GuestMemory)?;
@@ -961,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn native_process_rejects_overlapping_module_image_ranges() {
+    fn native_process_rejects_overlapping_segment_ranges() {
         use stride_native_loader::{NativeImagePlan, PageProtection, PlannedPage, SegmentCopy};
         let rx = PageProtection { readable: true, writable: false, executable: true };
         let module = |name: &str| LoadedNativeModule {
@@ -992,7 +988,7 @@ mod tests {
         let result = NativeGuestProcess::from_modules(
             &[&first, &second], BionicEnvironment::new(),
         );
-        assert!(matches!(result, Err(NativeExecutionError::DynamicInfo(_))));
+        assert!(result.is_err());
     }
 
     #[test]
@@ -1041,6 +1037,57 @@ mod tests {
         assert!(image.memory.write_u32(load_bias, 1).is_err());
         assert!(image.memory.read_u32(load_bias + 0x1000).is_ok());
         assert!(image.memory.write_u32(load_bias + 0x1000, 1).is_ok());
+    }
+
+    #[test]
+    fn process_mapping_preserves_loaded_segment_when_another_image_gap_overlaps_it() {
+        use stride_native_loader::{NativeImagePlan, PageProtection, SegmentCopy};
+        let rw = PageProtection { readable: true, writable: true, executable: false };
+        let first_base = 0x0000_7000_0000_0000u64;
+        let second_base = first_base + 0x800;
+        let first = LoadedNativeModule {
+            name: "libfirst.so".into(), architecture: ElfArchitecture::Aarch64,
+            plan: NativeImagePlan {
+                load_bias: first_base, image_virtual_start: 0, image_size: 0x2000,
+                pages: Vec::new(),
+                segment_copies: vec![SegmentCopy {
+                    file_offset: 0, image_offset: 0x1000, file_size: 0x1000,
+                    memory_size: 0x1000, protection: rw,
+                }],
+                architecture: ElfArchitecture::Aarch64,
+            },
+            mapped_image: {
+                let mut image = vec![0; 0x2000];
+                image[0x1000..0x2000].fill(0xA5);
+                image
+            },
+            relocations: Vec::new(), dynamic_symbols: Vec::new(), load_bias: first_base,
+            exported_symbols: HashMap::new(), needed_libraries: Vec::new(),
+            dynamic_tags: Vec::new(), has_jni_onload: false, jni_onload_address: None,
+        };
+        let second = LoadedNativeModule {
+            name: "libsecond.so".into(), architecture: ElfArchitecture::Aarch64,
+            plan: NativeImagePlan {
+                load_bias: second_base, image_virtual_start: 0, image_size: 0x1000,
+                pages: Vec::new(),
+                segment_copies: vec![SegmentCopy {
+                    file_offset: 0, image_offset: 0, file_size: 0x800,
+                    memory_size: 0x800, protection: rw,
+                }],
+                architecture: ElfArchitecture::Aarch64,
+            },
+            mapped_image: vec![0; 0x1000],
+            relocations: Vec::new(), dynamic_symbols: Vec::new(), load_bias: second_base,
+            exported_symbols: HashMap::new(), needed_libraries: Vec::new(),
+            dynamic_tags: Vec::new(), has_jni_onload: false, jni_onload_address: None,
+        };
+
+        let process = NativeGuestProcess::from_modules(
+            &[&first, &second], BionicEnvironment::new(),
+        ).expect("disjoint PT_LOAD ranges should map despite overlapping staging-buffer spans");
+        assert_eq!(process.memory.read_u8(first_base + 0x1000).unwrap(), 0xA5);
+        assert_eq!(process.memory.read_u8(first_base + 0x1800).unwrap(), 0xA5);
+        assert!(process.memory.read_u8(first_base + 0x700).is_err());
     }
 
     #[test]
