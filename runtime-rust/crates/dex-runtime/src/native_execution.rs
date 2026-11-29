@@ -284,6 +284,27 @@ impl NativeGuestProcess {
             .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
         bytes.resize(total_len, 0);
 
+        // Validate complete image intervals before copying bytes. Checking whether
+        // the destination bytes are non-zero is insufficient: an overlapping
+        // module whose preceding image contains only zero-filled BSS would pass.
+        let mut module_ranges = Vec::with_capacity(modules.len());
+        for module in modules {
+            let start = module.load_bias.checked_add(module.plan.image_virtual_start)
+                .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+            let end = start.checked_add(module.mapped_image.len() as u64)
+                .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+            module_ranges.push((start, end, module.name.as_str()));
+        }
+        module_ranges.sort_by_key(|range| range.0);
+        for pair in module_ranges.windows(2) {
+            if pair[1].0 < pair[0].1 {
+                return Err(NativeExecutionError::DynamicInfo(format!(
+                    "overlapping native module image mappings: {} and {}",
+                    pair[0].2, pair[1].2
+                )));
+            }
+        }
+
         let mut module_exports = HashMap::new();
         let mut executable_ranges = Vec::new();
         for module in modules {
@@ -295,11 +316,6 @@ impl NativeGuestProcess {
             let end = offset.checked_add(module.mapped_image.len())
                 .filter(|end| *end <= bytes.len())
                 .ok_or(NativeExecutionError::GuestMemory(Arm64Error::MemoryOutOfBounds))?;
-            if bytes[offset..end].iter().any(|byte| *byte != 0) {
-                return Err(NativeExecutionError::DynamicInfo(format!(
-                    "overlapping native module image mapping for {}", module.name
-                )));
-            }
             bytes[offset..end].copy_from_slice(&module.mapped_image);
             module_exports.insert(module.name.clone(), module.exported_symbols.clone());
             for segment in &module.plan.segment_copies {
