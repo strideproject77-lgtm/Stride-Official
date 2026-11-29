@@ -877,6 +877,26 @@ impl AndroidRuntime {
             |_env, _args| Ok(None),
         );
 
+        // ActivityManager attaches the managed launch Intent before onCreate.
+        // Never fabricate a default Intent when the Activity was not launched
+        // through the supported in-process dispatch path.
+        jni.register(
+            "Landroid/app/Activity;",
+            "getIntent",
+            "()Landroid/content/Intent;",
+            |env, args| {
+                let activity = args.first().and_then(Value::as_object)
+                    .filter(|id| *id != 0)
+                    .ok_or_else(|| "Activity.getIntent receiver is null".to_string())?;
+                let intent = env.heap.get_instance_field(activity, "mIntent")
+                    .map_err(|error| format!("Activity launch Intent lookup failed: {:?}", error))?
+                    .as_object()
+                    .filter(|id| *id != 0)
+                    .ok_or_else(|| "Activity has no attached launch Intent".to_string())?;
+                Ok(Some(Value::Object(intent)))
+            },
+        );
+
         // Activity.getWindow() returns a stable per-Activity Window object.
         jni.register(
             "Landroid/app/Activity;",
@@ -2989,6 +3009,21 @@ impl AndroidRuntime {
 #[cfg(test)]
 mod framework_bridge_tests {
     use super::*;
+
+    #[test]
+    fn activity_get_intent_returns_the_attached_launch_intent() {
+        let mut runtime = AndroidRuntime::new("com.stride.test");
+        let activity = runtime.heap.allocate_instance("Landroid/app/Activity;").unwrap();
+        let intent = runtime.heap.allocate_instance("Landroid/content/Intent;").unwrap();
+        runtime.heap.set_instance_field(activity, "mIntent", Value::Object(intent)).unwrap();
+
+        let handler = runtime.jni.find(
+            "Landroid/app/Activity;", "getIntent", "()Landroid/content/Intent;"
+        ).unwrap().clone();
+        let mut env = crate::jni::JniEnv::new(&mut runtime.heap);
+        let result = handler(&mut env, &[Value::Object(activity)]).unwrap();
+        assert_eq!(result, Some(Value::Object(intent)));
+    }
 
     #[test]
     fn focused_edit_text_receives_native_keyboard_updates() {
