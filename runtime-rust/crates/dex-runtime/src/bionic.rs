@@ -392,6 +392,143 @@ impl BionicEnvironment {
                 .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
         }
 
+        if matches!(name.as_str(), "strnlen" | "strcpy" | "strncpy" | "strcat" | "strcmp" | "strncmp" | "strchr" | "strrchr" | "strstr") {
+            let integer = |index: usize| -> Result<u64, String> {
+                match raw_arguments.get(index) {
+                    Some(Arm64AbiValue::Integer(value)) => Ok(*value),
+                    _ => Err(format!("{} received an invalid pointer/integer argument {}", name, index)),
+                }
+            };
+            let result = match name.as_str() {
+                "strnlen" => {
+                    let pointer = integer(0)?;
+                    let limit = usize::try_from(integer(1)?).map_err(|_| "strnlen limit overflow")?;
+                    let mut length = 0usize;
+                    while length < limit {
+                        let address = pointer.checked_add(length as u64).ok_or("strnlen address overflow")?;
+                        if guest_memory.read_u8(address).map_err(|error| format!("strnlen guest read failed: {:?}", error))? == 0 { break; }
+                        length += 1;
+                    }
+                    length as u64
+                }
+                "strcpy" => {
+                    let destination = integer(0)?;
+                    let source = integer(1)?;
+                    let length = guest_memory.c_string_length(source)
+                        .map_err(|error| format!("strcpy source scan failed: {:?}", error))?;
+                    let copy_length = length.checked_add(1).ok_or("strcpy length overflow")?;
+                    guest_memory.copy(destination, source, copy_length)
+                        .map_err(|error| format!("strcpy guest copy failed: {:?}", error))?;
+                    destination
+                }
+                "strncpy" => {
+                    let destination = integer(0)?;
+                    let source = integer(1)?;
+                    let limit = usize::try_from(integer(2)?).map_err(|_| "strncpy limit overflow")?;
+                    if limit != 0 {
+                        let source_length = guest_memory.c_string_length(source)
+                            .map_err(|error| format!("strncpy source scan failed: {:?}", error))?;
+                        let copied = source_length.min(limit);
+                        if copied != 0 {
+                            guest_memory.copy(destination, source, copied)
+                                .map_err(|error| format!("strncpy guest copy failed: {:?}", error))?;
+                        }
+                        if copied < limit {
+                            let padding_start = destination.checked_add(copied as u64).ok_or("strncpy destination overflow")?;
+                            guest_memory.fill(padding_start, limit - copied, 0)
+                                .map_err(|error| format!("strncpy padding failed: {:?}", error))?;
+                        }
+                    }
+                    destination
+                }
+                "strcat" => {
+                    let destination = integer(0)?;
+                    let source = integer(1)?;
+                    let destination_length = guest_memory.c_string_length(destination)
+                        .map_err(|error| format!("strcat destination scan failed: {:?}", error))?;
+                    let source_length = guest_memory.c_string_length(source)
+                        .map_err(|error| format!("strcat source scan failed: {:?}", error))?;
+                    let source_bytes = source_length.checked_add(1).ok_or("strcat length overflow")?;
+                    let append_at = destination.checked_add(destination_length as u64).ok_or("strcat destination overflow")?;
+                    guest_memory.copy(append_at, source, source_bytes)
+                        .map_err(|error| format!("strcat guest copy failed: {:?}", error))?;
+                    destination
+                }
+                "strcmp" | "strncmp" => {
+                    let left = integer(0)?;
+                    let right = integer(1)?;
+                    let limit = if name == "strncmp" {
+                        usize::try_from(integer(2)?).map_err(|_| "strncmp limit overflow")?
+                    } else {
+                        1024 * 1024
+                    };
+                    let mut comparison = 0i32;
+                    for offset in 0..limit {
+                        let left_address = left.checked_add(offset as u64).ok_or("string compare left address overflow")?;
+                        let right_address = right.checked_add(offset as u64).ok_or("string compare right address overflow")?;
+                        let a = guest_memory.read_u8(left_address)
+                            .map_err(|error| format!("{} left string read failed: {:?}", name, error))?;
+                        let b = guest_memory.read_u8(right_address)
+                            .map_err(|error| format!("{} right string read failed: {:?}", name, error))?;
+                        if a != b { comparison = a as i32 - b as i32; break; }
+                        if a == 0 { break; }
+                    }
+                    comparison as i64 as u64
+                }
+                "strchr" | "strrchr" => {
+                    let pointer = integer(0)?;
+                    let needle = integer(1)? as u8;
+                    let length = guest_memory.c_string_length(pointer)
+                        .map_err(|error| format!("{} source scan failed: {:?}", name, error))?;
+                    let mut found = 0u64;
+                    for offset in 0..=length {
+                        let address = pointer.checked_add(offset as u64).ok_or("string search address overflow")?;
+                        let byte = guest_memory.read_u8(address)
+                            .map_err(|error| format!("{} guest read failed: {:?}", name, error))?;
+                        if byte == needle { found = address; }
+                        if byte == 0 { break; }
+                        if name == "strchr" && found != 0 { break; }
+                    }
+                    found
+                }
+                "strstr" => {
+                    let haystack = integer(0)?;
+                    let needle = integer(1)?;
+                    let haystack_length = guest_memory.c_string_length(haystack)
+                        .map_err(|error| format!("strstr haystack scan failed: {:?}", error))?;
+                    let needle_length = guest_memory.c_string_length(needle)
+                        .map_err(|error| format!("strstr needle scan failed: {:?}", error))?;
+                    if needle_length == 0 {
+                        haystack
+                    } else if needle_length > haystack_length {
+                        0
+                    } else {
+                        let mut found = 0u64;
+                        for offset in 0..=haystack_length - needle_length {
+                            let mut matches = true;
+                            for index in 0..needle_length {
+                                let a = haystack.checked_add((offset + index) as u64).ok_or("strstr haystack address overflow")?;
+                                let b = needle.checked_add(index as u64).ok_or("strstr needle address overflow")?;
+                                if guest_memory.read_u8(a).map_err(|error| format!("strstr haystack read failed: {:?}", error))?
+                                    != guest_memory.read_u8(b).map_err(|error| format!("strstr needle read failed: {:?}", error))? {
+                                    matches = false;
+                                    break;
+                                }
+                            }
+                            if matches {
+                                found = haystack.checked_add(offset as u64).ok_or("strstr result address overflow")?;
+                                break;
+                            }
+                        }
+                        found
+                    }
+                }
+                _ => unreachable!(),
+            };
+            return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(result))
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
         if matches!(name.as_str(), "malloc" | "calloc" | "realloc" | "free" | "memset" | "memcpy" | "memmove" | "memcmp" | "strlen") {
             let integer = |index: usize| -> Result<u64, String> {
                 match raw_arguments.get(index) {
@@ -884,6 +1021,33 @@ impl BionicEnvironment {
         self.register_guest_memory_abi("strlen",
             &[Arm64AbiType::Pointer],
             Arm64AbiType::U64).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("strnlen",
+            &[Arm64AbiType::Pointer, Arm64AbiType::U64],
+            Arm64AbiType::U64).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("strcpy",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer],
+            Arm64AbiType::Pointer).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("strncpy",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::U64],
+            Arm64AbiType::Pointer).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("strcat",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer],
+            Arm64AbiType::Pointer).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("strcmp",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer],
+            Arm64AbiType::I32).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("strncmp",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::U64],
+            Arm64AbiType::I32).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("strchr",
+            &[Arm64AbiType::Pointer, Arm64AbiType::I32],
+            Arm64AbiType::Pointer).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("strrchr",
+            &[Arm64AbiType::Pointer, Arm64AbiType::I32],
+            Arm64AbiType::Pointer).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("strstr",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer],
+            Arm64AbiType::Pointer).expect("static Bionic ABI table fits");
     }
 }
 
@@ -2330,5 +2494,65 @@ mod bionic_time_abi_tests {
         let time = env.abi_call_id("time").unwrap();
         env.invoke_abi(time, &mut cpu, &mut memory).unwrap();
         assert_eq!(memory.read_u64(0x1020).unwrap(), cpu.x[0]);
+    }
+}
+
+/// Guest-memory ABI coverage for native C string routines.
+#[cfg(test)]
+mod bionic_string_abi_tests {
+    use super::*;
+
+    fn write_c_string(memory: &mut GuestMemory, address: u64, value: &[u8]) {
+        for (offset, byte) in value.iter().copied().chain(std::iter::once(0)).enumerate() {
+            memory.write_u8(address + offset as u64, byte).unwrap();
+        }
+    }
+
+    fn invoke(env: &BionicEnvironment, memory: &mut GuestMemory, name: &str, args: &[u64]) -> u64 {
+        let mut cpu = Arm64Cpu::default();
+        for (index, value) in args.iter().copied().enumerate() {
+            cpu.x[index] = value;
+        }
+        let id = env.abi_call_id(name).unwrap();
+        env.invoke_abi(id, &mut cpu, memory).unwrap();
+        cpu.x[0]
+    }
+
+    #[test]
+    fn bounded_length_and_copy_routines_obey_c_string_termination() {
+        let env = BionicEnvironment::new();
+        let mut memory = GuestMemory::new(0x1000, 512).unwrap();
+        write_c_string(&mut memory, 0x1010, b"stride");
+        assert_eq!(invoke(&env, &mut memory, "strnlen", &[0x1010, 3]), 3);
+        assert_eq!(invoke(&env, &mut memory, "strnlen", &[0x1010, 20]), 6);
+
+        assert_eq!(invoke(&env, &mut memory, "strcpy", &[0x1080, 0x1010]), 0x1080);
+        assert_eq!(memory.read_c_string(0x1080, 32).unwrap(), b"stride");
+
+        write_c_string(&mut memory, 0x10C0, b"");
+        assert_eq!(invoke(&env, &mut memory, "strncpy", &[0x10C0, 0x1010, 9]), 0x10C0);
+        assert_eq!(memory.read_c_string(0x10C0, 16).unwrap(), b"stride");
+        assert_eq!(memory.read_u8(0x10C7).unwrap(), 0);
+        assert_eq!(memory.read_u8(0x10C8).unwrap(), 0);
+    }
+
+    #[test]
+    fn concatenation_comparison_and_search_return_guest_addresses() {
+        let env = BionicEnvironment::new();
+        let mut memory = GuestMemory::new(0x2000, 512).unwrap();
+        write_c_string(&mut memory, 0x2010, b"hello ");
+        write_c_string(&mut memory, 0x2040, b"world");
+        assert_eq!(invoke(&env, &mut memory, "strcat", &[0x2010, 0x2040]), 0x2010);
+        assert_eq!(memory.read_c_string(0x2010, 32).unwrap(), b"hello world");
+
+        write_c_string(&mut memory, 0x2080, b"hello world");
+        write_c_string(&mut memory, 0x20B0, b"hello");
+        assert_eq!(invoke(&env, &mut memory, "strcmp", &[0x2010, 0x2080]), 0);
+        assert_eq!(invoke(&env, &mut memory, "strncmp", &[0x2010, 0x20B0, 5]), 0);
+        assert_eq!(invoke(&env, &mut memory, "strchr", &[0x2010, b'w' as u64]), 0x2016);
+        assert_eq!(invoke(&env, &mut memory, "strrchr", &[0x2010, b'l' as u64]), 0x2019);
+        assert_eq!(invoke(&env, &mut memory, "strstr", &[0x2010, 0x2040]), 0x2016);
+        write_c_string(&mut memory, 0x20E0, b"");
+        assert_eq!(invoke(&env, &mut memory, "strstr", &[0x2010, 0x20E0]), 0x2010);
     }
 }
