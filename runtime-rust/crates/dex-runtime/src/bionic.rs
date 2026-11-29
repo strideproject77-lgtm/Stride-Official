@@ -1608,6 +1608,33 @@ mod tests {
     }
 
     #[test]
+    fn native_blr_calls_guest_svc_thunk_and_returns_through_aapcs64() {
+        let env = BionicEnvironment::new();
+        let call_id = env.abi_call_id("sin").expect("sin has a typed guest ABI");
+        let mut memory = GuestMemory::new(0x1000, 0x200).unwrap();
+
+        // Guest caller: MOVZ X16,#0x1100; BLR X16; RET.
+        memory.write_u32(0x1000, 0xD2822010).unwrap();
+        memory.write_u32(0x1004, 0xD63F0200).unwrap();
+        memory.write_u32(0x1008, 0xD65F03C0).unwrap();
+        // Guest thunk: SVC #call_id; RET.
+        memory.write_u32(0x1100, 0xD4000001 | ((call_id as u32) << 5)).unwrap();
+        memory.write_u32(0x1104, 0xD65F03C0).unwrap();
+
+        let mut cpu = Arm64Cpu::default();
+        cpu.v[0] = 0.5f64.to_bits() as u128;
+        let report = run_aarch64_with_trap_handler(
+            &mut cpu, &mut memory, 0x1000, 32,
+            |id, guest_cpu, guest_memory| env.invoke_abi(id, guest_cpu, guest_memory)
+                .map_err(|_| Arm64Error::UnsupportedInstruction(0xD4000001 | ((id as u32) << 5))),
+        ).unwrap();
+
+        assert_eq!(report.stop_reason, crate::arm64_guest::Arm64StopReason::Halted);
+        let actual = f64::from_bits(cpu.v[0] as u64);
+        assert!((actual - 0.5f64.sin()).abs() < 1e-12);
+    }
+
+    #[test]
     fn bionic_cxa_finalize_runs_matching_callbacks_in_reverse_order() {
         let env = BionicEnvironment::new();
         let mut memory = GuestMemory::new(0x1000, 0x1000).unwrap();
