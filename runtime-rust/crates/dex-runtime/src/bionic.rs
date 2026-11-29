@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use stride_elf_inspector::{inspect_elf, inspect_elf_dynamic, DynamicSymbol, ElfArchitecture, ElfClass, ElfByteOrder};
 use stride_native_loader::{materialize_native_image, plan_native_image, NativeImagePlan, PageProtection, PlannedPage, SegmentCopy, IOS_PAGE_SIZE, MAX_NATIVE_IMAGE_BYTES};
 use stride_elf_inspector::{Relocation, RelocationKind};
@@ -166,6 +167,7 @@ pub struct BionicEnvironment {
     abi_call_names: HashMap<String, u16>,
     next_abi_call_id: u16,
     cxa_callbacks: Arc<Mutex<Vec<CxaExitCallback>>>,
+    clock_origin: Arc<Instant>,
 }
 
 impl std::fmt::Debug for BionicEnvironment {
@@ -187,6 +189,7 @@ impl Default for BionicEnvironment {
             abi_call_names: HashMap::new(),
             next_abi_call_id: 1,
             cxa_callbacks: Arc::new(Mutex::new(Vec::new())),
+            clock_origin: Arc::new(Instant::now()),
         }
     }
 }
@@ -334,6 +337,59 @@ impl BionicEnvironment {
             execution?;
             return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(0))
                 .map_err(|error| format!("__cxa_finalize return marshalling failed: {:?}", error));
+        }
+
+        if matches!(name.as_str(), "clock_gettime" | "gettimeofday" | "time") {
+            let integer = |index: usize| -> Result<u64, String> {
+                match raw_arguments.get(index) {
+                    Some(Arm64AbiValue::Integer(value)) => Ok(*value),
+                    _ => Err(format!("{} received an invalid pointer/integer argument {}", name, index)),
+                }
+            };
+            let realtime = SystemTime::now().duration_since(UNIX_EPOCH)
+                .map_err(|_| format!("{} system clock is before the Unix epoch", name))?;
+            let (seconds, subsecond_nanos) = if name == "clock_gettime" && matches!(integer(0)? as i32, 1 | 7) {
+                let elapsed = self.clock_origin.elapsed();
+                (elapsed.as_secs(), elapsed.subsec_nanos())
+            } else {
+                (realtime.as_secs(), realtime.subsec_nanos())
+            };
+            let result = match name.as_str() {
+                "clock_gettime" => {
+                    let clock_id = integer(0)? as i32;
+                    let output = integer(1)?;
+                    if !matches!(clock_id, 0 | 1 | 7) || output == 0 {
+                        u64::MAX
+                    } else {
+                        guest_memory.write_u64(output, seconds)
+                            .and_then(|_| guest_memory.write_u64(output + 8, subsecond_nanos as u64))
+                            .map_err(|error| format!("clock_gettime timespec write failed: {:?}", error))?;
+                        0
+                    }
+                }
+                "gettimeofday" => {
+                    let output = integer(0)?;
+                    if output == 0 {
+                        u64::MAX
+                    } else {
+                        guest_memory.write_u64(output, seconds)
+                            .and_then(|_| guest_memory.write_u64(output + 8, (subsecond_nanos / 1_000) as u64))
+                            .map_err(|error| format!("gettimeofday timeval write failed: {:?}", error))?;
+                        0
+                    }
+                }
+                "time" => {
+                    let output = integer(0)?;
+                    if output != 0 {
+                        guest_memory.write_u64(output, seconds)
+                            .map_err(|error| format!("time_t write failed: {:?}", error))?;
+                    }
+                    seconds
+                }
+                _ => unreachable!(),
+            };
+            return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(result))
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
         }
 
         if matches!(name.as_str(), "malloc" | "calloc" | "realloc" | "free" | "memset" | "memcpy" | "memmove" | "memcmp" | "strlen") {
@@ -681,11 +737,9 @@ impl BionicEnvironment {
         }).expect("unique Bionic ABI registration");
 
         // --- libc time ---
-        self.register("clock_gettime", unsupported_symbol("clock_gettime"));
-        self.register("gettimeofday", unsupported_symbol("gettimeofday"));
+
         self.register("nanosleep", unsupported_symbol("nanosleep"));
         self.register("usleep", unsupported_symbol("usleep"));
-        self.register("time", unsupported_symbol("time"));
 
         // --- pthreads ---
         // Threading and synchronization require a guest-thread scheduler and
@@ -793,6 +847,15 @@ impl BionicEnvironment {
         // These APIs receive pointers into the currently executing guest image.
         // Their guest thunks use GuestMemory, while the older managed-runtime
         // handlers above continue using the isolated BionicAddressSpace.
+        self.register_guest_memory_abi("clock_gettime",
+            &[Arm64AbiType::I32, Arm64AbiType::Pointer], Arm64AbiType::I32)
+            .expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("gettimeofday",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer], Arm64AbiType::I32)
+            .expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("time",
+            &[Arm64AbiType::Pointer], Arm64AbiType::I64)
+            .expect("static Bionic ABI table fits");
         self.register_guest_memory_abi("__cxa_atexit",
             &[Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::Pointer],
             Arm64AbiType::I32).expect("static Bionic ABI table fits");
@@ -2226,4 +2289,46 @@ mod tests {
         assert_eq!(linker.next_guest_base, initial_base);
     }
 
+}
+
+
+/// Guest-memory ABI coverage for Android time functions used by native runtimes.
+#[cfg(test)]
+mod bionic_time_abi_tests {
+    use super::*;
+
+    #[test]
+    fn clock_gettime_writes_a_valid_64_bit_timespec() {
+        let env = BionicEnvironment::new();
+        let mut memory = GuestMemory::new(0x1000, 64).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[0] = 1; // CLOCK_MONOTONIC
+        cpu.x[1] = 0x1010;
+        let id = env.abi_call_id("clock_gettime").unwrap();
+        env.invoke_abi(id, &mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.x[0], 0);
+        let seconds = memory.read_u64(0x1010).unwrap();
+        let nanos = memory.read_u64(0x1018).unwrap();
+        assert!(seconds < 60 * 60 * 24);
+        assert!(nanos < 1_000_000_000);
+    }
+
+    #[test]
+    fn gettimeofday_and_time_write_guest_owned_values() {
+        let env = BionicEnvironment::new();
+        let mut memory = GuestMemory::new(0x1000, 64).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[0] = 0x1010;
+        cpu.x[1] = 0;
+        let gettimeofday = env.abi_call_id("gettimeofday").unwrap();
+        env.invoke_abi(gettimeofday, &mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.x[0], 0);
+        assert!(memory.read_u64(0x1010).unwrap() > 1_700_000_000);
+        assert!(memory.read_u64(0x1018).unwrap() < 1_000_000);
+
+        cpu.x[0] = 0x1020;
+        let time = env.abi_call_id("time").unwrap();
+        env.invoke_abi(time, &mut cpu, &mut memory).unwrap();
+        assert_eq!(memory.read_u64(0x1020).unwrap(), cpu.x[0]);
+    }
 }
