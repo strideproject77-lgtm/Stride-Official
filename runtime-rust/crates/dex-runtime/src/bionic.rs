@@ -1613,10 +1613,11 @@ mod tests {
         let call_id = env.abi_call_id("sin").expect("sin has a typed guest ABI");
         let mut memory = GuestMemory::new(0x1000, 0x200).unwrap();
 
-        // Guest caller: MOVZ X16,#0x1100; BLR X16; RET.
+        // Guest caller: MOVZ X16,#0x1100; BLR X16; MOVZ X30,#0; RET.
         memory.write_u32(0x1000, 0xD2822010).unwrap();
         memory.write_u32(0x1004, 0xD63F0200).unwrap();
-        memory.write_u32(0x1008, 0xD65F03C0).unwrap();
+        memory.write_u32(0x1008, 0xD280001E).unwrap();
+        memory.write_u32(0x100C, 0xD65F03C0).unwrap();
         // Guest thunk: SVC #call_id; RET.
         memory.write_u32(0x1100, 0xD4000001 | ((call_id as u32) << 5)).unwrap();
         memory.write_u32(0x1104, 0xD65F03C0).unwrap();
