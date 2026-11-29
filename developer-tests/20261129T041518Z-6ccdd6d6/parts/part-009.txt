@@ -1,0 +1,103 @@
+STRIDE BATCH TEST LOG — PART 9
+Total apps: 4
+Part size target: 9000 characters
+
+[RUNTIME] [1795925652178] #18 [MISSING_API] NativeExecution [NATIVE_INITIALIZATION_BLOCKED]: Skipping native initialization for libservice.so because its dependency closure is incomplete | libagent.so still requires unloaded dependencies: liblog.so, libandroid.so, libdl.so, libc.so | Recovery: Resolve every dependency and relocation in this module's dependency closure
+[RUNTIME] [1795925652178] #19 [INFO] Launcher: APK launch started | manifest bytes=28092, step budget=200000
+[RUNTIME] [1795925652178] #20 [INFO] Display: MANIFEST_ORIENTATION_APPLIED | Android screenOrientation=6 resolved to Landscape (1920x1080)
+[RUNTIME] [1795925652376] #21 [ERROR] ClassInitializer [CLASS_INITIALIZATION_FAILED]: Launcher class static initialization failed | Class initializer execution failed for Lcom/ansangha/drdriving/DrDrivingActivity;: Call site Lcom/ansangha/drdriving/DrDrivingActivity;-><clinit>()V at PC 19: Array.newInstance received a null Class at PC 45 | Recovery: Inspect <clinit>, static field references and unresolved superclass dependencies
+[RUNTIME] MISSING CLASSES
+[RUNTIME] MISSING METHODS
+[INFO] Runtime returned status=UncaughtException[2], lifecycle=NotStarted, classes=18102, instructions=0, missing APIs=7
+[CRASH] Runtime reported an uncaught Activity lifecycle exception
+[FATAL] Android application crashed with uncaught exception: Runtime reported uncaught exception during Activity lifecycle
+RESULT: Blocked
+RUNTIME READINESS SCORE: 0%
+
+
+----- APP RESULT: 2048_1.7.0_APKPure -----
+============================================================
+APK: 2048_1.7.0_APKPure
+Package path: base.apk
+Started: 2026-11-29T04:14:12Z
+Package format: xapk
+Split APK count: 18
+Native ABIs found by import inspection: none
+[INFO] Launch requested for base.apk
+[INFO] Opening APK archive
+[INFO] Package components discovered: 19 APK(s), 18 split(s)
+[INFO] Archive scan complete: manifest=true, manifest_bytes=9552, DEX=1, native libraries=0, assets=3 (272408 bytes), APK components=19
+[INFO] Android package identity: com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.ar.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.de.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.en.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.es.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.fr.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.hi.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.in.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.it.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.ja.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.ko.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.my.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.pt.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.ru.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.th.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.tr.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.vi.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.xxhdpi.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: /privateconfig.zh.apk -> com.tpcstld.twozerogame
+[INFO] Selected Android resource tables: base.apk, /privateconfig.en.apk, /privateconfig.xxhdpi.apk (162572 bytes)
+[INFO] Initializing ART-compatible runtime
+[INFO] Registered 3/3 package assets for Android AssetManager (272408 bytes scanned)
+[INFO] Android resource table merged: base.apk
+[INFO] Android resource table merged: /privateconfig.en.apk
+[INFO] Android resource table merged: /privateconfig.xxhdpi.apk
+[INFO] Resource image scan: 253 entries; bounded to 253 entries, 128 images and 8388608 pixels
+[INFO] Resource image scan progress: 128/253
+[INFO] Decoded 50 Android image resources (1274218 pixels); scanned 253/253, deferred 0 entries
+[INFO] Loading DEX file 1/1: base.apk!classes.dex (7059288 bytes)
+[INFO] DEX file 1 loaded successfully: base.apk!classes.dex (7059288 bytes)
+[INFO] Native dependency scan completed with no unresolved DT_NEEDED entries. Per-library initialization/JNI results are in runtime diagnostics; native method invocation is not yet fully supported.
+[INFO] APK launcher screenOrientation enum=1
+[INFO] Dispatching launcher Activity; instruction budget=200000
+[RUNTIME] STRIDE SESSION DIAGNOSTICS
+[RUNTIME] SESSION SUMMARY
+[RUNTIME] Retained events: 6
+[RUNTIME] Dropped older events: 0
+[RUNTIME] Info: 4
+[RUNTIME] Warnings: 0
+[RUNTIME] Missing API events: 0
+[RUNTIME] Runtime errors: 2
+[RUNTIME] Fatal events: 0
+[RUNTIME] Missing classes: 0
+[RUNTIME] Missing methods: 0
+[RUNTIME] DIAGNOSTICS BY COMPONENT
+[RUNTIME] Component | Events | Warnings | Missing API | Errors/Fatal
+[RUNTIME] ART | 1 | 0 | 0 | 1
+[RUNTIME] DexLoader | 2 | 0 | 0 | 0
+[RUNTIME] Display | 1 | 0 | 0 | 0
+[RUNTIME] Launcher | 1 | 0 | 0 | 0
+[RUNTIME] Lifecycle | 1 | 0 | 0 | 1
+[RUNTIME] FIRST FAILURE SIGNALS
+[RUNTIME] First runtime failure: [1795925653958] ART [INTERPRETER_EXECUTION_FAILED] Dalvik method execution failed
+[RUNTIME] EVENT TIMELINE
+[RUNTIME] [1795925653590] #0 [INFO] DexLoader: DEX load started (7059288 bytes)
+[RUNTIME] [1795925653923] #1 [INFO] DexLoader: DEX load completed (6502 classes)
+[RUNTIME] [1795925653923] #2 [INFO] Launcher: APK launch started | manifest bytes=9552, step budget=200000
+[RUNTIME] [1795925653923] #3 [INFO] Display: MANIFEST_ORIENTATION_APPLIED | Android screenOrientation=1 resolved to Portrait (1080x1920)
+[RUNTIME] [1795925653958] #4 [ERROR] ART [INTERPRETER_EXECUTION_FAILED]: Dalvik method execution failed | Lcom/tpcstld/twozerogame/MainActivity;-><init>()V: Call site Lcom/tpcstld/twozerogame/MainActivity;-><init>()V at PC 0: Call site Landroidx/appcompat/app/AppCompatActivity;-><init>()V at PC 0: Call site Landroidx/fragment/app/FragmentActivity;-><init>()V at PC 0: Call site Landroidx/activity/ComponentActivity;-><init>()V at PC 125: Call site Landroidx/lifecycle/LifecycleRegistry;->addObserver(Landroidx/lifecycle/LifecycleObserver;)V at PC 23: Call site Landroidx/lifecycle/LifecycleRegistry$ObserverWithState;-><init>(Landroidx/lifecycle/LifecycleObserver;Landroidx/lifecycle/Lifecycle$State;)V at PC 2: Call site Lkotlin/jvm/internal/Intrinsics;->checkNotNullParameter(Ljava/lang/Object;Ljava/lang/String;)V at PC 2: Call site Lkotlin/jvm/internal/Intrinsics;->throwParameterIsNullNPE(Ljava/lang/String;)V at PC 2: "File object has no Stride path" | Recovery: Use the nested call-site/PC and opcode details to inspect DEX decoding, register use and unresolved framework calls
+[RUNTIME] [1795925653958] #5 [ERROR] Lifecycle [ACTIVITY_CONSTRUCTOR_INTERPRETER_ERROR]: ART interpreter failed while executing the Activity constructor | Call site Lcom/tpcstld/twozerogame/MainActivity;-><init>()V at PC 0: Call site Landroidx/appcompat/app/AppCompatActivity;-><init>()V at PC 0: Call site Landroidx/fragment/app/FragmentActivity;-><init>()V at PC 0: Call site Landroidx/activity/ComponentActivity;-><init>()V at PC 125: Call site Landroidx/lifecycle/LifecycleRegistry;->addObserver(Landroidx/lifecycle/LifecycleObserver;)V at PC 23: Call site Landroidx/lifecycle/LifecycleRegistry$ObserverWithState;-><init>(Landroidx/lifecycle/LifecycleObserver;Landroidx/lifecycle/Lifecycle$State;)V at PC 2: Call site Lkotlin/jvm/internal/Intrinsics;->checkNotNullParameter(Ljava/lang/Object;Ljava/lang/String;)V at PC 2: Call site Lkotlin/jvm/internal/Intrinsics;->throwParameterIsNullNPE(Ljava/lang/String;)V at PC 2: "File object has no Stride path"
+[RUNTIME] MISSING CLASSES
+[RUNTIME] MISSING METHODS
+[INFO] Runtime returned status=UncaughtException[2], lifecycle=NotStarted, classes=6502, instructions=0, missing APIs=0
+[CRASH] Runtime reported an uncaught Activity lifecycle exception
+[FATAL] Android application crashed with uncaught exception: Runtime reported uncaught exception during Activity lifecycle
+RESULT: Blocked
+RUNTIME READINESS SCORE: 0%
+
+
+QUEUE SUMMARY: 4/4 apps received a result or cancellation state.
+A 100% runtime readiness score means launch/lifecycle/instruction/frame checks passed; it is not a claim of full gameplay compatibility.
+[REPORT] Full report: Stride-Batch-Test-LATEST-FULL.txt
+[REPORT] Prompt-friendly parts generated: 9
+[RECOVERY] Restored the latest saved developer test after app restart. A new Test All run will replace this report.
