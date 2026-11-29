@@ -5,29 +5,21 @@
 use crate::bionic::NativeLinker;
 use crate::native_execution::{NativeExecutionError, NativeGuestProcess};
 
-/// Finalize relocations and build one shared guest process for every fully
-/// resolved ARM64 module currently loaded by the linker.
+/// Build one shared guest process for every fully resolved ARM64 module loaded
+/// by the linker.
 ///
-/// This is intentionally explicit rather than silently falling back to
-/// per-library images: a missing dependency or relocation aborts the process
-/// build, because executing with a partial address space would make relocated
-/// cross-DSO pointers unsafe.
+/// The caller must first call `NativeLinker::apply_relocations()` and reject
+/// the linker if it reports any relocation issues. This function intentionally
+/// does not apply relocations itself: doing so twice could reapply REL addends.
+/// A missing dependency aborts the process build rather than silently falling
+/// back to isolated per-library images.
 pub fn build_native_guest_process(
-    linker: &mut NativeLinker,
+    linker: &NativeLinker,
 ) -> Result<NativeGuestProcess, NativeExecutionError> {
     if linker.loaded_order.is_empty() {
         return Err(NativeExecutionError::DynamicInfo(
             "cannot build native process: no native modules are loaded".into(),
         ));
-    }
-
-    let relocation_issues = linker.apply_relocations();
-    if !relocation_issues.is_empty() {
-        return Err(NativeExecutionError::DynamicInfo(format!(
-            "cannot build native process: {} relocation issue(s): {}",
-            relocation_issues.len(),
-            relocation_issues.join("; "),
-        )));
     }
 
     let mut modules = Vec::with_capacity(linker.loaded_order.len());
@@ -56,8 +48,8 @@ mod tests {
 
     #[test]
     fn rejects_empty_linker_instead_of_creating_an_empty_process() {
-        let mut linker = NativeLinker::new();
-        let error = build_native_guest_process(&mut linker).unwrap_err();
+        let linker = NativeLinker::new();
+        let error = build_native_guest_process(&linker).unwrap_err();
         assert!(matches!(error, NativeExecutionError::DynamicInfo(_)));
     }
 }
