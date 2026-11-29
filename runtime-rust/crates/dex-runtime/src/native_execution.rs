@@ -163,6 +163,15 @@ fn collect_native_initializers(
     const MAX_INIT_ARRAY_BYTES: u64 = 32 * 1024;
 
     let tag = |kind| dynamic_tags.iter().find(|(key, _)| *key == kind).map(|(_, value)| *value);
+    let executable_ranges = plan.segment_copies.iter()
+        .filter(|segment| segment.protection.executable)
+        .map(|segment| {
+            let start = image_base.saturating_add(segment.image_offset);
+            let end = start.saturating_add(segment.memory_size);
+            format!("{:#x}..{:#x}", start, end)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let is_executable = |address: u64| plan.segment_copies.iter().any(|segment| {
         if !segment.protection.executable { return false; }
         let start = image_base.saturating_add(segment.image_offset);
@@ -175,7 +184,10 @@ fn collect_native_initializers(
         value => {
             let address = load_bias.checked_add(value).ok_or(NativeExecutionError::EntryAddressOverflow)?;
             if !is_executable(address) {
-                return Err(NativeExecutionError::InvalidEntryPoint);
+                return Err(NativeExecutionError::DynamicInfo(format!(
+                    "DT_INIT target {:#x} is outside executable PT_LOAD ranges [{}]",
+                    address, executable_ranges
+                )));
             }
             Some(address)
         }
@@ -198,7 +210,10 @@ fn collect_native_initializers(
             let target = memory.read_u64(slot).map_err(NativeExecutionError::GuestMemory)?;
             if target == 0 || target == u64::MAX { continue; }
             if !is_executable(target) {
-                return Err(NativeExecutionError::InvalidEntryPoint);
+                return Err(NativeExecutionError::DynamicInfo(format!(
+                    "DT_INIT_ARRAY[{}] target {:#x} (slot {:#x}) is outside executable PT_LOAD ranges [{}]",
+                    index, target, slot, executable_ranges
+                )));
             }
             init_array.push(target);
         }
