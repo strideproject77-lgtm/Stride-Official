@@ -1620,7 +1620,8 @@ impl<'a> ArtVm<'a> {
                                     | "(Ljava/lang/String;Z)Ljava/lang/Class;"
                             ))
                     {
-                        let name_id = args.first().and_then(Value::as_object)
+                        let name_argument = if target_class == "Ljava/lang/ClassLoader;" { args.get(1) } else { args.first() };
+                        let name_id = name_argument.and_then(Value::as_object)
                             .filter(|id| *id != 0)
                             .ok_or_else(|| format!("{} received a null class name at PC {}", target_name, pc))?;
                         let binary_name = self.heap.get_string(name_id)
