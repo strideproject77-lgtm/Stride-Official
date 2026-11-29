@@ -28,7 +28,7 @@ use crate::cocos2dx::Cocos2dxEngineBridge;
 use crate::audio::AudioSession;
 use crate::handler::{LooperCoordinator, RunnableQueue};
 use crate::native_activity::NativeActivityLauncher;
-use crate::native_execution::{NativeGuestImage, NativeLibraryStage};
+use crate::native_execution::{NativeGuestImage, NativeGuestProcess, NativeLibraryStage};
 use crate::arm64_guest::Arm64Cpu;
 
 /// Maps Android ActivityInfo.screenOrientation constants to the virtual display.
@@ -123,9 +123,13 @@ pub struct AndroidRuntime {
     pub pending_runnables: RunnableQueue,
     /// NativeActivity launch pipeline for Unity and C++ apps.
     pub native_activity_launcher: NativeActivityLauncher,
-    /// Materialized AArch64 guest memory images for loaded native libraries.
+    /// Legacy per-library execution views retained as a guarded fallback when
+    /// the complete dependency graph cannot be assembled into one process.
     pub native_images: HashMap<String, Arc<Mutex<NativeGuestImage>>>,
-    /// Isolated guest CPU used for executing constructors and native entry points.
+    /// Process-wide native address space used when the complete ARM64 dependency
+    /// graph has resolved successfully.
+    pub native_process: Option<NativeGuestProcess>,
+    /// Guest CPU used for native constructors and entry points.
     pub native_cpu: Arm64Cpu,
 }
 
@@ -255,6 +259,37 @@ impl AndroidRuntime {
             }
         }
 
+        // Build one process-wide guest address space only when the entire loaded
+        // dependency graph is valid. Partial graphs keep the established isolated
+        // image fallback; they are never mixed into a misleading shared process.
+        self.native_process = None;
+        if !self.native_linker.loaded_order.is_empty() && module_blockers.is_empty() {
+            match crate::native_process_linker::build_native_guest_process(&self.native_linker) {
+                Ok(process) => {
+                    self.diagnostics.record_detailed(
+                        DiagnosticSeverity::Info,
+                        "NativeExecution",
+                        "SHARED_NATIVE_PROCESS_READY",
+                        "Built one shared guest address space for the resolved ARM64 native dependency graph",
+                        Some(&format!("modules={}; stack={:#x}..{:#x}; shared Bionic heap enabled",
+                            self.native_linker.loaded_order.len(), process.stack_base, process.stack_top)),
+                        Some("Native constructors and JNI_OnLoad will use this process memory; guest-callable JNI callbacks and pthread scheduling remain separately gated"),
+                    );
+                    self.native_process = Some(process);
+                }
+                Err(error) => {
+                    self.diagnostics.record_detailed(
+                        DiagnosticSeverity::RuntimeError,
+                        "NativeExecution",
+                        "SHARED_NATIVE_PROCESS_BUILD_FAILED",
+                        "Could not assemble the complete native dependency graph into one process",
+                        Some(&format!("{:?}", error)),
+                        Some("The runtime will retain the guarded per-library fallback; cross-DSO execution is not enabled for this package"),
+                    );
+                }
+            }
+        }
+
         // 1. Materialize only modules whose relocations and DT_NEEDED closure are
         // complete. A module with transactional relocation failures still contains
         // unrelocated pointers (including DT_INIT_ARRAY entries); trying to parse it
@@ -271,7 +306,7 @@ impl AndroidRuntime {
                 );
                 continue;
             }
-            if !self.native_images.contains_key(soname) {
+            if self.native_process.is_none() && !self.native_images.contains_key(soname) {
                 match crate::native_execution::NativeGuestImage::from_native_linker(&self.native_linker, soname) {
                     Ok(guest_image) => {
                         let stage_name = guest_image.stage.as_str();
@@ -299,10 +334,76 @@ impl AndroidRuntime {
             }
         }
 
-        // 2. Execute static initializers (DT_INIT/DT_INIT_ARRAY) and JNI_OnLoad
-        // per dependency closure. A broken optional library must not prevent an
-        // unrelated, fully linked module from initializing.
+        // 2. Execute native startup in the shared address space. Dependency order
+        // and process-owned exactly-once state are enforced by NativeGuestProcess.
+        if self.native_process.is_some() {
+            let loaded_order = self.native_linker.loaded_order.clone();
+            for root_soname in &loaded_order {
+                let init_order = match self.native_linker.dependency_initialization_order(root_soname) {
+                    Ok(order) => order,
+                    Err(error) => {
+                        self.diagnostics.record_detailed(
+                            DiagnosticSeverity::RuntimeError, "NativeExecution",
+                            "SHARED_DEPENDENCY_ORDER_FAILED",
+                            &format!("Could not order shared native startup for {}: {}", root_soname, error),
+                            None, None,
+                        );
+                        continue;
+                    }
+                };
+                for soname in init_order {
+                    let process = match self.native_process.as_mut() {
+                        Some(process) => process,
+                        None => break,
+                    };
+                    match process.run_initializers_for_module(&soname, &mut self.native_cpu, 100_000) {
+                        Ok(reports) => self.diagnostics.record_detailed(
+                            DiagnosticSeverity::Info, "NativeExecution", "SHARED_INITIALIZERS_EXECUTED",
+                            &format!("Executed {} constructor(s) for {} in shared process memory", reports.len(), soname),
+                            None, None,
+                        ),
+                        Err(error) => {
+                            self.diagnostics.record_detailed(
+                                DiagnosticSeverity::RuntimeError, "NativeExecution", "SHARED_INITIALIZER_FAILED",
+                                &format!("Shared constructor execution failed for {}: {:?}", soname, error),
+                                None, Some("Do not continue this module's JNI startup after a constructor failure"),
+                            );
+                            continue;
+                        }
+                    }
+
+                    let has_jni_onload = process.resolve_export(&soname, "JNI_OnLoad").is_some();
+                    if has_jni_onload {
+                        match process.run_jni_onload_checked(&soname, &mut self.native_cpu, 100_000) {
+                            Ok(Some((report, version))) => self.diagnostics.record_detailed(
+                                DiagnosticSeverity::Info, "NativeExecution", "SHARED_JNI_ONLOAD_EXECUTED",
+                                &format!("JNI_OnLoad returned supported version {:#x} for {} in shared process memory ({} instructions)",
+                                    version, soname, report.instructions_executed),
+                                Some("The current guest JavaVM/JNIEnv table is still a limited compatibility boundary; this does not establish full JNI callback support"),
+                                None,
+                            ),
+                            Ok(None) => {},
+                            Err(error) => {
+                                self.diagnostics.record_detailed(
+                                    DiagnosticSeverity::RuntimeError, "NativeExecution", "SHARED_JNI_ONLOAD_FAILED",
+                                    &format!("Shared JNI_OnLoad failed for {}: {:?}", soname, error),
+                                    None, Some("Verify JNI version return and the guest JNI interface calls used by this library"),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    if let Ok(mut ready) = self.native_library_ready.lock() {
+                        ready.insert(soname.clone());
+                    }
+                }
+            }
+        }
+
+        // 2. Legacy isolated-image startup remains available only when the full
+        // dependency graph could not be assembled into a shared process.
         {
+        if self.native_process.is_none() {
             let loaded_order_clone = self.native_linker.loaded_order.clone();
             for root_soname in &loaded_order_clone {
                 let init_order = match self.native_linker.dependency_initialization_order(root_soname) {
@@ -470,8 +571,31 @@ impl AndroidRuntime {
                 }
             }
         }
+        }
 
         unresolved_modules
+    }
+
+    /// Execute an explicitly requested exported function in the shared process
+    /// memory. Callers cannot accidentally fall back to an isolated image.
+    pub fn run_shared_native_export(
+        &mut self,
+        soname: &str,
+        symbol: &str,
+        arguments: &[u64],
+        instruction_budget: u64,
+    ) -> Result<crate::arm64_guest::Arm64RunReport, String> {
+        let process = self.native_process.as_mut()
+            .ok_or_else(|| "shared native process is unavailable; dependency graph is incomplete".to_owned())?;
+        if let Ok(ready) = self.native_library_ready.lock() {
+            if !ready.contains(soname) {
+                return Err(format!("native module {} has not completed shared startup", soname));
+            }
+        } else {
+            return Err("native library readiness lock is poisoned".into());
+        }
+        process.run_export(soname, symbol, arguments, &mut self.native_cpu, instruction_budget)
+            .map_err(|error| format!("shared native export {}!{} failed: {:?}", soname, symbol, error))
     }
 
     pub fn load_resource_table(&mut self,data:&[u8])->Result<(),String>{let catalog=ResourceCatalog::parse(data)?;self.resources.merge(catalog.clone());self.shared_resource_catalog.lock().map_err(|_| "Resource catalog lock poisoned")?.merge(catalog);Ok(())}
@@ -674,6 +798,7 @@ impl AndroidRuntime {
             pending_runnables,
             native_activity_launcher: NativeActivityLauncher::new(),
             native_images: HashMap::new(),
+            native_process: None,
             native_cpu: Arm64Cpu::default(),
         }
     }
