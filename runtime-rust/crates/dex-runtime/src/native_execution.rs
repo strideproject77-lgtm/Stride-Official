@@ -341,9 +341,9 @@ fn dispatch_process_pthread(
         let id = cpu.x[0];
         let result_out = cpu.x[1];
         let Some(thread) = threads.get(&id) else { cpu.x[0] = 3; return Ok(true); }; // ESRCH
-        match thread.state {
+        match &thread.state {
             NativeGuestThreadState::Exited(result) => {
-                if result_out != 0 && memory.write_u64(result_out, result).is_err() {
+                if result_out != 0 && memory.write_u64(result_out, *result).is_err() {
                     cpu.x[0] = 14; // EFAULT
                     return Ok(true);
                 }
@@ -361,7 +361,7 @@ fn dispatch_process_pthread(
     if Some(call_id) == detach_id {
         let id = cpu.x[0];
         let Some(thread) = threads.get_mut(&id) else { cpu.x[0] = 3; return Ok(true); };
-        match thread.state {
+        match thread.state.clone() {
             NativeGuestThreadState::Runnable | NativeGuestThreadState::Exited(_) => {
                 thread.state = NativeGuestThreadState::Detached;
                 cpu.x[0] = 0;
@@ -1801,5 +1801,69 @@ mod tests {
         assert_eq!(image.memory.read_u64(vm_vtable + 9 * 8).unwrap(), 0);
         assert_eq!(image.memory.read_u64(env_vtable).unwrap(), 0);
         assert_eq!(image.memory.read_u64(env_vtable + 249 * 8).unwrap(), 0);
+    }
+}
+
+
+/// Regression coverage for the guest pthread ABI-to-scheduler bridge.
+#[cfg(test)]
+mod process_pthread_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn pthread_create_allocates_guest_stack_tls_and_returns_schedulable_id() {
+        let bionic = BionicEnvironment::new();
+        let mut memory = GuestMemory::new(0x1000, 0x4000).unwrap();
+        memory.configure_heap(2 * 1024 * 1024).unwrap();
+        let mut threads = HashMap::new();
+        let mut next_id = 1;
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[0] = 0x1100; // pthread_t*
+        cpu.x[1] = 0;      // default attributes
+        cpu.x[2] = 0x1200; // executable start routine
+        cpu.x[3] = 0xCAFE; // argument
+        let create = bionic.abi_call_id("pthread_create").unwrap();
+
+        assert!(dispatch_process_pthread(
+            create, &bionic, &mut cpu, &mut memory, &mut threads,
+            &mut next_id, &[(0x1000, 0x5000)],
+        ).unwrap());
+        assert_eq!(cpu.x[0], 0);
+        let id = memory.read_u64(0x1100).unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(next_id, 2);
+        let thread = threads.get(&id).unwrap();
+        assert_eq!(thread.cpu.pc, 0x1200);
+        assert_eq!(thread.cpu.x[0], 0xCAFE);
+        assert_eq!(thread.cpu.tpidr_el0, thread.tls_base);
+        assert_eq!(thread.state, NativeGuestThreadState::Runnable);
+    }
+
+    #[test]
+    fn pthread_join_reports_busy_until_cooperative_thread_exits() {
+        let bionic = BionicEnvironment::new();
+        let mut memory = GuestMemory::new(0x1000, 0x4000).unwrap();
+        memory.configure_heap(2 * 1024 * 1024).unwrap();
+        let mut threads = HashMap::new();
+        threads.insert(7, NativeGuestThread {
+            id: 7,
+            cpu: Arm64Cpu::default(),
+            stack_base: 0,
+            stack_top: 0,
+            tls_base: 0,
+            state: NativeGuestThreadState::Runnable,
+        });
+        let mut next_id = 8;
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[0] = 7;
+        cpu.x[1] = 0;
+        let join = bionic.abi_call_id("pthread_join").unwrap();
+
+        assert!(dispatch_process_pthread(
+            join, &bionic, &mut cpu, &mut memory, &mut threads,
+            &mut next_id, &[],
+        ).unwrap());
+        assert_eq!(cpu.x[0], 16); // EBUSY; no fake blocking success
+        assert_eq!(threads.get(&7).unwrap().state, NativeGuestThreadState::Runnable);
     }
 }
