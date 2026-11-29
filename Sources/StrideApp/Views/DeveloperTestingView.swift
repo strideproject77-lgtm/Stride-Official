@@ -243,7 +243,10 @@ struct DeveloperTestingView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .onAppear {\n            hasGitHubToken = GitHubTestLogPublisher.loadToken() != nil\n            runner.restoreIfAvailable(packages: packages)\n        }
+        .onAppear {
+            hasGitHubToken = GitHubTestLogPublisher.loadToken() != nil
+            runner.restoreIfAvailable(packages: packages)
+        }
     }
 
     private func iconName(for state: DeveloperBatchTestRow.State) -> String {
