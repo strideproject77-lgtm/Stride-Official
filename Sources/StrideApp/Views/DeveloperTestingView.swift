@@ -131,7 +131,7 @@ struct DeveloperTestingView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("AUTOMATIC GITHUB LOG UPLOAD")
                             .font(.system(size: 9, weight: .heavy)).tracking(1.2).foregroundStyle(accent)
-                        Text("After each Developer Mode run, Stride commits the full report, every numbered part and run metadata in one commit to the dedicated branch.")
+                        Text("After each Developer Mode run, Stride replaces the previous report with the latest full report, numbered parts and metadata in one commit. Only the latest run remains in the branch's current files.")
                             .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
                         Text("Repository: strideproject77-lgtm/Stride-Official")
                             .font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(muted)
