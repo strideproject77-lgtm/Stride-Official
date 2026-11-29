@@ -1,8 +1,9 @@
 # Native process address-space design audit
 
-**Status:** architecture audit; implementation not yet complete  
+**Status:** partial process-memory foundation implemented; integration and lifecycle work remain  
 **Branch:** main  
-**Audited source revision:** 57696329aa01b51e66e05421e58156369e77a5ef
+**Initial audit revision:** 57696329aa01b51e66e05421e58156369e77a5ef  
+**Follow-up implementation:** NativeGuestProcess added in 84341df3; PT_LOAD mapping hardening added in 6cd1d700
 
 ## Why this work is required
 
@@ -17,7 +18,7 @@ Evidence in the current source:
 - Linker exports and relocations are process-like/global in scope, but the backing guest mappings are image-local.
 - `BionicEnvironment` also contains a separate allocation-only `GuestAddressSpace` for its non-ABI value handlers. The native ABI path instead uses the active `GuestMemory` heap. These are distinct address stores and must not be confused or silently mixed.
 
-This means a relocation can contain a dependency module's address even though the calling image's interpreter memory cannot read or execute that address. A correct fix must provide one coherent process address space, not copy dependency bytes into unrelated per-image buffers.
+This meant a relocation could contain a dependency module's address even though the calling image's interpreter memory could not read or execute that address. A first process-level foundation has since been added as `NativeGuestProcess`: it accepts already-linked modules, builds one shared `GuestMemory`, maps their segment permissions, keeps process-wide export tables, and runs addresses through the shared interpreter memory. This is a new opt-in execution path; it does not automatically replace the older `NativeGuestImage::from_native_linker()` single-module path or wire itself into Android app launch.
 
 ## Required architecture
 
@@ -31,14 +32,14 @@ Introduce a process-owned address-space abstraction with:
 - Bounded allocation and checked address arithmetic.
 - Explicit mapping/unmapping and overlap rejection.
 - Guest heap allocation from process-owned memory rather than one heap per library.
-- Separate stack and TLS mappings per guest thread.
+- Separate stack and TLS mappings per guest thread. The current process object has one process stack and no guest thread scheduler.
 - A single source of truth for guest pointers used by ELF relocations, Bionic data symbols, JNI structures and guest instructions.
 
 Do not implement this by cloning each dependency's bytes into every image. That would create divergent copies of writable globals and break pointer identity.
 
 ### 2. Interpreter integration
 
-The interpreter currently takes `&mut GuestMemory` and assumes the full executable image is a single contiguous range. The process-memory refactor must update:
+The interpreter still takes `&mut GuestMemory` and assumes one contiguous backing allocation. `NativeGuestProcess` currently creates a bounded dense span from the lowest module address through the stack, while strict per-segment protections make unmapped gaps inaccessible. This is a useful first step, but it is not a sparse region-map implementation. Future work must update or deliberately retain this model while addressing:
 
 - Instruction fetch to find an executable mapped region containing PC.
 - Scalar and vector loads/stores to validate the full access against one mapped region and its permissions.
@@ -110,4 +111,20 @@ Implement `__libc_init` only as part of an explicit process startup sequence:
 
 This document records a source-level architecture finding, not an implementation claim. The current interpreter and image APIs are still image-local. Do not mark shared process memory, Bionic data symbols, pthread support, Android startup, HCR, Subway Surfers or any other native game as supported until their acceptance gates pass.
 
-The first code milestone should be the process-owned mapped-memory abstraction and interpreter access migration. Threading and startup depend on that foundation and should not be papered over with placeholder return values.
+## Implemented foundation and remaining gaps
+
+- `NativeGuestProcess::from_modules()` now maps multiple already-linked ARM64 modules into one mutable guest memory allocation.
+- It records per-module exports and executable ranges, installs per-segment permissions, adds one process stack and a process heap, and routes execution through the same memory used by SVC/Bionic handlers.
+- Regression coverage now checks multi-module mapping, executable-address classification, and rejection of overlapping segment ranges.
+- A follow-up fix copies only each PT_LOAD segment from the staging image. This prevents a second DSO's zero-filled staging-buffer gap from overwriting another DSO's real segment when their overall image spans overlap but their actual PT_LOAD ranges do not.
+
+Still missing:
+- A production caller that builds the complete `NativeGuestProcess` from the resolved dependency graph and uses it for all module execution.
+- Dependency-aware constructor orchestration and process-wide JNI_OnLoad/RegisterNatives lifecycle.
+- A true sparse region-backed memory model; current memory is a dense bounded span with protected gaps.
+- Per-thread stacks/TLS, guest scheduling, synchronization and pthread semantics.
+- Correct `__sF`, `optarg`, `_ctype_` data objects and process-wide Bionic allocator integration.
+- Android `__libc_init`/process startup sequencing.
+- Physical-device validation against an actual native APK.
+
+The next code milestone is to integrate `NativeGuestProcess` with the native linker and module lifecycle, then implement the remaining process startup and threading contracts. Do not mark native games playable from this foundation alone.
