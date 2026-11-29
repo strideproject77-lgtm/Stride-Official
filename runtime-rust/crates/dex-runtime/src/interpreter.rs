@@ -249,6 +249,54 @@ impl<'a> ArtVm<'a> {
         Ok(mirror)
     }
 
+    fn represented_class_descriptor(&self, mirror: u32) -> Result<String, String> {
+        if self.heap.get(mirror)
+            .map_err(|error| format!("Class mirror lookup failed: {:?}", error))?
+            .class_descriptor() != "Ljava/lang/Class;" {
+            return Err("object is not a java.lang.Class mirror".into());
+        }
+        let descriptor_id = self.heap.get_instance_field(
+            mirror, "__stride_represented_class_descriptor"
+        ).map_err(|error| format!("Class mirror descriptor lookup failed: {:?}", error))?
+            .as_object().filter(|id| *id != 0)
+            .ok_or("Class mirror has no represented descriptor")?;
+        self.heap.get_string(descriptor_id)
+            .map(|value| value.to_owned())
+            .map_err(|error| format!("Class mirror descriptor is invalid: {:?}", error))
+    }
+
+    fn resolve_class_mirror_from_name(&mut self, binary_name: &str, pc: usize) -> Result<u32, String> {
+        let descriptor = if binary_name.starts_with('[') {
+            binary_name.replace('.', "/")
+        } else {
+            format!("L{};", binary_name.replace('.', "/"))
+        };
+        let valid_descriptor = descriptor.starts_with('[')
+            || (descriptor.starts_with('L') && descriptor.ends_with(';') && descriptor.len() > 2);
+        if !valid_descriptor {
+            return Err(format!("Class loading received invalid class name {:?} at PC {}", binary_name, pc));
+        }
+        let component_descriptor = descriptor.trim_start_matches('[');
+        let primitive_component = matches!(
+            component_descriptor, "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D"
+        );
+        let known_in_current_dex = self.type_descriptors
+            .is_some_and(|types| types.iter().any(|candidate| candidate == component_descriptor));
+        let known_in_other_dex = self.dex_inventories
+            .is_some_and(|inventories| inventories.iter().any(|inventory| {
+                inventory.type_descriptors.iter().any(|candidate| candidate == component_descriptor)
+            }));
+        let known = primitive_component || known_in_current_dex || known_in_other_dex
+            || self.hierarchy.get_class(component_descriptor).is_some();
+        if !known {
+            return Err(format!(
+                "Class loading could not resolve {} ({} is absent from the loaded DEX type inventory) at PC {}",
+                binary_name, descriptor, pc
+            ));
+        }
+        self.get_or_create_class_mirror(&descriptor)
+    }
+
     /// Attaches the session recorder without coupling standalone VM tests to a global logger.
     pub fn attach_diagnostics(&mut self, diagnostics: &'a RuntimeDiagnostics) {
         self.diagnostics = Some(diagnostics);
@@ -1559,51 +1607,71 @@ impl<'a> ArtVm<'a> {
                     // class names in metadata instead of emitting const-class instructions.
                     // Resolve the binary name against the package's DEX type inventory and
                     // return the same stable Class mirror used by const-class.
-                    if target_class == "Ljava/lang/Class;"
-                        && target_name == "forName"
+                    if (target_class == "Ljava/lang/Class;" && target_name == "forName"
                         && matches!(
                             target_proto,
                             "(Ljava/lang/String;)Ljava/lang/Class;"
                                 | "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;"
-                        )
+                        ))
+                        || (target_class == "Ljava/lang/ClassLoader;" && target_name == "loadClass"
+                            && matches!(
+                                target_proto,
+                                "(Ljava/lang/String;)Ljava/lang/Class;"
+                                    | "(Ljava/lang/String;Z)Ljava/lang/Class;"
+                            ))
                     {
                         let name_id = args.first().and_then(Value::as_object)
                             .filter(|id| *id != 0)
-                            .ok_or_else(|| format!("Class.forName received a null name at PC {}", pc))?;
+                            .ok_or_else(|| format!("{} received a null class name at PC {}", target_name, pc))?;
                         let binary_name = self.heap.get_string(name_id)
-                            .map_err(|error| format!("Class.forName name is not a String at PC {}: {:?}", pc, error))?
+                            .map_err(|error| format!("{} name is not a String at PC {}: {:?}", target_name, pc, error))?
                             .to_owned();
-                        let descriptor = if binary_name.starts_with('[') {
-                            binary_name.replace('.', "/")
-                        } else {
-                            format!("L{};", binary_name.replace('.', "/"))
-                        };
-                        let valid_descriptor = descriptor.starts_with('[')
-                            || (descriptor.starts_with('L') && descriptor.ends_with(';')
-                                && descriptor.len() > 2);
-                        if !valid_descriptor {
-                            return Err(format!("Class.forName received invalid class name {:?} at PC {}", binary_name, pc));
-                        }
-                        let component_descriptor = descriptor.trim_start_matches('[');
-                        let primitive_array_component = matches!(
-                            component_descriptor, "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D"
-                        );
-                        let known_in_current_dex = self.type_descriptors
-                            .is_some_and(|types| types.iter().any(|candidate| candidate == component_descriptor));
-                        let known_in_other_dex = self.dex_inventories
-                            .is_some_and(|inventories| inventories.iter().any(|inventory| {
-                                inventory.type_descriptors.iter().any(|candidate| candidate == component_descriptor)
-                            }));
-                        let known = primitive_array_component || known_in_current_dex || known_in_other_dex
-                            || self.hierarchy.get_class(component_descriptor).is_some();
-                        if !known {
-                            return Err(format!(
-                                "Class.forName could not resolve {} ({} is absent from the loaded DEX type inventory) at PC {}",
-                                binary_name, descriptor, pc
-                            ));
-                        }
-                        let mirror = self.get_or_create_class_mirror(&descriptor)?;
+                        let mirror = self.resolve_class_mirror_from_name(&binary_name, pc)?;
                         pending_result = Some(Value::Object(mirror));
+                        pc += 3;
+                        continue;
+                    }
+
+                    // java.lang.Class reflection must return stable mirrors rather
+                    // than unresolved-call nulls. This is used by framework code
+                    // that inspects array component types before Array.newInstance.
+                    if target_class == "Ljava/lang/Class;" && target_name == "getComponentType"
+                        && target_proto == "()Ljava/lang/Class;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.getComponentType receiver is null at PC {}", pc))?;
+                        let descriptor = self.represented_class_descriptor(receiver)?;
+                        let result = match descriptor.strip_prefix('[') {
+                            Some(component) => Value::Object(self.get_or_create_class_mirror(component)?),
+                            None => Value::Null,
+                        };
+                        pending_result = Some(result);
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/Class;" && target_name == "isArray"
+                        && target_proto == "()Z"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.isArray receiver is null at PC {}", pc))?;
+                        let descriptor = self.represented_class_descriptor(receiver)?;
+                        pending_result = Some(Value::Int(if descriptor.starts_with('[') { 1 } else { 0 }));
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/Class;" && target_name == "isPrimitive"
+                        && target_proto == "()Z"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.isPrimitive receiver is null at PC {}", pc))?;
+                        let descriptor = self.represented_class_descriptor(receiver)?;
+                        let primitive = matches!(descriptor.as_str(), "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D");
+                        pending_result = Some(Value::Int(if primitive { 1 } else { 0 }));
                         pc += 3;
                         continue;
                     }
