@@ -217,6 +217,15 @@ impl AndroidRuntime {
                 Some("Implement the missing relocation kinds or load the required dependency libraries before native execution"),
             );
         }
+        let mut module_blockers: HashMap<String, Vec<String>> = HashMap::new();
+        for issue in &relocation_issues {
+            if let Some((soname, detail)) = issue.split_once(": ") {
+                module_blockers.entry(soname.to_owned())
+                    .or_default()
+                    .push(format!("unresolved relocation: {}", detail));
+            }
+        }
+
         let mut unresolved_modules = 0usize;
         for soname in &self.native_linker.loaded_order {
             let unresolved = match self.native_linker.unresolved_dependencies(soname) {
@@ -232,6 +241,9 @@ impl AndroidRuntime {
             };
             if !unresolved.is_empty() {
                 unresolved_modules += 1;
+                module_blockers.entry(soname.clone())
+                    .or_default()
+                    .push(format!("unloaded DT_NEEDED dependencies: {}", unresolved.join(", ")));
                 self.diagnostics.record_detailed(
                     DiagnosticSeverity::MissingApi,
                     "NativeLinker",
@@ -243,8 +255,22 @@ impl AndroidRuntime {
             }
         }
 
-        // 1. Materialize NativeGuestImage for every loaded module
+        // 1. Materialize only modules whose relocations and DT_NEEDED closure are
+        // complete. A module with transactional relocation failures still contains
+        // unrelocated pointers (including DT_INIT_ARRAY entries); trying to parse it
+        // as executable would produce misleading secondary InvalidEntryPoint errors.
         for soname in &self.native_linker.loaded_order {
+            if let Some(blockers) = module_blockers.get(soname) {
+                self.diagnostics.record_detailed(
+                    DiagnosticSeverity::MissingApi,
+                    "NativeExecution",
+                    "NATIVE_IMAGE_MATERIALIZATION_BLOCKED",
+                    &format!("Skipping guest image materialization for {} because linking is incomplete", soname),
+                    Some(&blockers.join("\n")),
+                    Some("Resolve the module's relocation symbols and all DT_NEEDED dependencies before materialization"),
+                );
+                continue;
+            }
             if !self.native_images.contains_key(soname) {
                 match crate::native_execution::NativeGuestImage::from_native_linker(&self.native_linker, soname) {
                     Ok(guest_image) => {
@@ -313,11 +339,10 @@ impl AndroidRuntime {
                         }
                         _ => {}
                     }
-                    let prefix = format!("{}:", dependency);
-                    if let Some(issue) = relocation_issues.iter().find(|issue| issue.starts_with(&prefix)) {
+                    if let Some(blockers) = module_blockers.get(dependency) {
                         blocked_reason = Some(format!(
-                            "{} has unresolved relocations: {}",
-                            dependency, issue
+                            "{} is not link-ready:\n{}",
+                            dependency, blockers.join("\n")
                         ));
                         break;
                     }
@@ -3009,6 +3034,59 @@ impl AndroidRuntime {
 #[cfg(test)]
 mod framework_bridge_tests {
     use super::*;
+
+    #[test]
+    fn native_module_with_unresolved_relocation_is_not_materialized() {
+        use crate::bionic::{LoadedNativeModule, PlannedNativeRelocation};
+        use stride_elf_inspector::{DynamicSymbol, Relocation, RelocationKind};
+        use stride_native_loader::NativeImagePlan;
+
+        let mut runtime = AndroidRuntime::new("com.stride.test");
+        let load_bias = 0x0000_7000_0000_0000u64;
+        runtime.native_linker.modules.insert(
+            "libincomplete.so".to_string(),
+            LoadedNativeModule {
+                name: "libincomplete.so".to_string(),
+                architecture: stride_elf_inspector::ElfArchitecture::Aarch64,
+                plan: NativeImagePlan {
+                    load_bias,
+                    image_virtual_start: 0,
+                    image_size: 16,
+                    pages: Vec::new(),
+                    segment_copies: Vec::new(),
+                    architecture: stride_elf_inspector::ElfArchitecture::Aarch64,
+                },
+                mapped_image: vec![0; 16],
+                relocations: vec![PlannedNativeRelocation {
+                    relocation: Relocation {
+                        kind: RelocationKind::Rela,
+                        offset: 0,
+                        symbol_index: 1,
+                        relocation_type: 257,
+                        addend: Some(0),
+                    },
+                    image_offset: Some(0),
+                }],
+                dynamic_symbols: vec![
+                    DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
+                    DynamicSymbol { index: 1, name: "missing_native_symbol".into(), value: 0, size: 0, binding: 1, symbol_type: 0, section_index: 0 },
+                ],
+                load_bias,
+                exported_symbols: HashMap::new(),
+                needed_libraries: Vec::new(),
+                dynamic_tags: Vec::new(),
+                has_jni_onload: false,
+                jni_onload_address: None,
+            },
+        );
+        runtime.native_linker.loaded_order.push("libincomplete.so".to_string());
+
+        runtime.finish_native_loading();
+        assert!(
+            !runtime.native_images.contains_key("libincomplete.so"),
+            "a module with uncommitted relocations must not be materialized"
+        );
+    }
 
     #[test]
     fn activity_get_intent_returns_the_attached_launch_intent() {
