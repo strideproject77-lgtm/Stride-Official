@@ -1229,7 +1229,13 @@ impl NativeLinker {
                         // Weak undefined symbols still participate in normal ELF lookup.
                         // Only use the ABI-mandated zero fallback after dependency/global lookup fails.
                         self.resolve_dependency_symbol(&soname, &symbol.name)
-                            .or_else(|| if symbol.binding == 2 { Some(0) } else { None })
+                            .or_else(|| {
+                                if symbol.binding == 2 && self.bionic.resolve_symbol(&symbol.name).is_none() {
+                                    Some(0)
+                                } else {
+                                    None
+                                }
+                            })
                     }
                 };
 
@@ -1858,6 +1864,58 @@ mod tests {
         assert!(issues.is_empty(), "{issues:?}");
         let value = u64::from_le_bytes(linker.modules["libweak_fallback.so"].mapped_image[0..8].try_into().unwrap());
         assert_eq!(value, 0x55, "weak unresolved symbol contributes S=0, preserving RELA addend");
+    }
+
+    #[test]
+    fn weak_undefined_known_bionic_symbol_does_not_hide_missing_guest_thunk() {
+        let mut linker = NativeLinker::new();
+        let load_bias = 0x0000_7000_0000_0000u64;
+        let module = LoadedNativeModule {
+            name: "libweak_bionic.so".to_string(),
+            architecture: ElfArchitecture::Aarch64,
+            plan: NativeImagePlan {
+                load_bias,
+                image_virtual_start: 0x1000,
+                image_size: 8,
+                pages: Vec::new(),
+                segment_copies: Vec::new(),
+                architecture: ElfArchitecture::Aarch64,
+            },
+            mapped_image: vec![0; 8],
+            relocations: vec![PlannedNativeRelocation {
+                relocation: Relocation {
+                    kind: RelocationKind::Rela,
+                    offset: 0x1000,
+                    symbol_index: 1,
+                    relocation_type: 257,
+                    addend: Some(0),
+                },
+                image_offset: Some(0),
+            }],
+            dynamic_symbols: vec![
+                DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
+                DynamicSymbol { index: 1, name: "pthread_join".into(), value: 0, size: 0, binding: 2, symbol_type: 2, section_index: 0 },
+            ],
+            load_bias,
+            exported_symbols: HashMap::new(),
+            needed_libraries: Vec::new(),
+            dynamic_tags: Vec::new(),
+            has_jni_onload: false,
+            jni_onload_address: None,
+        };
+        linker.modules.insert("libweak_bionic.so".to_string(), module);
+        linker.loaded_order.push("libweak_bionic.so".to_string());
+
+        let issues = linker.apply_relocations();
+        assert!(issues.iter().any(|issue|
+            issue.contains("Bionic builtin pthread_join")
+                && issue.contains("no guest ABI thunk/address")
+        ), "{issues:?}");
+        assert_eq!(
+            linker.modules["libweak_bionic.so"].mapped_image,
+            vec![0; 8],
+            "a known but unimplemented Bionic import must not be silently relocated to zero"
+        );
     }
 
     #[test]
