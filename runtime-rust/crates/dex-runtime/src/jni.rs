@@ -2529,7 +2529,7 @@ mod tests {
 
         let get_path = registry.find("Ljava/io/File;", "getPath", "()Ljava/lang/String;").unwrap().clone();
         let path_id = get_path(&mut env, &[Value::Object(file)]).unwrap()
-            .and_then(Value::as_object).unwrap();
+            .and_then(|value| value.as_object()).unwrap();
         assert_eq!(env.get_string_utf(path_id).unwrap(), "/data/user/0/example/cache/data.bin");
 
         let string_path = env.new_string_utf("/data/user/0/example/files").unwrap();
@@ -2539,7 +2539,7 @@ mod tests {
         ).unwrap().clone();
         string_constructor(&mut env, &[Value::Object(second), Value::Object(string_path)]).unwrap();
         let second_path = get_path(&mut env, &[Value::Object(second)]).unwrap()
-            .and_then(Value::as_object).unwrap();
+            .and_then(|value| value.as_object()).unwrap();
         assert_eq!(env.get_string_utf(second_path).unwrap(), "/data/user/0/example/files");
     }
 
