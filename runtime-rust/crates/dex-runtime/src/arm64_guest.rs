@@ -314,6 +314,25 @@ pub fn run_aarch64(
     code_start: u64,
     instruction_budget: u64,
 ) -> Result<Arm64RunReport, Arm64Error> {
+    run_aarch64_with_trap_handler(cpu, memory, code_start, instruction_budget, |immediate, _, _| {
+        Err(Arm64Error::UnsupportedInstruction(0xD400_0001 | ((immediate as u32) << 5)))
+    })
+}
+
+/// Execute AArch64 code while allowing the runtime to handle explicit SVC
+/// instructions at the guest ABI boundary. The handler receives the 16-bit
+/// SVC immediate and mutable guest CPU/memory; no host function pointer is
+/// ever placed in guest memory. Returning an error stops execution closed.
+pub fn run_aarch64_with_trap_handler<F>(
+    cpu: &mut Arm64Cpu,
+    memory: &mut GuestMemory,
+    code_start: u64,
+    instruction_budget: u64,
+    mut trap_handler: F,
+) -> Result<Arm64RunReport, Arm64Error>
+where
+    F: FnMut(u16, &mut Arm64Cpu, &mut GuestMemory) -> Result<(), Arm64Error>,
+{
     if instruction_budget == 0 { return Err(Arm64Error::InstructionLimit); }
     if instruction_budget > MAX_INSTRUCTIONS_PER_RUN { return Err(Arm64Error::InstructionLimit); }
     if memory.is_empty() { return Err(Arm64Error::EmptyCode); }
@@ -336,6 +355,15 @@ pub fn run_aarch64(
         executed_this_run += 1;
 
         if instruction == 0xD503201F { continue; } // NOP
+
+        // SVC is the explicit guest-to-runtime transition used by synthetic
+        // Bionic/JNI thunks. The immediate is a runtime-owned dispatch ID,
+        // not a syscall number passed to the host operating system.
+        if instruction & 0xFFE0_001F == 0xD400_0001 {
+            let immediate = ((instruction >> 5) & 0xFFFF) as u16;
+            trap_handler(immediate, cpu, memory)?;
+            continue;
+        }
 
         // Unconditional immediate branch: B / BL.
         if instruction & 0x7C00_0000 == 0x1400_0000 {
@@ -1049,6 +1077,40 @@ mod tests {
         assert_eq!(cpu.x[0], 12);
         assert_eq!(report.stop_reason, Arm64StopReason::Halted);
         assert_eq!(report.instructions_executed, 3);
+    }
+
+    #[test]
+    fn svc_dispatches_to_runtime_handler_and_resumes_guest() {
+        // SVC #0x42; ADD X0, X0, #1; RET
+        let svc = 0xD400_0001 | (0x42u32 << 5);
+        let mut memory = words(0x1800, &[svc, 0x91000400, 0xD65F03C0]);
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[0] = 40;
+        cpu.x[30] = 0;
+        let mut observed = Vec::new();
+
+        let report = run_aarch64_with_trap_handler(
+            &mut cpu, &mut memory, 0x1800, 8,
+            |immediate, guest_cpu, _guest_memory| {
+                observed.push(immediate);
+                guest_cpu.x[0] = guest_cpu.x[0].wrapping_add(1);
+                Ok(())
+            },
+        ).unwrap();
+
+        assert_eq!(observed, vec![0x42]);
+        assert_eq!(cpu.x[0], 42);
+        assert_eq!(report.stop_reason, Arm64StopReason::Halted);
+        assert_eq!(report.instructions_executed, 3);
+    }
+
+    #[test]
+    fn svc_without_runtime_handler_fails_closed() {
+        let svc = 0xD400_0001 | (0x7Fu32 << 5);
+        let mut memory = words(0x1900, &[svc]);
+        let mut cpu = Arm64Cpu::default();
+        let result = run_aarch64(&mut cpu, &mut memory, 0x1900, 1);
+        assert_eq!(result, Err(Arm64Error::UnsupportedInstruction(svc)));
     }
 
     #[test]
