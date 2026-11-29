@@ -225,6 +225,27 @@ fn collect_native_initializers(
 }
 
 
+/// Lifecycle state for a cooperatively scheduled guest thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeGuestThreadState {
+    Runnable,
+    Exited(u64),
+    Joined,
+    Detached,
+    Failed(String),
+}
+
+/// AArch64 register context plus independently allocated guest stack and TLS.
+#[derive(Debug)]
+pub struct NativeGuestThread {
+    pub id: u64,
+    pub cpu: Arm64Cpu,
+    pub stack_base: u64,
+    pub stack_top: u64,
+    pub tls_base: u64,
+    pub state: NativeGuestThreadState,
+}
+
 /// One Android process-wide guest address space shared by all loaded native modules.
 /// Unlike NativeGuestImage (a single-module diagnostic/execution view), this type
 /// maps every linked module at its assigned guest address so cross-DSO pointers
@@ -240,6 +261,8 @@ pub struct NativeGuestProcess {
     initialized_modules: HashSet<String>,
     jni_onload_executed: HashSet<String>,
     registered_natives: HashMap<(String, String, String), u64>,
+    guest_threads: HashMap<u64, NativeGuestThread>,
+    next_guest_thread_id: u64,
     pub bionic: BionicEnvironment,
 }
 
@@ -366,8 +389,132 @@ impl NativeGuestProcess {
         Ok(Self {
             memory, stack_base, stack_top, module_exports, executable_ranges,
             module_initializers, initialized_modules: HashSet::new(),
-            jni_onload_executed: HashSet::new(), registered_natives: HashMap::new(), bionic,
+            jni_onload_executed: HashSet::new(), registered_natives: HashMap::new(),
+            guest_threads: HashMap::new(), next_guest_thread_id: 1, bionic,
         })
+    }
+
+    /// Create a cooperative guest thread with its own bounded stack and TLS block.
+    /// This is a runtime primitive; pthread_create is not advertised as supported
+    /// until its Bionic ABI callback is connected to this scheduler.
+    pub fn create_guest_thread(
+        &mut self,
+        entry: u64,
+        argument: u64,
+        stack_size: usize,
+        tls_size: usize,
+    ) -> Result<u64, NativeExecutionError> {
+        if !self.is_executable_address(entry)
+            || !(16 * 1024..=1024 * 1024).contains(&stack_size)
+            || !(256..=64 * 1024).contains(&tls_size) {
+            return Err(NativeExecutionError::InvalidEntryPoint);
+        }
+        let stack_base = self.memory.heap_allocate(stack_size)
+            .map_err(NativeExecutionError::GuestMemory)?;
+        let tls_base = match self.memory.heap_allocate(tls_size) {
+            Ok(address) => address,
+            Err(error) => {
+                let _ = self.memory.heap_free(stack_base);
+                return Err(NativeExecutionError::GuestMemory(error));
+            }
+        };
+        let id = self.next_guest_thread_id;
+        let Some(next_id) = id.checked_add(1) else {
+            let _ = self.memory.heap_free(tls_base);
+            let _ = self.memory.heap_free(stack_base);
+            return Err(NativeExecutionError::DynamicInfo("guest thread ID space exhausted".into()));
+        };
+        let stack_top = stack_base.checked_add(stack_size as u64)
+            .ok_or(NativeExecutionError::EntryAddressOverflow)? & !0xF;
+        let mut cpu = Arm64Cpu::default();
+        cpu.pc = entry;
+        cpu.sp = stack_top;
+        cpu.x[0] = argument;
+        cpu.x[30] = 0;
+        cpu.tpidr_el0 = tls_base;
+        self.guest_threads.insert(id, NativeGuestThread {
+            id, cpu, stack_base, stack_top, tls_base, state: NativeGuestThreadState::Runnable,
+        });
+        self.next_guest_thread_id = next_id;
+        Ok(id)
+    }
+
+    /// Run one bounded cooperative slice. Budget exhaustion leaves the thread
+    /// runnable; RET to the zero return address marks it exited.
+    pub fn run_guest_thread_slice(
+        &mut self,
+        thread_id: u64,
+        instruction_budget: u64,
+    ) -> Result<Arm64RunReport, NativeExecutionError> {
+        let mut thread = self.guest_threads.remove(&thread_id)
+            .ok_or_else(|| NativeExecutionError::DynamicInfo(format!("unknown guest thread {thread_id}")))?;
+        if thread.state != NativeGuestThreadState::Runnable {
+            self.guest_threads.insert(thread_id, thread);
+            return Err(NativeExecutionError::DynamicInfo("guest thread is not runnable".into()));
+        }
+        let start_pc = thread.cpu.pc;
+        let bionic = self.bionic.clone();
+        let result = run_aarch64_with_trap_handler(
+            &mut thread.cpu,
+            &mut self.memory,
+            start_pc,
+            instruction_budget,
+            move |call_id, guest_cpu, guest_memory| {
+                bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|_| {
+                    Arm64Error::UnsupportedInstruction(0xD400_0001u32 | ((call_id as u32) << 5))
+                })
+            },
+        );
+        match result {
+            Ok(report) => {
+                if report.stop_reason == crate::arm64_guest::Arm64StopReason::Halted {
+                    thread.state = NativeGuestThreadState::Exited(thread.cpu.x[0]);
+                }
+                self.guest_threads.insert(thread_id, thread);
+                Ok(report)
+            }
+            Err(error) => {
+                thread.state = NativeGuestThreadState::Failed(format!("{:?}", error));
+                self.guest_threads.insert(thread_id, thread);
+                Err(NativeExecutionError::GuestMemory(error))
+            }
+        }
+    }
+
+    /// Join only an already-exited thread. A running thread returns a would-block
+    /// error instead of fabricating a successful join result.
+    pub fn join_guest_thread(&mut self, thread_id: u64) -> Result<u64, NativeExecutionError> {
+        let thread = self.guest_threads.get_mut(&thread_id)
+            .ok_or_else(|| NativeExecutionError::DynamicInfo(format!("unknown guest thread {thread_id}")))?;
+        match thread.state {
+            NativeGuestThreadState::Exited(value) => {
+                thread.state = NativeGuestThreadState::Joined;
+                Ok(value)
+            }
+            NativeGuestThreadState::Runnable => Err(NativeExecutionError::DynamicInfo(
+                "guest thread has not exited; cooperative join would block".into(),
+            )),
+            NativeGuestThreadState::Failed(ref reason) => Err(NativeExecutionError::DynamicInfo(
+                format!("guest thread failed: {reason}"),
+            )),
+            _ => Err(NativeExecutionError::DynamicInfo("guest thread is already joined or detached".into())),
+        }
+    }
+
+    pub fn detach_guest_thread(&mut self, thread_id: u64) -> Result<(), NativeExecutionError> {
+        let thread = self.guest_threads.get_mut(&thread_id)
+            .ok_or_else(|| NativeExecutionError::DynamicInfo(format!("unknown guest thread {thread_id}")))?;
+        match thread.state {
+            NativeGuestThreadState::Runnable | NativeGuestThreadState::Exited(_) => {
+                thread.state = NativeGuestThreadState::Detached;
+                Ok(())
+            }
+            _ => Err(NativeExecutionError::DynamicInfo("guest thread cannot be detached in its current state".into())),
+        }
+    }
+
+    pub fn guest_thread_state(&self, thread_id: u64) -> Option<&NativeGuestThreadState> {
+        self.guest_threads.get(&thread_id).map(|thread| &thread.state)
     }
 
     /// Execute DT_INIT and DT_INIT_ARRAY exactly once in the shared process
