@@ -11,11 +11,18 @@ use stride_elf_inspector::{Relocation, RelocationKind};
 use crate::types::Value;
 use crate::jni::JniEnv;
 use crate::arm64_guest::{
-    read_aapcs64_arguments, write_aapcs64_return, Arm64AbiType, Arm64AbiValue,
-    Arm64Cpu, Arm64Error, GuestMemory,
+    read_aapcs64_arguments, write_aapcs64_return, run_aarch64_with_trap_handler,
+    Arm64AbiType, Arm64AbiValue, Arm64Cpu, Arm64Error, GuestMemory,
 };
 
 pub type BionicFn = Arc<dyn Fn(&[Value]) -> Result<Value, String> + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CxaExitCallback {
+    function: u64,
+    argument: u64,
+    dso_handle: u64,
+}
 
 
 /// Bounded guest address space used by Bionic pointer-taking functions.
@@ -158,6 +165,7 @@ pub struct BionicEnvironment {
     abi_calls: HashMap<u16, (String, Vec<Arm64AbiType>, Arm64AbiType)>,
     abi_call_names: HashMap<String, u16>,
     next_abi_call_id: u16,
+    cxa_callbacks: Arc<Mutex<Vec<CxaExitCallback>>>,
 }
 
 impl std::fmt::Debug for BionicEnvironment {
@@ -178,6 +186,7 @@ impl Default for BionicEnvironment {
             abi_calls: HashMap::new(),
             abi_call_names: HashMap::new(),
             next_abi_call_id: 1,
+            cxa_callbacks: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -261,6 +270,71 @@ impl BionicEnvironment {
             .ok_or_else(|| format!("unknown Bionic ABI call ID {}", id))?;
         let raw_arguments = read_aapcs64_arguments(cpu, guest_memory, argument_types)
             .map_err(|error| format!("{} argument marshalling failed: {:?}", name, error))?;
+
+        if name == "__cxa_atexit" {
+            let integer = |index: usize| -> Result<u64, String> {
+                match raw_arguments.get(index) {
+                    Some(Arm64AbiValue::Integer(value)) => Ok(*value),
+                    _ => Err(format!("__cxa_atexit received invalid argument {}", index)),
+                }
+            };
+            let callback = integer(0)?;
+            if callback == 0 { return Err("__cxa_atexit callback pointer is null".into()); }
+            let entry = CxaExitCallback {
+                function: callback,
+                argument: integer(1)?,
+                dso_handle: integer(2)?,
+            };
+            self.cxa_callbacks.lock().map_err(|_| "__cxa_atexit registry lock poisoned")?.push(entry);
+            return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(0))
+                .map_err(|error| format!("__cxa_atexit return marshalling failed: {:?}", error));
+        }
+
+        if name == "__cxa_finalize" {
+            let dso_handle = match raw_arguments.first() {
+                Some(Arm64AbiValue::Integer(value)) => *value,
+                _ => return Err("__cxa_finalize received an invalid DSO handle".into()),
+            };
+            let callbacks = {
+                let mut registry = self.cxa_callbacks.lock().map_err(|_| "__cxa_finalize registry lock poisoned")?;
+                let mut selected = Vec::new();
+                registry.retain(|entry| {
+                    if dso_handle == 0 || entry.dso_handle == dso_handle {
+                        selected.push(*entry);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                selected
+            };
+            let original_cpu = cpu.clone();
+            let execution = (|| -> Result<(), String> {
+                for callback in callbacks.into_iter().rev() {
+                    let mut callback_cpu = original_cpu.clone();
+                    callback_cpu.x[0] = callback.argument;
+                    callback_cpu.x[30] = 0;
+                    callback_cpu.pc = callback.function;
+                    callback_cpu.halted = false;
+                    run_aarch64_with_trap_handler(
+                        &mut callback_cpu,
+                        guest_memory,
+                        callback.function,
+                        1_000_000,
+                        |nested_id, nested_cpu, nested_memory| {
+                            self.invoke_abi(nested_id, nested_cpu, nested_memory).map_err(|_| {
+                                Arm64Error::UnsupportedInstruction(0xD400_0001u32 | ((nested_id as u32) << 5))
+                            })
+                        },
+                    ).map_err(|error| format!("__cxa_finalize callback {:#x} failed: {:?}", callback.function, error))?;
+                }
+                Ok(())
+            })();
+            *cpu = original_cpu;
+            execution?;
+            return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(0))
+                .map_err(|error| format!("__cxa_finalize return marshalling failed: {:?}", error));
+        }
 
         if matches!(name.as_str(), "malloc" | "calloc" | "realloc" | "free" | "memset" | "memcpy" | "memmove" | "memcmp" | "strlen") {
             let integer = |index: usize| -> Result<u64, String> {
@@ -694,6 +768,11 @@ impl BionicEnvironment {
         // These APIs receive pointers into the currently executing guest image.
         // Their guest thunks use GuestMemory, while the older managed-runtime
         // handlers above continue using the isolated BionicAddressSpace.
+        self.register_guest_memory_abi("__cxa_atexit",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::Pointer],
+            Arm64AbiType::I32).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("__cxa_finalize",
+            &[Arm64AbiType::Pointer], Arm64AbiType::U64).expect("static Bionic ABI table fits");
         self.register_guest_memory_abi("malloc",
             &[Arm64AbiType::U64], Arm64AbiType::Pointer).expect("static Bionic ABI table fits");
         self.register_guest_memory_abi("calloc",
@@ -1526,6 +1605,33 @@ mod tests {
         guest.run_export("guest_entry", &[], &mut cpu, 32).unwrap();
         let actual = f64::from_bits(cpu.v[0] as u64);
         assert!((actual - 0.5f64.sin()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bionic_cxa_finalize_runs_matching_callbacks_in_reverse_order() {
+        let env = BionicEnvironment::new();
+        let mut memory = GuestMemory::new(0x1000, 0x1000).unwrap();
+        // MOVZ X1,#0x1020; STR X0,[X1]; RET
+        memory.write_u32(0x1000, 0xD2820401).unwrap();
+        memory.write_u32(0x1004, 0xF9000020).unwrap();
+        memory.write_u32(0x1008, 0xD65F03C0).unwrap();
+        let mut cpu = Arm64Cpu::default();
+
+        let register = env.abi_call_id("__cxa_atexit").unwrap();
+        cpu.x[0] = 0x1000;
+        cpu.x[1] = 0xABCD;
+        cpu.x[2] = 0x55;
+        env.invoke_abi(register, &mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.x[0], 0);
+
+        let finalize = env.abi_call_id("__cxa_finalize").unwrap();
+        cpu.x[0] = 0x77; // Different DSO: callback must remain registered.
+        env.invoke_abi(finalize, &mut cpu, &mut memory).unwrap();
+        assert_eq!(memory.read_u64(0x1020).unwrap(), 0);
+
+        cpu.x[0] = 0x55;
+        env.invoke_abi(finalize, &mut cpu, &mut memory).unwrap();
+        assert_eq!(memory.read_u64(0x1020).unwrap(), 0xABCD);
     }
 
     #[test]
