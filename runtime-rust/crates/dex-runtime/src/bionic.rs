@@ -765,6 +765,21 @@ impl BionicEnvironment {
             Err("Native library called Bionic abort()".into())
         });
 
+        // Keep unresolved function imports linkable only through explicit,
+        // fail-closed guest thunks. These entries do not claim that the required
+        // scheduler or process-startup semantics are implemented: invocation
+        // returns a runtime error instead of a fabricated success value.
+        self.register_abi("__libc_init",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::Pointer],
+            Arm64AbiType::U64,
+            |_| Err("__libc_init requires Android process-startup and structor orchestration".into()))
+            .expect("static Bionic ABI table fits");
+        self.register_abi("pthread_create",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::Pointer],
+            Arm64AbiType::I32,
+            |_| Err("pthread_create requires the guest-thread scheduler".into()))
+            .expect("static Bionic ABI table fits");
+
         // These APIs receive pointers into the currently executing guest image.
         // Their guest thunks use GuestMemory, while the older managed-runtime
         // handlers above continue using the isolated BionicAddressSpace.
@@ -1512,6 +1527,21 @@ mod tests {
         assert!(linker.apply_relocations().is_empty());
         let image = &linker.modules["libfixture.so"].mapped_image;
         assert_eq!(u64::from_le_bytes(image[0..8].try_into().unwrap()), load_bias + 0x20);
+    }
+
+    #[test]
+    fn unsupported_thread_and_process_startup_apis_are_linkable_but_fail_closed() {
+        let env = BionicEnvironment::new();
+        let mut memory = GuestMemory::new(0x1000, 64).unwrap();
+        let mut cpu = Arm64Cpu::default();
+
+        let pthread_create = env.abi_call_id("pthread_create").expect("typed pthread thunk");
+        assert!(env.invoke_abi(pthread_create, &mut cpu, &mut memory)
+            .unwrap_err().contains("guest-thread scheduler"));
+
+        let libc_init = env.abi_call_id("__libc_init").expect("typed libc-init thunk");
+        assert!(env.invoke_abi(libc_init, &mut cpu, &mut memory)
+            .unwrap_err().contains("process-startup"));
     }
 
     #[test]
