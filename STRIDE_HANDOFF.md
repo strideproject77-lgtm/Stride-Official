@@ -1941,3 +1941,11 @@ Not claimed / still outstanding:
 - No game compatibility claim follows from this work.
 
 Repository/branch: `strideproject77-lgtm/Stride-Official`, `main` only. Infinity remains separate.
+
+
+## 2026-11-29 — native runtime CI verification and unsigned test build
+
+- Commit `4afbe27ea23a29798d7d991516dd61631863146e` passed GitHub Actions run #1212: complete Rust runtime test suite succeeded, the iOS-target Rust static library built, the device XCFramework was created, Xcode project generation and package resolution succeeded, and the Release iPhone app compile completed successfully.
+- This is CI compile/test evidence only. It does not establish on-device Android APK compatibility.
+- The current shared-process JNI table is still a limited compatibility boundary, Bionic pthread entry points remain unsupported, and Android `__libc_init` / target process-entry ABI remain outstanding as recorded above.
+- The next workflow run is explicitly requested to package an unsigned IPA only after its Rust tests and iOS compile validation pass. No signing or installation is performed.
