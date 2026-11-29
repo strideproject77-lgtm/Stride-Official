@@ -1,0 +1,113 @@
+# Native process address-space design audit
+
+**Status:** architecture audit; implementation not yet complete  
+**Branch:** main  
+**Audited source revision:** 57696329aa01b51e66e05421e58156369e77a5ef
+
+## Why this work is required
+
+The current native linker can resolve symbols exported by another loaded module, but executable images are materialized into independent `GuestMemory` instances.
+
+Evidence in the current source:
+
+- `NativeGuestImage::from_native_linker()` selects one `LoadedNativeModule` and delegates to `from_linked_module()`.
+- `from_linked_module()` copies only that module's `mapped_image` into a new `GuestMemory`, then appends a private stack and heap.
+- `NativeGuestImage::run_address()` passes only that image's memory to `run_aarch64_with_trap_handler()`.
+- The interpreter fetches instructions and performs every guest load/store through that one `GuestMemory`.
+- Linker exports and relocations are process-like/global in scope, but the backing guest mappings are image-local.
+- `BionicEnvironment` also contains a separate allocation-only `GuestAddressSpace` for its non-ABI value handlers. The native ABI path instead uses the active `GuestMemory` heap. These are distinct address stores and must not be confused or silently mixed.
+
+This means a relocation can contain a dependency module's address even though the calling image's interpreter memory cannot read or execute that address. A correct fix must provide one coherent process address space, not copy dependency bytes into unrelated per-image buffers.
+
+## Required architecture
+
+### 1. Guest process address space
+
+Introduce a process-owned address-space abstraction with:
+
+- Multiple non-overlapping mapped regions at their actual guest virtual addresses.
+- Per-region read, write and execute permissions.
+- Shared mutable backing for every module, so writes through one module's pointer are visible to all other modules.
+- Bounded allocation and checked address arithmetic.
+- Explicit mapping/unmapping and overlap rejection.
+- Guest heap allocation from process-owned memory rather than one heap per library.
+- Separate stack and TLS mappings per guest thread.
+- A single source of truth for guest pointers used by ELF relocations, Bionic data symbols, JNI structures and guest instructions.
+
+Do not implement this by cloning each dependency's bytes into every image. That would create divergent copies of writable globals and break pointer identity.
+
+### 2. Interpreter integration
+
+The interpreter currently takes `&mut GuestMemory` and assumes the full executable image is a single contiguous range. The process-memory refactor must update:
+
+- Instruction fetch to find an executable mapped region containing PC.
+- Scalar and vector loads/stores to validate the full access against one mapped region and its permissions.
+- Pair and exclusive accesses to use the same mapping and protection checks.
+- SVC handlers to receive the same process memory view used by ordinary guest instructions.
+- Entry-point validation to test executable mapping membership rather than `base..base+len`.
+
+All unsupported or cross-region accesses must fail closed. Host pointers must never be exposed.
+
+### 3. Native module loading
+
+A process loader must:
+
+1. Discover the complete DT_NEEDED dependency graph.
+2. Assign non-overlapping guest virtual ranges to all modules.
+3. Map every PT_LOAD segment into the same process address space.
+4. Apply segment-level permissions without accidentally creating RWX mappings.
+5. Resolve relocations against the process-wide symbol scope.
+6. Preserve exact symbol ownership and version/visibility rules where present.
+7. Run dependency constructors before dependent-module constructors, with cycle handling and exactly-once state.
+8. Keep module lifetime and mapping ownership explicit.
+
+### 4. Bionic data and APIs
+
+Only after process memory exists should native data symbols be implemented. In particular:
+
+- `__sF`: provide the correct Android ABI FILE object layout and lifetime.
+- `optarg`: provide a real guest global pointer variable with correct update semantics.
+- `_ctype_`: provide the correct guest-visible table/pointer representation for the target Bionic ABI.
+- `malloc/calloc/realloc/free`: allocate from process-owned guest memory and preserve pointer identity across modules.
+
+Do not return plausible but unmapped addresses or substitute host C library structures.
+
+### 5. Guest threads
+
+A guest scheduler must own thread records and provide:
+
+- AAPCS64 register context and independent PC/SP.
+- Per-thread stack and TLS/TPIDR_EL0.
+- Cooperative execution slices initially, with explicit scheduling points and bounded instruction budgets.
+- Correct `pthread_create`, `pthread_join`, detach and exit state transitions.
+- Mutexes, condition variables, once, keys and thread-local destructors as required by observed imports.
+- Defined synchronization semantics for shared guest memory.
+- Cross-thread exclusive-monitor arbitration before claiming atomic primitives are supported.
+
+A `pthread_create` call must not report success until the new guest context is registered and can actually execute.
+
+### 6. Android process startup
+
+Implement `__libc_init` only as part of an explicit process startup sequence:
+
+- Initialize process memory, stack, environment and TLS.
+- Complete dependency relocation and constructor ordering.
+- Establish the guest JavaVM/JNIEnv boundary required by the target.
+- Invoke the Android entry/startup callback with the exact ABI expected by the target.
+- Propagate startup failure without marking the module initialized.
+
+## Incremental acceptance gates
+
+1. **Memory mapping:** two modules at distinct virtual addresses can read/write shared data with correct permissions; cross-module writes are immediately visible.
+2. **Execution:** module A can call a function in module B through a relocated address, and the callee can access its own data mapping.
+3. **Relocation:** dependency graph, symbol ownership, weak/strong resolution and initializer order have regression tests.
+4. **Bionic:** data symbols and allocator pointers are readable/writable from every module in the process.
+5. **Threads:** a guest-created thread executes a real guest entry function, exits, and can be joined with correct result/state.
+6. **Startup:** process startup runs constructors and target entry in the required order.
+7. **Game validation:** only after automated tests pass should a native game be attempted on device. CI success alone is not gameplay compatibility.
+
+## Current scope and honesty rules
+
+This document records a source-level architecture finding, not an implementation claim. The current interpreter and image APIs are still image-local. Do not mark shared process memory, Bionic data symbols, pthread support, Android startup, HCR, Subway Surfers or any other native game as supported until their acceptance gates pass.
+
+The first code milestone should be the process-owned mapped-memory abstraction and interpreter access migration. Threading and startup depend on that foundation and should not be papered over with placeholder return values.
