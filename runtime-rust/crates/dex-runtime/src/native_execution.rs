@@ -307,6 +307,7 @@ impl NativeGuestProcess {
 
         let mut module_exports = HashMap::new();
         let mut executable_ranges = Vec::new();
+        let mut mapped_image_ranges: Vec<(u64, u64, String)> = Vec::new();
         for module in modules {
             let image_base = module.load_bias.checked_add(module.plan.image_virtual_start)
                 .ok_or(NativeExecutionError::EntryAddressOverflow)?;
@@ -910,6 +911,89 @@ pub fn plan_guest_native_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_process_maps_multiple_modules_into_one_mutable_address_space() {
+        use stride_native_loader::{NativeImagePlan, PageProtection, PlannedPage, SegmentCopy};
+
+        fn module(name: &str, base: u64) -> LoadedNativeModule {
+            let rx = PageProtection { readable: true, writable: false, executable: true };
+            let rw = PageProtection { readable: true, writable: true, executable: false };
+            LoadedNativeModule {
+                name: name.into(),
+                architecture: ElfArchitecture::Aarch64,
+                plan: NativeImagePlan {
+                    load_bias: base,
+                    image_virtual_start: 0,
+                    image_size: 0x2000,
+                    pages: vec![
+                        PlannedPage { image_offset: 0, protection: rx },
+                        PlannedPage { image_offset: 0x1000, protection: rw },
+                    ],
+                    segment_copies: vec![
+                        SegmentCopy { file_offset: 0, image_offset: 0, file_size: 0x1000, memory_size: 0x1000, protection: rx },
+                        SegmentCopy { file_offset: 0x1000, image_offset: 0x1000, file_size: 0x1000, memory_size: 0x1000, protection: rw },
+                    ],
+                },
+                mapped_image: vec![0; 0x2000],
+                relocations: Vec::new(),
+                dynamic_symbols: Vec::new(),
+                load_bias: base,
+                exported_symbols: HashMap::new(),
+                needed_libraries: Vec::new(),
+                dynamic_tags: Vec::new(),
+                has_jni_onload: false,
+                jni_onload_address: None,
+            }
+        }
+
+        let first = module("libfirst.so", 0x0000_7000_0000_0000);
+        let second = module("libsecond.so", 0x0000_7000_0001_0000);
+        let mut process = NativeGuestProcess::from_modules(
+            &[&first, &second], BionicEnvironment::new(),
+        ).expect("shared process mapping");
+        let shared_data = first.load_bias + 0x1000;
+        process.memory.write_u64(shared_data, 0x1234_5678_9abc_def0).unwrap();
+        assert_eq!(process.memory.read_u64(shared_data).unwrap(), 0x1234_5678_9abc_def0);
+        assert!(process.is_executable_address(first.load_bias));
+        assert!(process.is_executable_address(second.load_bias));
+        assert!(!process.is_executable_address(shared_data));
+    }
+
+    #[test]
+    fn native_process_rejects_overlapping_module_image_ranges() {
+        use stride_native_loader::{NativeImagePlan, PageProtection, PlannedPage, SegmentCopy};
+        let rx = PageProtection { readable: true, writable: false, executable: true };
+        let module = |name: &str| LoadedNativeModule {
+            name: name.into(),
+            architecture: ElfArchitecture::Aarch64,
+            plan: NativeImagePlan {
+                load_bias: 0x0000_7000_0000_0000,
+                image_virtual_start: 0,
+                image_size: 0x1000,
+                pages: vec![PlannedPage { image_offset: 0, protection: rx }],
+                segment_copies: vec![SegmentCopy {
+                    file_offset: 0, image_offset: 0, file_size: 0x1000,
+                    memory_size: 0x1000, protection: rx,
+                }],
+            },
+            mapped_image: vec![0; 0x1000],
+            relocations: Vec::new(),
+            dynamic_symbols: Vec::new(),
+            load_bias: 0x0000_7000_0000_0000,
+            exported_symbols: HashMap::new(),
+            needed_libraries: Vec::new(),
+            dynamic_tags: Vec::new(),
+            has_jni_onload: false,
+            jni_onload_address: None,
+        };
+        let first = module("libfirst.so");
+        let second = module("libsecond.so");
+        let result = NativeGuestProcess::from_modules(
+            &[&first, &second], BionicEnvironment::new(),
+        );
+        assert!(matches!(result, Err(NativeExecutionError::DynamicInfo(_))));
+    }
 
     #[test]
     fn maps_adjacent_rx_and_rw_segments_without_creating_guest_rwx() {
