@@ -1356,20 +1356,15 @@ impl NativeLinker {
         Ok(order)
     }
 
-    /// Returns DT_NEEDED libraries that have not yet been loaded into this
-    /// process or supplied by the explicitly recognized Android system-library
-    /// ABI boundary. This only satisfies dependency identity: every imported
-    /// symbol must still resolve through a loaded DSO or a typed Bionic thunk
-    /// during relocation. Unsupported functions/data therefore remain hard
-    /// relocation failures and cannot silently become successful calls.
+    /// Returns every DT_NEEDED library that is not backed by a loaded module.
+    /// A recognized Android SONAME is not itself a provider: until a real
+    /// system-library module/ABI provider is registered, the dependency remains
+    /// unresolved and native process construction must stay blocked.
     pub fn unresolved_dependencies(&self, soname: &str) -> Result<Vec<String>, String> {
         let module = self.modules.get(soname)
             .ok_or_else(|| format!("Native module {} is not loaded", soname))?;
         Ok(module.needed_libraries.iter()
-            .filter(|dependency| {
-                !self.modules.contains_key(dependency.as_str())
-                    && !is_known_android_system_soname(dependency)
-            })
+            .filter(|dependency| !self.modules.contains_key(dependency.as_str()))
             .cloned()
             .collect())
     }
@@ -1432,10 +1427,8 @@ fn jni_mangle_component(input: &str) -> String {
     output
 }
 
-/// Android platform DSOs for which this runtime has an explicit system
-/// ABI boundary. This is deliberately a SONAME allow-list, not a claim that
-/// every export is implemented. NativeLinker still requires each imported
-/// symbol to resolve to a loaded export or a typed guest ABI thunk.
+/// Known Android platform SONAMEs. Recognition is diagnostic metadata only;
+/// it does not satisfy DT_NEEDED until a compatible provider is actually loaded.
 fn is_known_android_system_soname(soname: &str) -> bool {
     matches!(
         soname,
@@ -1461,24 +1454,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn known_android_platform_sonames_have_an_explicit_provider_boundary() {
-        for soname in [
-            "libc.so",
-            "libm.so",
-            "libdl.so",
-            "liblog.so",
-            "libz.so",
-            "libandroid.so",
-            "libGLESv1_CM.so",
-            "libGLESv2.so",
-            "libOpenSLES.so",
-        ] {
+    fn android_platform_soname_recognition_does_not_claim_a_loaded_provider() {
+        for soname in ["libc.so", "libm.so", "libdl.so", "liblog.so", "libz.so",
+            "libandroid.so", "libGLESv1_CM.so", "libGLESv2.so", "libOpenSLES.so"] {
             assert!(is_known_android_system_soname(soname), "{soname}");
         }
-    }
-
-    #[test]
-    fn unknown_or_package_supplied_sonames_are_not_treated_as_platform_libraries() {
         for soname in ["libc++_shared.so", "libmain.so", "libunknown.so", "libEGL.so"] {
             assert!(!is_known_android_system_soname(soname), "{soname}");
         }
