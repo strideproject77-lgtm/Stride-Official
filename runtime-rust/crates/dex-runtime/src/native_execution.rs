@@ -1218,6 +1218,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_process_guest_thread_uses_independent_stack_tls_and_join_state() {
+        use stride_native_loader::{NativeImagePlan, PageProtection, PlannedPage, SegmentCopy};
+        let load_bias = 0x0000_7000_0000_0000u64;
+        let rx = PageProtection { readable: true, writable: false, executable: true };
+        let mut code = Vec::new();
+        code.extend_from_slice(&0xD280_0540u32.to_le_bytes()); // MOVZ X0, #42
+        code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // RET
+        let module = LoadedNativeModule {
+            name: "libthread-fixture.so".into(),
+            architecture: ElfArchitecture::Aarch64,
+            plan: NativeImagePlan {
+                load_bias, image_virtual_start: 0, image_size: code.len() as u64,
+                pages: vec![PlannedPage { image_offset: 0, protection: rx }],
+                segment_copies: vec![SegmentCopy {
+                    file_offset: 0, image_offset: 0, file_size: code.len() as u64,
+                    memory_size: code.len() as u64, protection: rx,
+                }],
+                architecture: ElfArchitecture::Aarch64,
+            },
+            mapped_image: code,
+            relocations: Vec::new(),
+            dynamic_symbols: Vec::new(),
+            load_bias,
+            exported_symbols: HashMap::from([("thread_entry".into(), load_bias)]),
+            needed_libraries: Vec::new(),
+            dynamic_tags: Vec::new(),
+            has_jni_onload: false,
+            jni_onload_address: None,
+        };
+        let mut process = NativeGuestProcess::from_modules(&[&module], BionicEnvironment::new())
+            .expect("shared process address space");
+        let thread_id = process.create_guest_thread(load_bias, 0, 16 * 1024, 256)
+            .expect("guest thread creation");
+        let report = process.run_guest_thread_slice(thread_id, 16)
+            .expect("guest thread execution");
+        assert_eq!(report.stop_reason, crate::arm64_guest::Arm64StopReason::Halted);
+        assert_eq!(process.guest_thread_state(thread_id), Some(&NativeGuestThreadState::Exited(42)));
+        assert_eq!(process.join_guest_thread(thread_id).unwrap(), 42);
+        assert_eq!(process.guest_thread_state(thread_id), Some(&NativeGuestThreadState::Joined));
+        assert!(process.join_guest_thread(thread_id).is_err());
+    }
+
+    #[test]
     fn native_process_maps_multiple_modules_into_one_mutable_address_space() {
         use stride_native_loader::{NativeImagePlan, PageProtection, PlannedPage, SegmentCopy};
 
