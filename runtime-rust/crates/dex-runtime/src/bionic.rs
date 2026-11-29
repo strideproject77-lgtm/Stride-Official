@@ -1197,13 +1197,23 @@ impl NativeLinker {
                         ));
                         continue;
                     };
-                    if symbol.section_index != 0 {
+                    if symbol.section_index == 0xfff1 {
+                        // SHN_ABS values are already absolute and must not receive load bias.
+                        Some(symbol.value)
+                    } else if symbol.section_index == 0xfff2 {
+                        // SHN_COMMON requires common-block allocation/alignment, not load-bias math.
+                        module_issues.push(format!(
+                            "{}: unsupported SHN_COMMON symbol {} (size {}, alignment/value {:#x})",
+                            soname, symbol.name, symbol.size, symbol.value
+                        ));
+                        None
+                    } else if symbol.section_index != 0 {
                         base.checked_add(symbol.value)
-                    } else if symbol.binding == 2 {
-                        // ELF weak undefined symbols resolve to address zero.
-                        Some(0)
                     } else {
+                        // Weak undefined symbols still participate in normal ELF lookup.
+                        // Only use the ABI-mandated zero fallback after dependency/global lookup fails.
                         self.resolve_dependency_symbol(&soname, &symbol.name)
+                            .or_else(|| if symbol.binding == 2 { Some(0) } else { None })
                     }
                 };
 
@@ -1800,6 +1810,127 @@ mod tests {
         assert_eq!(report.stop_reason, Arm64StopReason::Halted);
         let actual = f64::from_bits(cpu.v[0] as u64);
         assert!((actual - 0.5f64.sin()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn weak_undefined_symbol_resolves_from_needed_dependency_before_zero_fallback() {
+        let mut linker = NativeLinker::new();
+        let load_bias = 0x0000_7000_0000_0000u64;
+        let provider_address = 0x0000_7100_0000_1234u64;
+
+        let consumer = LoadedNativeModule {
+            name: "libconsumer.so".to_string(),
+            architecture: ElfArchitecture::Aarch64,
+            plan: NativeImagePlan {
+                load_bias,
+                image_virtual_start: 0x1000,
+                image_size: 8,
+                pages: Vec::new(),
+                segment_copies: Vec::new(),
+                architecture: ElfArchitecture::Aarch64,
+            },
+            mapped_image: vec![0; 8],
+            relocations: vec![PlannedNativeRelocation {
+                relocation: Relocation {
+                    kind: RelocationKind::Rela,
+                    offset: 0x1000,
+                    symbol_index: 1,
+                    relocation_type: 257,
+                    addend: Some(0),
+                },
+                image_offset: Some(0),
+            }],
+            dynamic_symbols: vec![
+                DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
+                DynamicSymbol { index: 1, name: "optional_api".into(), value: 0, size: 0, binding: 2, symbol_type: 2, section_index: 0 },
+            ],
+            load_bias,
+            exported_symbols: HashMap::new(),
+            needed_libraries: vec!["libprovider.so".to_string()],
+            dynamic_tags: Vec::new(),
+            has_jni_onload: false,
+            jni_onload_address: None,
+        };
+        let provider = LoadedNativeModule {
+            name: "libprovider.so".to_string(),
+            architecture: ElfArchitecture::Aarch64,
+            plan: NativeImagePlan {
+                load_bias: provider_address,
+                image_virtual_start: 0,
+                image_size: 8,
+                pages: Vec::new(),
+                segment_copies: Vec::new(),
+                architecture: ElfArchitecture::Aarch64,
+            },
+            mapped_image: vec![0; 8],
+            relocations: Vec::new(),
+            dynamic_symbols: Vec::new(),
+            load_bias: provider_address,
+            exported_symbols: HashMap::from([("optional_api".to_string(), provider_address)]),
+            needed_libraries: Vec::new(),
+            dynamic_tags: Vec::new(),
+            has_jni_onload: false,
+            jni_onload_address: None,
+        };
+
+        linker.modules.insert("libconsumer.so".to_string(), consumer);
+        linker.modules.insert("libprovider.so".to_string(), provider);
+        linker.loaded_order = vec!["libprovider.so".to_string(), "libconsumer.so".to_string()];
+
+        let issues = linker.apply_relocations();
+        assert!(issues.is_empty(), "weak symbol should resolve from DT_NEEDED dependency: {issues:?}");
+        let patched = u64::from_le_bytes(
+            linker.modules["libconsumer.so"].mapped_image[0..8].try_into().unwrap()
+        );
+        assert_eq!(patched, provider_address);
+    }
+
+    #[test]
+    fn absolute_symbols_are_not_rebased_and_common_symbols_fail_closed() {
+        let mut linker = NativeLinker::new();
+        let load_bias = 0x0000_7000_0000_0000u64;
+        let module = LoadedNativeModule {
+            name: "libspecial_symbols.so".to_string(),
+            architecture: ElfArchitecture::Aarch64,
+            plan: NativeImagePlan {
+                load_bias,
+                image_virtual_start: 0x1000,
+                image_size: 16,
+                pages: Vec::new(),
+                segment_copies: Vec::new(),
+                architecture: ElfArchitecture::Aarch64,
+            },
+            mapped_image: vec![0; 16],
+            relocations: vec![
+                PlannedNativeRelocation {
+                    relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1000, symbol_index: 1, relocation_type: 257, addend: Some(0) },
+                    image_offset: Some(0),
+                },
+                PlannedNativeRelocation {
+                    relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1008, symbol_index: 2, relocation_type: 257, addend: Some(0) },
+                    image_offset: Some(8),
+                },
+            ],
+            dynamic_symbols: vec![
+                DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
+                DynamicSymbol { index: 1, name: "absolute_value".into(), value: 0x1234, size: 0, binding: 1, symbol_type: 1, section_index: 0xfff1 },
+                DynamicSymbol { index: 2, name: "common_value".into(), value: 8, size: 16, binding: 1, symbol_type: 1, section_index: 0xfff2 },
+            ],
+            load_bias,
+            exported_symbols: HashMap::new(),
+            needed_libraries: Vec::new(),
+            dynamic_tags: Vec::new(),
+            has_jni_onload: false,
+            jni_onload_address: None,
+        };
+        linker.modules.insert("libspecial_symbols.so".to_string(), module);
+        linker.loaded_order.push("libspecial_symbols.so".to_string());
+
+        let issues = linker.apply_relocations();
+        assert!(issues.iter().any(|issue| issue.contains("SHN_COMMON") && issue.contains("common_value")), "{issues:?}");
+        let image = &linker.modules["libspecial_symbols.so"].mapped_image;
+        assert_eq!(u64::from_le_bytes(image[0..8].try_into().unwrap()), 0x1234);
+        assert_eq!(&image[8..16], &[0; 8], "transactional policy must reject the module's staged writes");
     }
 
     #[test]
