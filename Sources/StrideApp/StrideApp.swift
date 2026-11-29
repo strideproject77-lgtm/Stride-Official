@@ -8,6 +8,14 @@ struct StrideApp: App {
     @StateObject private var library = APKLibraryStore()
 
     init() {
+        // One-time default migration: use Stride's own launcher and the neutral
+        // pure-black surface instead of the previous iPhone-style/espresso defaults.
+        let defaults = UserDefaults.standard
+        if !defaults.bool(forKey: "stride.defaults.classicBlack.v1") {
+            defaults.set("classic", forKey: "stride.homeExperience")
+            defaults.set("pureBlack", forKey: "stride.surfaceTheme")
+            defaults.set(true, forKey: "stride.defaults.classicBlack.v1")
+        }
         _ = StrideDiagnostics.shared
     }
 
