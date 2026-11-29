@@ -486,15 +486,16 @@ impl NativeGuestProcess {
     pub fn join_guest_thread(&mut self, thread_id: u64) -> Result<u64, NativeExecutionError> {
         let thread = self.guest_threads.get_mut(&thread_id)
             .ok_or_else(|| NativeExecutionError::DynamicInfo(format!("unknown guest thread {thread_id}")))?;
-        match thread.state {
+        match &thread.state {
             NativeGuestThreadState::Exited(value) => {
+                let result = *value;
                 thread.state = NativeGuestThreadState::Joined;
-                Ok(value)
+                Ok(result)
             }
             NativeGuestThreadState::Runnable => Err(NativeExecutionError::DynamicInfo(
                 "guest thread has not exited; cooperative join would block".into(),
             )),
-            NativeGuestThreadState::Failed(ref reason) => Err(NativeExecutionError::DynamicInfo(
+            NativeGuestThreadState::Failed(reason) => Err(NativeExecutionError::DynamicInfo(
                 format!("guest thread failed: {reason}"),
             )),
             _ => Err(NativeExecutionError::DynamicInfo("guest thread is already joined or detached".into())),
@@ -504,7 +505,7 @@ impl NativeGuestProcess {
     pub fn detach_guest_thread(&mut self, thread_id: u64) -> Result<(), NativeExecutionError> {
         let thread = self.guest_threads.get_mut(&thread_id)
             .ok_or_else(|| NativeExecutionError::DynamicInfo(format!("unknown guest thread {thread_id}")))?;
-        match thread.state {
+        match &thread.state {
             NativeGuestThreadState::Runnable | NativeGuestThreadState::Exited(_) => {
                 thread.state = NativeGuestThreadState::Detached;
                 Ok(())
@@ -528,7 +529,7 @@ impl NativeGuestProcess {
         if self.initialized_modules.contains(soname) { return Ok(Vec::new()); }
         let (init_function, init_array) = self.module_initializers.get(soname)
             .cloned().ok_or_else(|| NativeExecutionError::NativeModuleNotFound(soname.to_owned()))?;
-        let mut targets = Vec::with_capacity(init_array.len() + usize::from(init_function.is_some()));
+        let mut targets = Vec::with_capacity(init_array.len() + if init_function.is_some() { 1 } else { 0 });
         if let Some(address) = init_function { targets.push(address); }
         targets.extend(init_array);
         let mut reports = Vec::with_capacity(targets.len());
@@ -620,8 +621,46 @@ impl NativeGuestProcess {
         Ok(staged.len())
     }
 
+    pub fn unregister_jni_natives(&mut self, class_descriptor: &str) -> usize {
+        let before = self.registered_natives.len();
+        self.registered_natives.retain(|(class, _, _), _| class != class_descriptor);
+        before - self.registered_natives.len()
+    }
+
     pub fn resolve_registered_native(&self, class_descriptor: &str, method_name: &str, prototype: &str) -> Option<u64> {
         self.registered_natives.get(&(class_descriptor.to_owned(), method_name.to_owned(), prototype.to_owned())).copied()
+    }
+
+    /// Invoke a registered or statically-mangled JNI method in shared process memory.
+    /// Only up to six integer/pointer arguments after JNIEnv and receiver are supported.
+    pub fn run_jni_native(
+        &mut self,
+        class_descriptor: &str,
+        method_name: &str,
+        prototype: &str,
+        jni_env: u64,
+        receiver_or_class: u64,
+        arguments: &[u64],
+        cpu: &mut Arm64Cpu,
+        instruction_budget: u64,
+    ) -> Result<(Arm64RunReport, u64), NativeExecutionError> {
+        if arguments.len() > 6 {
+            return Err(NativeExecutionError::InvalidEntryPoint);
+        }
+        let target = self.resolve_registered_native(class_descriptor, method_name, prototype)
+            .or_else(|| NativeGuestImage::jni_export_candidates(class_descriptor, method_name, prototype)
+                .iter().find_map(|candidate| self.resolve_export_by_symbol(candidate)))
+            .ok_or(NativeExecutionError::MissingExecutableEntry)?;
+        let mut abi_arguments = Vec::with_capacity(arguments.len() + 2);
+        abi_arguments.push(jni_env);
+        abi_arguments.push(receiver_or_class);
+        abi_arguments.extend_from_slice(arguments);
+        let report = self.run_address(target, &abi_arguments, cpu, instruction_budget)?;
+        Ok((report, cpu.x[0]))
+    }
+
+    fn resolve_export_by_symbol(&self, symbol: &str) -> Option<u64> {
+        self.module_exports.values().find_map(|exports| exports.get(symbol).copied())
     }
 
     pub fn resolve_export(&self, soname: &str, symbol: &str) -> Option<u64> {
