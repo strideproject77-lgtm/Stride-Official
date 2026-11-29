@@ -5,6 +5,8 @@
 //! integer/control-flow/memory subset over Stride-owned guest memory. Unknown
 //! instructions fail closed; host pointers and host code execution are never used.
 
+use std::collections::BTreeMap;
+
 // Unity IL2CPP images can exceed 80 MiB before the guest stack is added.
 // Keep a finite per-memory-region cap while allowing those legitimate images.
 pub const MAX_GUEST_MEMORY: usize = 128 * 1024 * 1024;
@@ -79,6 +81,10 @@ pub struct GuestMemory {
     bytes: Vec<u8>,
     protected_ranges: Vec<ProtectedRange>,
     strict_protections: bool,
+    heap_range: Option<(u64, u64)>,
+    heap_next: u64,
+    heap_allocations: BTreeMap<u64, usize>,
+    heap_free: BTreeMap<u64, usize>,
 }
 
 impl GuestMemory {
@@ -88,18 +94,89 @@ impl GuestMemory {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size).map_err(|_| Arm64Error::MemoryLimit)?;
         bytes.resize(size, 0);
-        Ok(Self { base, bytes, protected_ranges: Vec::new(), strict_protections: false })
+        Ok(Self { base, bytes, protected_ranges: Vec::new(), strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new() })
     }
 
     pub fn from_bytes(base: u64, bytes: Vec<u8>) -> Result<Self, Arm64Error> {
         if bytes.len() > MAX_GUEST_MEMORY { return Err(Arm64Error::MemoryLimit); }
         base.checked_add(bytes.len() as u64).ok_or(Arm64Error::AddressOverflow)?;
-        Ok(Self { base, bytes, protected_ranges: Vec::new(), strict_protections: false })
+        Ok(Self { base, bytes, protected_ranges: Vec::new(), strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new() })
     }
 
     pub fn base(&self) -> u64 { self.base }
     pub fn len(&self) -> usize { self.bytes.len() }
     pub fn is_empty(&self) -> bool { self.bytes.is_empty() }
+
+    /// Append a bounded read/write, non-executable heap to this guest address space.
+    pub fn configure_heap(&mut self, size: usize) -> Result<(), Arm64Error> {
+        if self.heap_range.is_some() || size == 0 { return Err(Arm64Error::MemoryLimit); }
+        let start = self.base.checked_add(self.bytes.len() as u64).ok_or(Arm64Error::AddressOverflow)?;
+        let new_len = self.bytes.len().checked_add(size).filter(|len| *len <= MAX_GUEST_MEMORY)
+            .ok_or(Arm64Error::MemoryLimit)?;
+        self.bytes.try_reserve_exact(size).map_err(|_| Arm64Error::MemoryLimit)?;
+        self.bytes.resize(new_len, 0);
+        self.map_protection(start, size, MemoryProtection { readable: true, writable: true, executable: false })?;
+        let end = start.checked_add(size as u64).ok_or(Arm64Error::AddressOverflow)?;
+        self.heap_range = Some((start, end));
+        self.heap_next = start;
+        Ok(())
+    }
+
+    /// Allocate a 16-byte-aligned guest heap block and reuse coalesced freed ranges.
+    pub fn heap_allocate(&mut self, requested: usize) -> Result<u64, Arm64Error> {
+        let (heap_start, heap_end) = self.heap_range.ok_or(Arm64Error::MemoryLimit)?;
+        let size = requested.max(1).checked_add(15).map(|n| n & !15).ok_or(Arm64Error::MemoryLimit)?;
+        if let Some((&address, &available)) = self.heap_free.iter().find(|(_, available)| **available >= size) {
+            self.heap_free.remove(&address);
+            if available > size { self.heap_free.insert(address + size as u64, available - size); }
+            self.heap_allocations.insert(address, size);
+            self.fill(address, size, 0)?;
+            return Ok(address);
+        }
+        let end = self.heap_next.checked_add(size as u64).ok_or(Arm64Error::AddressOverflow)?;
+        if end > heap_end || self.heap_next < heap_start { return Err(Arm64Error::MemoryLimit); }
+        let address = self.heap_next;
+        self.heap_next = end;
+        self.heap_allocations.insert(address, size);
+        self.fill(address, size, 0)?;
+        Ok(address)
+    }
+
+    /// Free only exact heap allocation bases; null is accepted as in libc free().
+    pub fn heap_free(&mut self, address: u64) -> Result<(), Arm64Error> {
+        if address == 0 { return Ok(()); }
+        let size = self.heap_allocations.remove(&address).ok_or(Arm64Error::MemoryOutOfBounds)?;
+        self.fill(address, size, 0)?;
+        let mut start = address;
+        let mut length = size;
+        if let Some((&previous, &previous_size)) = self.heap_free.range(..address).next_back() {
+            if previous.checked_add(previous_size as u64) == Some(address) {
+                self.heap_free.remove(&previous);
+                start = previous;
+                length = length.checked_add(previous_size).ok_or(Arm64Error::MemoryLimit)?;
+            }
+        }
+        if let Some((&next, &next_size)) = self.heap_free.range(start..).next() {
+            if start.checked_add(length as u64) == Some(next) {
+                self.heap_free.remove(&next);
+                length = length.checked_add(next_size).ok_or(Arm64Error::MemoryLimit)?;
+            }
+        }
+        self.heap_free.insert(start, length);
+        Ok(())
+    }
+
+    /// Reallocate a guest heap block while preserving its existing prefix.
+    pub fn heap_reallocate(&mut self, address: u64, requested: usize) -> Result<u64, Arm64Error> {
+        if address == 0 { return self.heap_allocate(requested); }
+        if requested == 0 { self.heap_free(address)?; return Ok(0); }
+        let old_size = *self.heap_allocations.get(&address).ok_or(Arm64Error::MemoryOutOfBounds)?;
+        let new_address = self.heap_allocate(requested)?;
+        let new_size = self.heap_allocations.get(&new_address).copied().unwrap_or(0);
+        self.copy(new_address, address, old_size.min(new_size))?;
+        self.heap_free(address)?;
+        Ok(new_address)
+    }
 
     /// Enable page/segment permission enforcement. Unmapped bytes become inaccessible.
     pub fn enable_strict_protections(&mut self) { self.strict_protections = true; }
