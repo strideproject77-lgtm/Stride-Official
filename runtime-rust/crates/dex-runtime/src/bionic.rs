@@ -1922,11 +1922,15 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_native_thread_and_asset_symbols_fail_explicitly() {
+    fn unsupported_native_thread_symbols_fail_explicitly_and_asset_api_is_guest_callable() {
         let bionic = BionicEnvironment::new();
-        for name in ["pthread_create", "pthread_mutex_lock", "AAssetManager_open"] {
+        for name in ["pthread_create", "pthread_mutex_lock"] {
             let result = bionic.resolve_symbol(name).expect("symbol should be discoverable")(&[]);
             assert!(result.unwrap_err().contains(name));
+        }
+        for name in ["AAssetManager_fromJava", "AAssetManager_open", "AAsset_read",
+                     "AAsset_seek", "AAsset_getLength64", "AAsset_close"] {
+            assert!(bionic.abi_call_id(name).is_some(), "{name} must have a guest-callable ABI thunk");
         }
     }
 
