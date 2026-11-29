@@ -4510,8 +4510,9 @@ mod tests {
             prototype: "(Ljava/lang/String;)Ljava/lang/Class;".into(),
         }];
         let lookup = HashMap::new();
+        let strings = vec!["sample.Widget".to_string()];
         let loader = heap.allocate_instance("Ljava/lang/ClassLoader;").unwrap();
-        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &strings);
         vm.attach_dex_metadata(&types, &[]);
         vm.attach_method_resolver(&references, &lookup);
 
