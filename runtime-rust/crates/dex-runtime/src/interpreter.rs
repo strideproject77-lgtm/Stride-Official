@@ -4482,6 +4482,89 @@ mod tests {
     }
 
     #[test]
+    fn class_loader_load_class_returns_a_managed_class_mirror() {
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let methods = HashMap::from([(
+            1u32,
+            MethodCode {
+                class_descriptor: "Ltest/Caller;".into(),
+                name: "loadWidget".into(),
+                prototype: "(Ljava/lang/ClassLoader;)Ljava/lang/Class;".into(),
+                // const-string v0, "sample.Widget"; invoke-virtual {v1,v0}, ClassLoader.loadClass;
+                // move-result-object v0; return-object v0
+                code_units: vec![0x001a, 0x0000, 0x206e, 0x0000, 0x0001, 0x000c, 0x0011],
+                registers_size: 2,
+                ins_size: 1,
+                try_blocks: vec![],
+            },
+        )]);
+        let types = vec!["Lsample/Widget;".to_string()];
+        let references = vec![MethodReference {
+            method_index: 0,
+            class_descriptor: "Ljava/lang/ClassLoader;".into(),
+            name: "loadClass".into(),
+            prototype: "(Ljava/lang/String;)Ljava/lang/Class;".into(),
+        }];
+        let lookup = HashMap::new();
+        let loader = heap.allocate_instance("Ljava/lang/ClassLoader;").unwrap();
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        vm.attach_dex_metadata(&types, &[]);
+        vm.attach_method_resolver(&references, &lookup);
+
+        let report = vm.execute_method(1, &[Value::Object(loader)], 16)
+            .expect("ClassLoader.loadClass should resolve a known DEX type");
+        let mirror = match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(id)) => id,
+            other => panic!("Expected Class mirror, got {:?}", other),
+        };
+        assert_eq!(vm.heap.get(mirror).unwrap().class_descriptor(), "Ljava/lang/Class;");
+        assert_eq!(vm.represented_class_descriptor(mirror).unwrap(), "Lsample/Widget;");
+    }
+
+    #[test]
+    fn class_get_component_type_returns_stable_component_mirror() {
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let methods = HashMap::from([(
+            1u32,
+            MethodCode {
+                class_descriptor: "Ltest/Caller;".into(),
+                name: "componentType".into(),
+                prototype: "(Ljava/lang/Class;)Ljava/lang/Class;".into(),
+                // invoke-virtual {v1}, Class.getComponentType; move-result-object v0; return-object v0
+                code_units: vec![0x106e, 0x0000, 0x0001, 0x000c, 0x0011],
+                registers_size: 2,
+                ins_size: 1,
+                try_blocks: vec![],
+            },
+        )]);
+        let references = vec![MethodReference {
+            method_index: 0,
+            class_descriptor: "Ljava/lang/Class;".into(),
+            name: "getComponentType".into(),
+            prototype: "()Ljava/lang/Class;".into(),
+        }];
+        let lookup = HashMap::new();
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        let array_mirror = vm.get_or_create_class_mirror("[Lsample/Widget;")
+            .expect("array Class mirror should be allocated");
+        vm.attach_method_resolver(&references, &lookup);
+
+        let report = vm.execute_method(1, &[Value::Object(array_mirror)], 16)
+            .expect("Class.getComponentType should execute");
+        let component = match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(id)) => id,
+            other => panic!("Expected component Class mirror, got {:?}", other),
+        };
+        assert_eq!(vm.represented_class_descriptor(component).unwrap(), "Lsample/Widget;");
+    }
+
+    #[test]
     fn const_class_materializes_and_reuses_managed_class_mirror() {
         let mut heap = ManagedHeap::default();
         let mut hierarchy = ClassHierarchy::new();
