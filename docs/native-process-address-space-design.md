@@ -118,13 +118,26 @@ This document records a source-level architecture finding, not an implementation
 - Regression coverage now checks multi-module mapping, executable-address classification, and rejection of overlapping segment ranges.
 - A follow-up fix copies only each PT_LOAD segment from the staging image. This prevents a second DSO's zero-filled staging-buffer gap from overwriting another DSO's real segment when their overall image spans overlap but their actual PT_LOAD ranges do not.
 
-Still missing:
-- A production caller that builds the complete `NativeGuestProcess` from the resolved dependency graph and uses it for all module execution.
-- Dependency-aware constructor orchestration and process-wide JNI_OnLoad/RegisterNatives lifecycle.
-- A true sparse region-backed memory model; current memory is a dense bounded span with protected gaps.
-- Per-thread stacks/TLS, guest scheduling, synchronization and pthread semantics.
-- Correct `__sF`, `optarg`, `_ctype_` data objects and process-wide Bionic allocator integration.
-- Android `__libc_init`/process startup sequencing.
-- Physical-device validation against an actual native APK.
+## 2026-11-29 — shared process integration batch
 
-The next code milestone is to integrate `NativeGuestProcess` with the native linker and module lifecycle, then implement the remaining process startup and threading contracts. Do not mark native games playable from this foundation alone.
+Implemented on `main`:
+
+- `AndroidRuntime.finish_native_loading()` now attempts to build one `NativeGuestProcess` after relocation and dependency validation. The complete graph is required; incomplete graphs retain the guarded per-library fallback rather than mixing address spaces.
+- Shared process memory now owns module constructor metadata and runs `DT_INIT` / `DT_INIT_ARRAY` in dependency order with process-owned exactly-once state.
+- `JNI_OnLoad` is invoked from the shared process address space and its returned JNI version is checked. Startup failure blocks dependent modules.
+- Bionic ABI calls made while running shared process code receive the same `GuestMemory`, so native heap allocations are process-wide rather than private to each library image.
+- Added process-wide `JNINativeMethod` table validation/registration storage, unregister support, and a shared JNI native invocation entry point. The guest JavaVM/JNIEnv function table remains a limited stub boundary; this is not full JNI callback or managed-reference marshalling.
+- Added cooperative guest-thread contexts with independent AArch64 register state, heap-backed stack and TLS blocks, `TPIDR_EL0`, bounded instruction slices, exit state, join-result handling, and detach state.
+- Added a regression fixture that executes a guest thread entry, observes its return value, and joins it.
+
+Explicit limitations:
+
+- `pthread_create` / `pthread_join` Bionic ABI calls are not yet wired to the cooperative scheduler; the scheduler is a real runtime primitive, not a claim of POSIX pthread compatibility.
+- Mutexes, condition variables, TLS destructors, thread-key APIs, cross-thread exclusive-monitor arbitration, and concurrent execution are not implemented.
+- The current JavaVM/JNIEnv table is still a limited compatibility boundary. Guest-callable JNI function-table callbacks, correct `RegisterNatives` callback dispatch, and managed-object/reference conversion remain incomplete.
+- Android `__libc_init` and the target-specific Android process entry ABI are not yet implemented. Constructor/JNI startup is not equivalent to full Android process startup.
+- The address space is still a bounded dense span with protected gaps, not a fully sparse region map.
+- `__sF`, `optarg`, and `_ctype_` ABI data objects remain outstanding.
+- Physical-device validation against an actual native APK has not been performed.
+
+Do not mark pthread support, full Android startup, HCR, Subway Surfers, or any native game as supported from this batch. The next acceptance work is to connect the scheduler to Bionic pthread entry points, implement real JNI callbacks and process startup, then run the Rust test suite and device validation.
