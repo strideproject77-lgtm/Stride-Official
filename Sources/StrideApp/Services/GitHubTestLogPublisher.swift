@@ -75,8 +75,8 @@ enum GitHubTestLogPublisher {
         SecItemDelete(query as CFDictionary)
     }
 
-    /// Creates one Git commit containing the full report, every numbered part and run metadata.
-    /// A unique directory is used for each run, so earlier reports are never overwritten.
+    /// Creates one Git commit containing only the latest full report, numbered parts and metadata.
+    /// Previous report files under developer-tests/ are deleted in the same commit.
     static func publish(fullReport: String, parts: [String], startedAt: Date, finishedAt: Date) async throws -> (commit: String, url: URL) {
         guard let token = loadToken() else { throw PublishError.tokenMissing }
         guard !parts.isEmpty else { throw PublishError.api("No numbered report parts were generated.") }
