@@ -1886,35 +1886,21 @@ mod tests {
     }
 
     #[test]
-    fn absolute_symbols_are_not_rebased_and_common_symbols_fail_closed() {
+    fn absolute_symbol_is_not_rebased() {
         let mut linker = NativeLinker::new();
         let load_bias = 0x0000_7000_0000_0000u64;
         let module = LoadedNativeModule {
-            name: "libspecial_symbols.so".to_string(),
+            name: "libabsolute.so".to_string(),
             architecture: ElfArchitecture::Aarch64,
-            plan: NativeImagePlan {
-                load_bias,
-                image_virtual_start: 0x1000,
-                image_size: 16,
-                pages: Vec::new(),
-                segment_copies: Vec::new(),
-                architecture: ElfArchitecture::Aarch64,
-            },
-            mapped_image: vec![0; 16],
-            relocations: vec![
-                PlannedNativeRelocation {
-                    relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1000, symbol_index: 1, relocation_type: 257, addend: Some(0) },
-                    image_offset: Some(0),
-                },
-                PlannedNativeRelocation {
-                    relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1008, symbol_index: 2, relocation_type: 257, addend: Some(0) },
-                    image_offset: Some(8),
-                },
-            ],
+            plan: NativeImagePlan { load_bias, image_virtual_start: 0x1000, image_size: 8, pages: Vec::new(), segment_copies: Vec::new(), architecture: ElfArchitecture::Aarch64 },
+            mapped_image: vec![0; 8],
+            relocations: vec![PlannedNativeRelocation {
+                relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1000, symbol_index: 1, relocation_type: 257, addend: Some(0) },
+                image_offset: Some(0),
+            }],
             dynamic_symbols: vec![
                 DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
                 DynamicSymbol { index: 1, name: "absolute_value".into(), value: 0x1234, size: 0, binding: 1, symbol_type: 1, section_index: 0xfff1 },
-                DynamicSymbol { index: 2, name: "common_value".into(), value: 8, size: 16, binding: 1, symbol_type: 1, section_index: 0xfff2 },
             ],
             load_bias,
             exported_symbols: HashMap::new(),
@@ -1923,14 +1909,44 @@ mod tests {
             has_jni_onload: false,
             jni_onload_address: None,
         };
-        linker.modules.insert("libspecial_symbols.so".to_string(), module);
-        linker.loaded_order.push("libspecial_symbols.so".to_string());
+        linker.modules.insert("libabsolute.so".to_string(), module);
+        linker.loaded_order.push("libabsolute.so".to_string());
+        let issues = linker.apply_relocations();
+        assert!(issues.is_empty(), "{issues:?}");
+        let image = &linker.modules["libabsolute.so"].mapped_image;
+        assert_eq!(u64::from_le_bytes(image[0..8].try_into().unwrap()), 0x1234);
+    }
 
+    #[test]
+    fn common_symbol_fails_closed_without_committing_module_relocations() {
+        let mut linker = NativeLinker::new();
+        let load_bias = 0x0000_7000_0000_0000u64;
+        let module = LoadedNativeModule {
+            name: "libcommon.so".to_string(),
+            architecture: ElfArchitecture::Aarch64,
+            plan: NativeImagePlan { load_bias, image_virtual_start: 0x1000, image_size: 8, pages: Vec::new(), segment_copies: Vec::new(), architecture: ElfArchitecture::Aarch64 },
+            mapped_image: vec![0; 8],
+            relocations: vec![PlannedNativeRelocation {
+                relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1000, symbol_index: 1, relocation_type: 257, addend: Some(0) },
+                image_offset: Some(0),
+            }],
+            dynamic_symbols: vec![
+                DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
+                DynamicSymbol { index: 1, name: "common_value".into(), value: 8, size: 16, binding: 1, symbol_type: 1, section_index: 0xfff2 },
+            ],
+            load_bias,
+            exported_symbols: HashMap::new(),
+            needed_libraries: Vec::new(),
+            dynamic_tags: Vec::new(),
+            has_jni_onload: false,
+            jni_onload_address: None,
+        };
+        linker.modules.insert("libcommon.so".to_string(), module);
+        linker.loaded_order.push("libcommon.so".to_string());
         let issues = linker.apply_relocations();
         assert!(issues.iter().any(|issue| issue.contains("SHN_COMMON") && issue.contains("common_value")), "{issues:?}");
-        let image = &linker.modules["libspecial_symbols.so"].mapped_image;
-        assert_eq!(u64::from_le_bytes(image[0..8].try_into().unwrap()), 0x1234);
-        assert_eq!(&image[8..16], &[0; 8], "transactional policy must reject the module's staged writes");
+        assert_eq!(linker.modules["libcommon.so"].mapped_image, vec![0; 8],
+            "unsupported common allocation must not partially relocate the module");
     }
 
     #[test]
