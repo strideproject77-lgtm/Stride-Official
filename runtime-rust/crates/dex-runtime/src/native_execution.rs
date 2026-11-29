@@ -1,4 +1,4 @@
-﻿//! Guest-side native ELF image materialization and guarded AArch64 entry execution.
+//! Guest-side native ELF image materialization and guarded AArch64 entry execution.
 //!
 //! This module joins the ELF program-header planner, relocation engine, and
 //! bounded AArch64 interpreter. It does not call host function pointers or claim
@@ -266,6 +266,113 @@ pub struct NativeGuestProcess {
     pub bionic: BionicEnvironment,
 }
 
+
+/// Dispatch the pthread subset implemented by the cooperative process scheduler.
+/// pthread_create uses default attributes only; join is non-blocking and reports
+/// EBUSY while the target still needs a scheduler slice.
+fn dispatch_process_pthread(
+    call_id: u16,
+    bionic: &BionicEnvironment,
+    cpu: &mut Arm64Cpu,
+    memory: &mut GuestMemory,
+    threads: &mut HashMap<u64, NativeGuestThread>,
+    next_thread_id: &mut u64,
+    executable_ranges: &[(u64, u64)],
+) -> Result<bool, Arm64Error> {
+    let create_id = bionic.abi_call_id("pthread_create");
+    let join_id = bionic.abi_call_id("pthread_join");
+    let detach_id = bionic.abi_call_id("pthread_detach");
+    if Some(call_id) == create_id {
+        let thread_out = cpu.x[0];
+        let attributes = cpu.x[1];
+        let entry = cpu.x[2];
+        let argument = cpu.x[3];
+        if thread_out == 0 || attributes != 0
+            || !executable_ranges.iter().any(|(start, end)| entry >= *start && entry < *end) {
+            cpu.x[0] = 22; // EINVAL
+            return Ok(true);
+        }
+        let id = *next_thread_id;
+        let Some(next_id) = id.checked_add(1) else {
+            cpu.x[0] = 11; // EAGAIN
+            return Ok(true);
+        };
+        let stack_size = GUEST_NATIVE_STACK_SIZE;
+        let tls_size = 4096usize;
+        let stack_base = match memory.heap_allocate(stack_size) {
+            Ok(address) => address,
+            Err(_) => { cpu.x[0] = 11; return Ok(true); }
+        };
+        let tls_base = match memory.heap_allocate(tls_size) {
+            Ok(address) => address,
+            Err(_) => {
+                let _ = memory.heap_free(stack_base);
+                cpu.x[0] = 11;
+                return Ok(true);
+            }
+        };
+        if memory.write_u64(thread_out, id).is_err() {
+            let _ = memory.heap_free(tls_base);
+            let _ = memory.heap_free(stack_base);
+            cpu.x[0] = 14; // EFAULT
+            return Ok(true);
+        }
+        let Some(stack_top) = stack_base.checked_add(stack_size as u64).map(|value| value & !0xF) else {
+            let _ = memory.heap_free(tls_base);
+            let _ = memory.heap_free(stack_base);
+            cpu.x[0] = 11;
+            return Ok(true);
+        };
+        let mut thread_cpu = Arm64Cpu::default();
+        thread_cpu.pc = entry;
+        thread_cpu.sp = stack_top;
+        thread_cpu.x[0] = argument;
+        thread_cpu.x[30] = 0;
+        thread_cpu.tpidr_el0 = tls_base;
+        threads.insert(id, NativeGuestThread {
+            id, cpu: thread_cpu, stack_base, stack_top, tls_base,
+            state: NativeGuestThreadState::Runnable,
+        });
+        *next_thread_id = next_id;
+        cpu.x[0] = 0;
+        return Ok(true);
+    }
+    if Some(call_id) == join_id {
+        let id = cpu.x[0];
+        let result_out = cpu.x[1];
+        let Some(thread) = threads.get(&id) else { cpu.x[0] = 3; return Ok(true); }; // ESRCH
+        match thread.state {
+            NativeGuestThreadState::Exited(result) => {
+                if result_out != 0 && memory.write_u64(result_out, result).is_err() {
+                    cpu.x[0] = 14; // EFAULT
+                    return Ok(true);
+                }
+                if let Some(thread) = threads.get_mut(&id) {
+                    thread.state = NativeGuestThreadState::Joined;
+                }
+                cpu.x[0] = 0;
+            }
+            NativeGuestThreadState::Runnable => cpu.x[0] = 16, // EBUSY; caller must yield and retry
+            NativeGuestThreadState::Failed(_) => cpu.x[0] = 3,
+            NativeGuestThreadState::Joined | NativeGuestThreadState::Detached => cpu.x[0] = 22,
+        }
+        return Ok(true);
+    }
+    if Some(call_id) == detach_id {
+        let id = cpu.x[0];
+        let Some(thread) = threads.get_mut(&id) else { cpu.x[0] = 3; return Ok(true); };
+        match thread.state {
+            NativeGuestThreadState::Runnable | NativeGuestThreadState::Exited(_) => {
+                thread.state = NativeGuestThreadState::Detached;
+                cpu.x[0] = 0;
+            }
+            _ => cpu.x[0] = 22,
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 impl NativeGuestProcess {
     /// Build a shared process mapping from already linked modules. Relocations
     /// must have been applied before this call. The complete address span is
@@ -460,12 +567,21 @@ impl NativeGuestProcess {
         }
         let start_pc = thread.cpu.pc;
         let bionic = self.bionic.clone();
+        let executable_ranges = self.executable_ranges.clone();
+        let threads = &mut self.guest_threads;
+        let next_thread_id = &mut self.next_guest_thread_id;
         let result = run_aarch64_with_trap_handler(
             &mut thread.cpu,
             &mut self.memory,
             start_pc,
             instruction_budget,
-            move |call_id, guest_cpu, guest_memory| {
+            |call_id, guest_cpu, guest_memory| {
+                if dispatch_process_pthread(
+                    call_id, &bionic, guest_cpu, guest_memory,
+                    threads, next_thread_id, &executable_ranges,
+                ).map_err(|_| Arm64Error::MemoryOutOfBounds)? {
+                    return Ok(());
+                }
                 bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|_| {
                     Arm64Error::UnsupportedInstruction(0xD400_0001u32 | ((call_id as u32) << 5))
                 })
@@ -702,10 +818,20 @@ impl NativeGuestProcess {
         cpu.sp = self.stack_top;
         cpu.x[30] = 0;
         NativeGuestImage::prepare_aapcs64_arguments(cpu, arguments)?;
+        let bionic = self.bionic.clone();
+        let executable_ranges = self.executable_ranges.clone();
+        let threads = &mut self.guest_threads;
+        let next_thread_id = &mut self.next_guest_thread_id;
         run_aarch64_with_trap_handler(
             cpu, &mut self.memory, target, instruction_budget,
             |call_id, guest_cpu, guest_memory| {
-                self.bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|_| {
+                if dispatch_process_pthread(
+                    call_id, &bionic, guest_cpu, guest_memory,
+                    threads, next_thread_id, &executable_ranges,
+                ).map_err(|_| Arm64Error::MemoryOutOfBounds)? {
+                    return Ok(());
+                }
+                bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|_| {
                     Arm64Error::UnsupportedInstruction(0xD400_0001u32 | ((call_id as u32) << 5))
                 })
             },
