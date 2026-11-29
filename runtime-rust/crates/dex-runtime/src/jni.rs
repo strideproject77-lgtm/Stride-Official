@@ -2023,6 +2023,75 @@ impl JniNativeRegistry {
             "()Ljava/io/File;",
             context_directory_handler("code_cache"),
         );
+        // java.io.File constructors must initialize Stride's guest path field.
+        // DEX new-instance zero-initializes objects, so without these handlers
+        // File.getPath()/getAbsolutePath() receive an uninitialized path.
+        self.register("Ljava/io/File;", "<init>", "(Ljava/lang/String;)V", |env, args| {
+            let receiver = args.first().and_then(Value::as_object)
+                .filter(|id| *id != 0)
+                .ok_or("File(String) receiver is null")?;
+            let path_id = args.get(1).and_then(Value::as_object)
+                .filter(|id| *id != 0)
+                .ok_or("File(String) path is null")?;
+            let path = env.get_string_utf(path_id)?.to_owned();
+            let path_id = env.new_string_utf(&path)?;
+            env.set_object_field(receiver, "mStridePath", Value::Object(path_id))?;
+            Ok(None)
+        });
+        self.register("Ljava/io/File;", "<init>", "(Ljava/lang/String;Ljava/lang/String;)V", |env, args| {
+            let receiver = args.first().and_then(Value::as_object)
+                .filter(|id| *id != 0)
+                .ok_or("File(String,String) receiver is null")?;
+            let parent = match args.get(1) {
+                Some(Value::Object(id)) if *id != 0 => Some(env.get_string_utf(*id)?.to_owned()),
+                Some(Value::Null) | None => None,
+                _ => return Err("File(String,String) parent is not a String".into()),
+            };
+            let child_id = args.get(2).and_then(Value::as_object)
+                .filter(|id| *id != 0)
+                .ok_or("File(String,String) child is null")?;
+            let child = env.get_string_utf(child_id)?.to_owned();
+            let path = if child.starts_with('/') {
+                child
+            } else if let Some(parent) = parent.filter(|value| !value.is_empty()) {
+                format!("{}/{}", parent.trim_end_matches('/'), child.trim_start_matches('/'))
+            } else {
+                child
+            };
+            let path_id = env.new_string_utf(&path)?;
+            env.set_object_field(receiver, "mStridePath", Value::Object(path_id))?;
+            Ok(None)
+        });
+        self.register("Ljava/io/File;", "<init>", "(Ljava/io/File;Ljava/lang/String;)V", |env, args| {
+            let receiver = args.first().and_then(Value::as_object)
+                .filter(|id| *id != 0)
+                .ok_or("File(File,String) receiver is null")?;
+            let parent = match args.get(1) {
+                Some(Value::Object(id)) if *id != 0 => {
+                    let parent_path = env.get_object_field(*id, "mStridePath")?
+                        .as_object().filter(|path_id| *path_id != 0)
+                        .ok_or("File(File,String) parent has no Stride path")?;
+                    Some(env.get_string_utf(parent_path)?.to_owned())
+                }
+                Some(Value::Null) | None => None,
+                _ => return Err("File(File,String) parent is not a File".into()),
+            };
+            let child_id = args.get(2).and_then(Value::as_object)
+                .filter(|id| *id != 0)
+                .ok_or("File(File,String) child is null")?;
+            let child = env.get_string_utf(child_id)?.to_owned();
+            let path = if child.starts_with('/') {
+                child
+            } else if let Some(parent) = parent.filter(|value| !value.is_empty()) {
+                format!("{}/{}", parent.trim_end_matches('/'), child.trim_start_matches('/'))
+            } else {
+                child
+            };
+            let path_id = env.new_string_utf(&path)?;
+            env.set_object_field(receiver, "mStridePath", Value::Object(path_id))?;
+            Ok(None)
+        });
+
         let file_path_handler = |env: &mut JniEnv, args: &[Value]| -> Result<Option<Value>, String> {
             let receiver = args.first().and_then(Value::as_object)
                 .ok_or("File path query receiver is null")?;
@@ -2439,6 +2508,39 @@ mod tests {
         let next_int = registry.find("Ljava/util/Random;", "nextInt", "(I)I").unwrap().clone();
         let result = next_int(&mut env, &[Value::Object(random), Value::Int(17)]).unwrap();
         assert!(matches!(result, Some(Value::Int(value)) if (0..17).contains(&value)));
+    }
+
+    #[test]
+    fn java_file_constructors_initialize_guest_path_for_path_queries() {
+        let registry = JniNativeRegistry::new();
+        let mut heap = ManagedHeap::default();
+        let mut env = JniEnv::new(&mut heap);
+
+        let parent = env.heap.allocate_instance("Ljava/io/File;").unwrap();
+        let parent_path = env.new_string_utf("/data/user/0/example").unwrap();
+        env.set_object_field(parent, "mStridePath", Value::Object(parent_path)).unwrap();
+
+        let child = env.new_string_utf("cache/data.bin").unwrap();
+        let file = env.heap.allocate_instance("Ljava/io/File;").unwrap();
+        let constructor = registry.find(
+            "Ljava/io/File;", "<init>", "(Ljava/io/File;Ljava/lang/String;)V"
+        ).unwrap().clone();
+        constructor(&mut env, &[Value::Object(file), Value::Object(parent), Value::Object(child)]).unwrap();
+
+        let get_path = registry.find("Ljava/io/File;", "getPath", "()Ljava/lang/String;").unwrap().clone();
+        let path_id = get_path(&mut env, &[Value::Object(file)]).unwrap()
+            .and_then(Value::as_object).unwrap();
+        assert_eq!(env.get_string_utf(path_id).unwrap(), "/data/user/0/example/cache/data.bin");
+
+        let string_path = env.new_string_utf("/data/user/0/example/files").unwrap();
+        let second = env.heap.allocate_instance("Ljava/io/File;").unwrap();
+        let string_constructor = registry.find(
+            "Ljava/io/File;", "<init>", "(Ljava/lang/String;)V"
+        ).unwrap().clone();
+        string_constructor(&mut env, &[Value::Object(second), Value::Object(string_path)]).unwrap();
+        let second_path = get_path(&mut env, &[Value::Object(second)]).unwrap()
+            .and_then(Value::as_object).unwrap();
+        assert_eq!(env.get_string_utf(second_path).unwrap(), "/data/user/0/example/files");
     }
 
     #[test]
