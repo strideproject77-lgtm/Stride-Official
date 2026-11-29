@@ -13,9 +13,9 @@ use stride_native_loader::{
     apply_relocations, materialize_native_image, plan_native_image, NativeImagePlan,
     PageProtection, RelocationError, LoadImageError, LoadPlanError,
 };
-use crate::bionic::{LoadedNativeModule, NativeLinker};
+use crate::bionic::{BionicEnvironment, LoadedNativeModule, NativeLinker};
 use crate::arm64_guest::{
-    run_aarch64, Arm64Cpu, Arm64Error, Arm64RunReport, GuestMemory, MemoryProtection, MAX_GUEST_MEMORY,
+    run_aarch64, run_aarch64_with_trap_handler, Arm64Cpu, Arm64Error, Arm64RunReport, GuestMemory, MemoryProtection, MAX_GUEST_MEMORY,
 };
 
 pub const DEFAULT_GUEST_LOAD_BIAS: u64 = 0x0000_0001_0000_0000;
@@ -102,6 +102,8 @@ pub struct NativeGuestImage {
     pub initializers_executed: bool,
     pub jni_onload_executed: bool,
     pub failure_reason: Option<String>,
+    /// Set only by from_native_linker; standalone images fail closed on SVC.
+    pub bionic: Option<BionicEnvironment>,
 }
 
 /// JNI method descriptor validator. Accepts primitive, object and array
@@ -228,7 +230,9 @@ impl NativeGuestImage {
     pub fn from_native_linker(linker: &NativeLinker, soname: &str) -> Result<Self, NativeExecutionError> {
         let module = linker.modules.get(soname)
             .ok_or_else(|| NativeExecutionError::NativeModuleNotFound(soname.to_owned()))?;
-        Self::from_linked_module(module)
+        let mut image = Self::from_linked_module(module)?;
+        image.bionic = Some(linker.bionic.clone());
+        Ok(image)
     }
     /// Build an executable guest image from Stride's existing NativeLinker output.
     /// The caller must run NativeLinker::apply_relocations first and verify that
@@ -287,6 +291,7 @@ impl NativeGuestImage {
             initializers_executed: false,
             jni_onload_executed: false,
             failure_reason: None,
+            bionic: None,
         })
     }
 
@@ -457,6 +462,7 @@ impl NativeGuestImage {
             initializers_executed: false,
             jni_onload_executed: false,
             failure_reason: None,
+            bionic: None,
         })
     }
 
@@ -589,8 +595,19 @@ impl NativeGuestImage {
         cpu.sp = self.stack_top;
         cpu.x[30] = 0;
         Self::prepare_aapcs64_arguments(cpu, arguments)?;
-        run_aarch64(cpu, &mut self.memory, target, instruction_budget)
-            .map_err(NativeExecutionError::GuestMemory)
+        if let Some(bionic) = self.bionic.clone() {
+            run_aarch64_with_trap_handler(
+                cpu, &mut self.memory, target, instruction_budget,
+                |call_id, guest_cpu, guest_memory| {
+                    bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|_| {
+                        Arm64Error::UnsupportedInstruction(0xD400_0001u32 | ((call_id as u32) << 5))
+                    })
+                },
+            ).map_err(NativeExecutionError::GuestMemory)
+        } else {
+            run_aarch64(cpu, &mut self.memory, target, instruction_budget)
+                .map_err(NativeExecutionError::GuestMemory)
+        }
     }
     /// JNI short/long native symbol candidates using JNI name-escaping rules.
     pub fn jni_export_candidates(class_descriptor: &str, method_name: &str, prototype: &str) -> Vec<String> {
@@ -816,6 +833,7 @@ mod tests {
             initializers_executed: false,
             jni_onload_executed: false,
             failure_reason: None,
+            bionic: None,
         };
         assert_eq!(image.unregister_jni_natives("Lcom/example/A;"), 2);
         assert_eq!(image.registered_natives.len(), 1);
@@ -881,6 +899,7 @@ mod tests {
             initializers_executed: true,
             jni_onload_executed: false,
             failure_reason: None,
+            bionic: None,
         };
         let mut cpu = Arm64Cpu::default();
         let reports = image.run_initializers(&mut cpu, 1000).unwrap();
@@ -925,6 +944,7 @@ mod tests {
             initializers_executed: true,
             jni_onload_executed: true,
             failure_reason: None,
+            bionic: None,
         };
         let mut cpu = Arm64Cpu::default();
         let (_, version) = image.run_jni_onload_checked(0x1000, 0, &mut cpu, 1000).unwrap();
@@ -963,6 +983,7 @@ mod tests {
             initializers_executed: false,
             jni_onload_executed: false,
             failure_reason: None,
+            bionic: None,
         };
         let (vm_ptr, env_ptr) = image.setup_guest_jni_environment().unwrap();
         assert!(vm_ptr >= image.stack_base && vm_ptr < image.stack_top);

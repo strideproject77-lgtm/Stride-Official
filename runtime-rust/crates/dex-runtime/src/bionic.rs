@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use stride_elf_inspector::{inspect_elf, inspect_elf_dynamic, DynamicSymbol, ElfArchitecture, ElfClass, ElfByteOrder};
-use stride_native_loader::{materialize_native_image, plan_native_image, NativeImagePlan, IOS_PAGE_SIZE};
+use stride_native_loader::{materialize_native_image, plan_native_image, NativeImagePlan, PageProtection, PlannedPage, SegmentCopy, IOS_PAGE_SIZE, MAX_NATIVE_IMAGE_BYTES};
 use stride_elf_inspector::{Relocation, RelocationKind};
 use crate::types::Value;
 use crate::jni::JniEnv;
@@ -158,6 +158,16 @@ pub struct BionicEnvironment {
     abi_calls: HashMap<u16, (String, Vec<Arm64AbiType>, Arm64AbiType)>,
     abi_call_names: HashMap<String, u16>,
     next_abi_call_id: u16,
+}
+
+impl std::fmt::Debug for BionicEnvironment {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let symbol_names: Vec<&String> = self.symbols.keys().collect();
+        formatter.debug_struct("BionicEnvironment")
+            .field("symbols", &symbol_names)
+            .field("abi_calls", &self.abi_calls)
+            .finish()
+    }
 }
 
 impl Default for BionicEnvironment {
@@ -633,6 +643,8 @@ pub struct NativeLinker {
     pub bionic: BionicEnvironment,
     pub modules: HashMap<String, LoadedNativeModule>,
     pub loaded_order: Vec<String>,
+    /// Guest addresses of per-module SVC thunks for typed Bionic ABI symbols.
+    bionic_thunks: HashMap<(String, String), u64>,
     next_guest_base: u64,
 }
 
@@ -648,6 +660,7 @@ impl NativeLinker {
             bionic: BionicEnvironment::new(),
             modules: HashMap::new(),
             loaded_order: Vec::new(),
+            bionic_thunks: HashMap::new(),
             next_guest_base: 0x0000_7000_0000_0000,
         }
     }
@@ -675,8 +688,62 @@ impl NativeLinker {
             .ok_or_else(|| format!("Cannot allocate guest address range for {}", soname))?;
         let plan = plan_native_image(&elf_info, load_bias)
             .map_err(|e| format!("Native image planning failed for {}: {:?}", soname, e))?;
-        let mapped_image = materialize_native_image(elf_bytes, &plan)
+        let mut mapped_image = materialize_native_image(elf_bytes, &plan)
             .map_err(|e| format!("Native image materialization failed for {}: {:?}", soname, e))?;
+
+        // Each typed Bionic ABI symbol receives a real guest-side AArch64
+        // entrypoint: SVC #runtime_id; RET. The thunk bytes occupy a dedicated
+        // RX segment appended to the guest image, never host executable memory.
+        let mut module_thunks: HashMap<String, u64> = HashMap::new();
+        let mut abi_symbols: Vec<(String, u16)> = self.bionic.abi_call_names
+            .iter().map(|(name, id)| (name.clone(), *id)).collect();
+        abi_symbols.sort_by(|left, right| left.0.cmp(&right.0));
+        if !abi_symbols.is_empty() {
+            let thunk_bytes = abi_symbols.len().checked_mul(8)
+                .ok_or_else(|| format!("Bionic thunk table size overflow for {}", soname))?;
+            let page_size = usize::try_from(IOS_PAGE_SIZE)
+                .map_err(|_| format!("Invalid guest page size while loading {}", soname))?;
+            let thunk_region_size = thunk_bytes.checked_add(page_size - 1)
+                .map(|value| value / page_size * page_size)
+                .ok_or_else(|| format!("Bionic thunk page size overflow for {}", soname))?;
+            let old_image_size = usize::try_from(plan.image_size)
+                .map_err(|_| format!("Native image size overflow for {}", soname))?;
+            let new_image_size = old_image_size.checked_add(thunk_region_size)
+                .ok_or_else(|| format!("Native image plus Bionic thunks overflow for {}", soname))?;
+            if u64::try_from(new_image_size)
+                .map_err(|_| format!("Native image size overflow for {}", soname))? > MAX_NATIVE_IMAGE_BYTES {
+                return Err(format!("Native image plus Bionic thunks exceeds the guest image limit for {}", soname));
+            }
+            mapped_image.try_reserve_exact(thunk_region_size)
+                .map_err(|_| format!("Could not reserve Bionic thunk page for {}", soname))?;
+            mapped_image.resize(new_image_size, 0);
+
+            let thunk_guest_base = guest_base.checked_add(old_image_size as u64)
+                .ok_or_else(|| format!("Bionic thunk guest address overflow for {}", soname))?;
+            for (index, (symbol_name, call_id)) in abi_symbols.iter().enumerate() {
+                let offset = old_image_size + index * 8;
+                let svc = 0xD400_0001u32 | ((*call_id as u32) << 5);
+                mapped_image[offset..offset + 4].copy_from_slice(&svc.to_le_bytes());
+                mapped_image[offset + 4..offset + 8].copy_from_slice(&0xD65F_03C0u32.to_le_bytes());
+                let address = thunk_guest_base.checked_add((index * 8) as u64)
+                    .ok_or_else(|| format!("Bionic thunk address overflow for {}", soname))?;
+                module_thunks.insert(symbol_name.clone(), address);
+            }
+
+            plan.segment_copies.push(SegmentCopy {
+                file_offset: 0,
+                image_offset: old_image_size as u64,
+                file_size: 0,
+                memory_size: thunk_region_size as u64,
+                protection: PageProtection { readable: true, writable: false, executable: true },
+            });
+            plan.pages.push(PlannedPage {
+                image_offset: old_image_size as u64,
+                protection: PageProtection { readable: true, writable: false, executable: true },
+            });
+            plan.image_size = new_image_size as u64;
+        }
+
         let next_base = guest_base.checked_add(plan.image_size)
             .and_then(|v| v.checked_add(0x1_0000))
             .and_then(|v| v.checked_add(0xffff).map(|sum| sum & !0xffff))
@@ -783,6 +850,7 @@ impl NativeLinker {
             jni_onload_address,
         };
 
+        self.bionic_thunks.extend(module_thunks.into_iter().map(|(name, address)| ((soname.to_owned(), name), address)));
         self.modules.insert(soname.to_string(), module);
         self.next_guest_base = next_base;
         if !self.loaded_order.contains(&soname.to_string()) {
@@ -824,7 +892,10 @@ impl NativeLinker {
                 return Some(*address);
             }
         }
-        None
+
+        // Only explicitly typed ABI registrations are callable guest symbols.
+        // A Rust closure without a guest entrypoint must remain unresolved.
+        self.bionic_thunks.get(&(requester.to_owned(), symbol_name.to_owned())).copied()
     }
 
     /// Applies supported ARM/AArch64 relocations transactionally per module.
@@ -1266,6 +1337,84 @@ mod tests {
                      "fabsf", "roundf", "sinf", "cosf", "sqrtf"] {
             assert!(env.abi_call_id(name).is_some(), "{name} must have a typed scalar ABI registration");
         }
+    }
+
+    #[test]
+    fn native_linker_resolves_typed_bionic_import_to_guest_thunk_address() {
+        let mut linker = NativeLinker::new();
+        let load_bias = 0x0000_7000_0000_0000u64;
+        let thunk_address = 0x0000_7000_0000_4000u64;
+        linker.bionic_thunks.insert(("libmath-user.so".to_owned(), "sin".to_owned()), thunk_address);
+        linker.modules.insert("libmath-user.so".to_owned(), LoadedNativeModule {
+            name: "libmath-user.so".to_owned(),
+            architecture: ElfArchitecture::Aarch64,
+            plan: NativeImagePlan { load_bias, image_virtual_start: 0x1000, image_size: 8, pages: Vec::new(), segment_copies: Vec::new(), architecture: ElfArchitecture::Aarch64 },
+            mapped_image: vec![0; 8],
+            relocations: vec![PlannedNativeRelocation {
+                relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1000, symbol_index: 1, relocation_type: 257, addend: Some(0) },
+                image_offset: Some(0),
+            }],
+            dynamic_symbols: vec![
+                DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
+                DynamicSymbol { index: 1, name: "sin".to_owned(), value: 0, size: 0, binding: 1, symbol_type: 2, section_index: 0 },
+            ],
+            load_bias, exported_symbols: HashMap::new(), needed_libraries: Vec::new(), dynamic_tags: Vec::new(),
+            has_jni_onload: false, jni_onload_address: None,
+        });
+        linker.loaded_order.push("libmath-user.so".to_owned());
+
+        let issues = linker.apply_relocations();
+        assert!(issues.is_empty(), "{issues:?}");
+        let patched = u64::from_le_bytes(linker.modules["libmath-user.so"].mapped_image[0..8].try_into().unwrap());
+        assert_eq!(patched, thunk_address);
+    }
+
+    #[test]
+    fn native_linker_thunk_executes_from_guest_blr_and_dispatches_bionic_math() {
+        use crate::native_execution::NativeGuestImage;
+        use stride_native_loader::{PageProtection, PlannedPage, SegmentCopy};
+
+        let mut linker = NativeLinker::new();
+        let soname = "libguest-thunk-test.so";
+        let load_bias = 0x8000u64;
+        let call_id = linker.bionic.abi_call_id("sin").unwrap();
+        let mut image = vec![0u8; 40];
+        for (offset, instruction) in [
+            (0usize, 0x5800_0090u32), (4, 0xD63F_0200u32), (8, 0x1400_0004u32),
+            (24, 0xAA1F_03FEu32), (28, 0xD65F_03C0u32),
+        ] {
+            image[offset..offset + 4].copy_from_slice(&instruction.to_le_bytes());
+        }
+        let thunk_address = load_bias + 32;
+        image[16..24].copy_from_slice(&thunk_address.to_le_bytes());
+        let svc = 0xD400_0001u32 | ((call_id as u32) << 5);
+        image[32..36].copy_from_slice(&svc.to_le_bytes());
+        image[36..40].copy_from_slice(&0xD65F_03C0u32.to_le_bytes());
+
+        let plan = NativeImagePlan {
+            load_bias, image_virtual_start: 0, image_size: image.len() as u64,
+            pages: vec![PlannedPage { image_offset: 0, protection: PageProtection { readable: true, writable: false, executable: true } }],
+            segment_copies: vec![
+                SegmentCopy { file_offset: 0, image_offset: 0, file_size: 0, memory_size: 32, protection: PageProtection { readable: true, writable: false, executable: true } },
+                SegmentCopy { file_offset: 0, image_offset: 32, file_size: 0, memory_size: 8, protection: PageProtection { readable: true, writable: false, executable: true } },
+            ],
+            architecture: ElfArchitecture::Aarch64,
+        };
+        linker.modules.insert(soname.to_owned(), LoadedNativeModule {
+            name: soname.to_owned(), architecture: ElfArchitecture::Aarch64, plan, mapped_image: image,
+            relocations: Vec::new(), dynamic_symbols: Vec::new(), load_bias,
+            exported_symbols: HashMap::from([("guest_entry".to_owned(), load_bias)]),
+            needed_libraries: Vec::new(), dynamic_tags: Vec::new(), has_jni_onload: false, jni_onload_address: None,
+        });
+        linker.loaded_order.push(soname.to_owned());
+        linker.bionic_thunks.insert((soname.to_owned(), "sin".to_owned()), thunk_address);
+
+        let mut guest = NativeGuestImage::from_native_linker(&linker, soname).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.v[0] = 0.5f64.to_bits() as u128;
+        guest.run_export("guest_entry", &[], &mut cpu, 32).unwrap();
+        let actual = f64::from_bits(cpu.v[0] as u64);
+        assert!((actual - 0.5f64.sin()).abs() < 1e-12);
     }
 
     #[test]
