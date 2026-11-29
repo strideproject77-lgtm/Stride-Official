@@ -331,6 +331,20 @@ mod tests {
         assert_eq!(am.current_activity().unwrap().class_name, "MainActivity");
         assert_eq!(am.current_activity().unwrap().state, ActivityLifecycleState::Resumed);
 
+        let activity_object = am.current_activity().unwrap().heap_object_ref.unwrap();
+        let launch_intent = vm.heap.get_instance_field(activity_object, "mIntent")
+            .unwrap().as_object().unwrap();
+        let action_id = vm.heap.get_instance_field(launch_intent, "mAction")
+            .unwrap().as_object().unwrap();
+        let package_id = vm.heap.get_instance_field(launch_intent, "mPackage")
+            .unwrap().as_object().unwrap();
+        let class_id = vm.heap.get_instance_field(launch_intent, "mClass")
+            .unwrap().as_object().unwrap();
+        assert_eq!(vm.heap.get_string(action_id).unwrap(), Intent::ACTION_MAIN);
+        assert_eq!(vm.heap.get_string(package_id).unwrap(), "com.example.test");
+        assert_eq!(vm.heap.get_string(class_id).unwrap(), "MainActivity");
+        assert_eq!(vm.heap.get_instance_field(launch_intent, "mFlags").unwrap(), Value::Int(0));
+
         // Push second activity (e.g. SettingsActivity)
         let mut intent2 = Intent::new(Some(Intent::ACTION_VIEW));
         intent2 = intent2.with_component("com.example.test", "SettingsActivity");
