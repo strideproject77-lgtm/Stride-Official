@@ -773,7 +773,7 @@ impl NativeLinker {
                         262 => (2, false, true), // PREL16
                         _ => {
                             module_issues.push(format!("{}: unsupported AArch64 relocation {}", soname, kind));
-                            break;
+                            continue;
                         }
                     },
                     ElfArchitecture::Arm => match kind {
@@ -781,30 +781,30 @@ impl NativeLinker {
                         2 | 21 | 22 => (4, false, false), // ABS32, GLOB_DAT, JUMP_SLOT
                         _ => {
                             module_issues.push(format!("{}: unsupported ARM relocation {}", soname, kind));
-                            break;
+                            continue;
                         }
                     },
                     other => {
                         module_issues.push(format!("{}: unsupported ELF architecture {:?}", soname, other));
-                        break;
+                        continue;
                     }
                 };
 
                 let Ok(start) = usize::try_from(offset) else {
                     module_issues.push(format!("{}: relocation offset conversion overflow", soname));
-                    break;
+                    continue;
                 };
                 let Some(end) = start.checked_add(width) else {
                     module_issues.push(format!("{}: relocation target range overflow", soname));
-                    break;
+                    continue;
                 };
                 let Some(image_len) = self.modules.get(&soname).map(|module| module.mapped_image.len()) else {
                     module_issues.push(format!("{}: module disappeared during relocation", soname));
-                    break;
+                    continue;
                 };
                 if end > image_len {
                     module_issues.push(format!("{}: relocation target {:#x} is outside image", soname, offset));
-                    break;
+                    continue;
                 }
 
                 let addend = if let Some(explicit) = planned.relocation.addend {
@@ -827,7 +827,7 @@ impl NativeLinker {
                             "{}: missing relocation symbol index {}",
                             soname, planned.relocation.symbol_index
                         ));
-                        break;
+                        continue;
                     };
                     if symbol.section_index != 0 {
                         base.checked_add(symbol.value)
@@ -846,7 +846,7 @@ impl NativeLinker {
                         "{}: unresolved relocation symbol {}",
                         soname, symbol_name
                     ));
-                    break;
+                    continue;
                 };
 
                 let value = if relative {
@@ -877,7 +877,7 @@ impl NativeLinker {
                         "{}: relocation result overflow for type {}",
                         soname, kind
                     ));
-                    break;
+                    continue;
                 }
 
                 let patch = match width {
@@ -888,6 +888,9 @@ impl NativeLinker {
                 };
                 patches.push((start, patch));
             }
+
+            module_issues.sort();
+            module_issues.dedup();
 
             if !module_issues.is_empty() {
                 // Preserve the original image on any unresolved/unsupported entry.
@@ -1157,6 +1160,69 @@ mod tests {
         assert!(linker.apply_relocations().is_empty());
         let image = &linker.modules["libfixture.so"].mapped_image;
         assert_eq!(u64::from_le_bytes(image[0..8].try_into().unwrap()), load_bias + 0x20);
+    }
+
+    #[test]
+    fn relocation_scan_reports_all_distinct_unresolved_symbols_transactionally() {
+        let mut linker = NativeLinker::new();
+        let load_bias = 0x0000_7000_0000_0000u64;
+        linker.modules.insert(
+            "libunresolved.so".to_string(),
+            LoadedNativeModule {
+                name: "libunresolved.so".to_string(),
+                architecture: ElfArchitecture::Aarch64,
+                plan: NativeImagePlan {
+                    load_bias,
+                    image_virtual_start: 0x1000,
+                    image_size: 16,
+                    pages: Vec::new(),
+                    segment_copies: Vec::new(),
+                    architecture: ElfArchitecture::Aarch64,
+                },
+                mapped_image: vec![0; 16],
+                relocations: vec![
+                    PlannedNativeRelocation {
+                        relocation: Relocation {
+                            kind: RelocationKind::Rela,
+                            offset: 0x1000,
+                            symbol_index: 1,
+                            relocation_type: 257,
+                            addend: Some(0),
+                        },
+                        image_offset: Some(0),
+                    },
+                    PlannedNativeRelocation {
+                        relocation: Relocation {
+                            kind: RelocationKind::Rela,
+                            offset: 0x1008,
+                            symbol_index: 2,
+                            relocation_type: 257,
+                            addend: Some(0),
+                        },
+                        image_offset: Some(8),
+                    },
+                ],
+                dynamic_symbols: vec![
+                    DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
+                    DynamicSymbol { index: 1, name: "missing_one".into(), value: 0, size: 0, binding: 1, symbol_type: 0, section_index: 0 },
+                    DynamicSymbol { index: 2, name: "missing_two".into(), value: 0, size: 0, binding: 1, symbol_type: 0, section_index: 0 },
+                ],
+                load_bias,
+                exported_symbols: HashMap::new(),
+                needed_libraries: Vec::new(),
+                dynamic_tags: Vec::new(),
+                has_jni_onload: false,
+                jni_onload_address: None,
+            },
+        );
+        linker.loaded_order.push("libunresolved.so".to_string());
+
+        let original = linker.modules["libunresolved.so"].mapped_image.clone();
+        let issues = linker.apply_relocations();
+        assert!(issues.iter().any(|issue| issue.contains("missing_one")), "{issues:?}");
+        assert!(issues.iter().any(|issue| issue.contains("missing_two")), "{issues:?}");
+        assert_eq!(linker.modules["libunresolved.so"].mapped_image, original,
+            "relocation writes must remain transactional when any symbol is unresolved");
     }
 
     #[test]
