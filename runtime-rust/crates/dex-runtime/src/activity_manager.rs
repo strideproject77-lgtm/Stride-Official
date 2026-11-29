@@ -130,6 +130,34 @@ impl ActivityManager {
         let obj_ref = vm.heap.allocate_instance(&class_name)
             .map_err(|error| format!("Activity instance allocation failed for {}: {:?}", class_name, error))?;
 
+        // Android attaches the launch Intent before Activity.onCreate is dispatched.
+        // Keep a managed Intent object on the Activity so Activity.getIntent() can
+        // return the same launch data to guest code during every lifecycle callback.
+        let guest_intent = vm.heap.allocate_instance("Landroid/content/Intent;")
+            .map_err(|error| format!("Activity Intent allocation failed: {:?}", error))?;
+        if let Some(action) = intent.action.as_deref() {
+            let value = vm.heap.allocate_string(action)
+                .map_err(|error| format!("Activity Intent action allocation failed: {:?}", error))?;
+            vm.heap.set_instance_field(guest_intent, "mAction", Value::Object(value))
+                .map_err(|error| format!("Activity Intent action store failed: {:?}", error))?;
+        }
+        if let Some(package) = intent.component_package.as_deref() {
+            let value = vm.heap.allocate_string(package)
+                .map_err(|error| format!("Activity Intent package allocation failed: {:?}", error))?;
+            vm.heap.set_instance_field(guest_intent, "mPackage", Value::Object(value))
+                .map_err(|error| format!("Activity Intent package store failed: {:?}", error))?;
+        }
+        if let Some(component) = intent.component_class.as_deref() {
+            let value = vm.heap.allocate_string(component)
+                .map_err(|error| format!("Activity Intent component allocation failed: {:?}", error))?;
+            vm.heap.set_instance_field(guest_intent, "mClass", Value::Object(value))
+                .map_err(|error| format!("Activity Intent component store failed: {:?}", error))?;
+        }
+        vm.heap.set_instance_field(guest_intent, "mFlags", Value::Int(intent.flags as i32))
+            .map_err(|error| format!("Activity Intent flags store failed: {:?}", error))?;
+        vm.heap.set_instance_field(obj_ref, "mIntent", Value::Object(guest_intent))
+            .map_err(|error| format!("Activity launch Intent attachment failed: {:?}", error))?;
+
         // 1. Pause and stop existing top activity if present
         if let Some(task) = self.tasks.get_mut(self.current_task_index) {
             if let Some(top) = task.top_mut() {
