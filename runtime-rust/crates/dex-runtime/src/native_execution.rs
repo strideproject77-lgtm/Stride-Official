@@ -348,6 +348,10 @@ fn dispatch_process_pthread(
                     return Ok(true);
                 }
                 if let Some(thread) = threads.get_mut(&id) {
+                    let tls_base = thread.tls_base;
+                    let stack_base = thread.stack_base;
+                    let _ = memory.heap_free(tls_base);
+                    let _ = memory.heap_free(stack_base);
                     thread.state = NativeGuestThreadState::Joined;
                 }
                 cpu.x[0] = 0;
@@ -362,7 +366,15 @@ fn dispatch_process_pthread(
         let id = cpu.x[0];
         let Some(thread) = threads.get_mut(&id) else { cpu.x[0] = 3; return Ok(true); };
         match thread.state.clone() {
-            NativeGuestThreadState::Runnable | NativeGuestThreadState::Exited(_) => {
+            NativeGuestThreadState::Runnable => {
+                thread.state = NativeGuestThreadState::Detached;
+                cpu.x[0] = 0;
+            }
+            NativeGuestThreadState::Exited(_) => {
+                let tls_base = thread.tls_base;
+                let stack_base = thread.stack_base;
+                let _ = memory.heap_free(tls_base);
+                let _ = memory.heap_free(stack_base);
                 thread.state = NativeGuestThreadState::Detached;
                 cpu.x[0] = 0;
             }
@@ -561,7 +573,7 @@ impl NativeGuestProcess {
     ) -> Result<Arm64RunReport, NativeExecutionError> {
         let mut thread = self.guest_threads.remove(&thread_id)
             .ok_or_else(|| NativeExecutionError::DynamicInfo(format!("unknown guest thread {thread_id}")))?;
-        if thread.state != NativeGuestThreadState::Runnable {
+        if !matches!(thread.state, NativeGuestThreadState::Runnable | NativeGuestThreadState::Detached) {
             self.guest_threads.insert(thread_id, thread);
             return Err(NativeExecutionError::DynamicInfo("guest thread is not runnable".into()));
         }
@@ -590,9 +602,17 @@ impl NativeGuestProcess {
         match result {
             Ok(report) => {
                 if report.stop_reason == crate::arm64_guest::Arm64StopReason::Halted {
-                    thread.state = NativeGuestThreadState::Exited(thread.cpu.x[0]);
+                    if thread.state == NativeGuestThreadState::Detached {
+                        let _ = self.memory.heap_free(thread.tls_base);
+                        let _ = self.memory.heap_free(thread.stack_base);
+                    } else {
+                        thread.state = NativeGuestThreadState::Exited(thread.cpu.x[0]);
+                    }
                 }
-                self.guest_threads.insert(thread_id, thread);
+                if thread.state != NativeGuestThreadState::Detached
+                    || report.stop_reason != crate::arm64_guest::Arm64StopReason::Halted {
+                    self.guest_threads.insert(thread_id, thread);
+                }
                 Ok(report)
             }
             Err(error) => {
@@ -628,7 +648,15 @@ impl NativeGuestProcess {
         let thread = self.guest_threads.get_mut(&thread_id)
             .ok_or_else(|| NativeExecutionError::DynamicInfo(format!("unknown guest thread {thread_id}")))?;
         match thread.state.clone() {
-            NativeGuestThreadState::Runnable | NativeGuestThreadState::Exited(_) => {
+            NativeGuestThreadState::Runnable => {
+                thread.state = NativeGuestThreadState::Detached;
+                Ok(())
+            }
+            NativeGuestThreadState::Exited(_) => {
+                let tls_base = thread.tls_base;
+                let stack_base = thread.stack_base;
+                let _ = self.memory.heap_free(tls_base);
+                let _ = self.memory.heap_free(stack_base);
                 thread.state = NativeGuestThreadState::Detached;
                 Ok(())
             }
