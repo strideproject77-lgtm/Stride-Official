@@ -262,7 +262,7 @@ impl BionicEnvironment {
         let raw_arguments = read_aapcs64_arguments(cpu, guest_memory, argument_types)
             .map_err(|error| format!("{} argument marshalling failed: {:?}", name, error))?;
 
-        if matches!(name.as_str(), "memset" | "memcpy" | "memmove" | "memcmp" | "strlen") {
+        if matches!(name.as_str(), "malloc" | "calloc" | "realloc" | "free" | "memset" | "memcpy" | "memmove" | "memcmp" | "strlen") {
             let integer = |index: usize| -> Result<u64, String> {
                 match raw_arguments.get(index) {
                     Some(Arm64AbiValue::Integer(value)) => Ok(*value),
@@ -270,6 +270,29 @@ impl BionicEnvironment {
                 }
             };
             let result = match name.as_str() {
+                "malloc" => {
+                    let size = usize::try_from(integer(0)?).map_err(|_| "malloc size overflow")?;
+                    guest_memory.heap_allocate(size)
+                        .map_err(|error| format!("malloc guest heap allocation failed: {:?}", error))?
+                }
+                "calloc" => {
+                    let count = usize::try_from(integer(0)?).map_err(|_| "calloc count overflow")?;
+                    let size = usize::try_from(integer(1)?).map_err(|_| "calloc element size overflow")?;
+                    let total = count.checked_mul(size).ok_or("calloc size overflow")?;
+                    guest_memory.heap_allocate(total)
+                        .map_err(|error| format!("calloc guest heap allocation failed: {:?}", error))?
+                }
+                "realloc" => {
+                    let pointer = integer(0)?;
+                    let size = usize::try_from(integer(1)?).map_err(|_| "realloc size overflow")?;
+                    guest_memory.heap_reallocate(pointer, size)
+                        .map_err(|error| format!("realloc guest heap operation failed: {:?}", error))?
+                }
+                "free" => {
+                    guest_memory.heap_free(integer(0)?)
+                        .map_err(|error| format!("free guest heap operation failed: {:?}", error))?;
+                    0
+                }
                 "memset" => {
                     let destination = integer(0)?;
                     let value = integer(1)? as u8;
@@ -671,6 +694,14 @@ impl BionicEnvironment {
         // These APIs receive pointers into the currently executing guest image.
         // Their guest thunks use GuestMemory, while the older managed-runtime
         // handlers above continue using the isolated BionicAddressSpace.
+        self.register_guest_memory_abi("malloc",
+            &[Arm64AbiType::U64], Arm64AbiType::Pointer).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("calloc",
+            &[Arm64AbiType::U64, Arm64AbiType::U64], Arm64AbiType::Pointer).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("realloc",
+            &[Arm64AbiType::Pointer, Arm64AbiType::U64], Arm64AbiType::Pointer).expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("free",
+            &[Arm64AbiType::Pointer], Arm64AbiType::U64).expect("static Bionic ABI table fits");
         self.register_guest_memory_abi("memset",
             &[Arm64AbiType::Pointer, Arm64AbiType::I32, Arm64AbiType::U64],
             Arm64AbiType::Pointer).expect("static Bionic ABI table fits");
@@ -1495,6 +1526,35 @@ mod tests {
         guest.run_export("guest_entry", &[], &mut cpu, 32).unwrap();
         let actual = f64::from_bits(cpu.v[0] as u64);
         assert!((actual - 0.5f64.sin()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bionic_native_heap_apis_allocate_reallocate_and_free_guest_memory() {
+        let env = BionicEnvironment::new();
+        let mut memory = GuestMemory::new(0x1000, 128).unwrap();
+        memory.configure_heap(4096).unwrap();
+        let mut cpu = Arm64Cpu::default();
+
+        let malloc = env.abi_call_id("malloc").unwrap();
+        cpu.x[0] = 12;
+        env.invoke_abi(malloc, &mut cpu, &mut memory).unwrap();
+        let first = cpu.x[0];
+        assert_ne!(first, 0);
+        assert_eq!(first & 15, 0);
+        memory.write_u8(first, 0x5a).unwrap();
+
+        let realloc = env.abi_call_id("realloc").unwrap();
+        cpu.x[0] = first;
+        cpu.x[1] = 64;
+        env.invoke_abi(realloc, &mut cpu, &mut memory).unwrap();
+        let grown = cpu.x[0];
+        assert_eq!(memory.read_u8(grown).unwrap(), 0x5a);
+
+        let free = env.abi_call_id("free").unwrap();
+        cpu.x[0] = grown;
+        env.invoke_abi(free, &mut cpu, &mut memory).unwrap();
+        let reused = memory.heap_allocate(32).unwrap();
+        assert_eq!(reused, first);
     }
 
     #[test]
