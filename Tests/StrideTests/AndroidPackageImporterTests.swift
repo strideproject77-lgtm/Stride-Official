@@ -57,6 +57,21 @@ final class AndroidPackageImporterTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: prepared.baseAPKURL), base)
     }
 
+    func testLargeAPKComponentStreamsToDiskWithoutChangingBytes() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archiveURL = root.appendingPathComponent("large.apk")
+        let archive = try XCTUnwrap(Archive(url: archiveURL, accessMode: .create))
+        let payload = Data((0..<2_000_000).map { UInt8($0 % 251) })
+        try add(payload, path: "base.apk", to: archive)
+        let library = root.appendingPathComponent("library", isDirectory: true)
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+
+        let prepared = try AndroidPackageImporter().prepare(archiveURL, in: library)
+        XCTAssertEqual(try Data(contentsOf: prepared.baseAPKURL), payload)
+        XCTAssertEqual(prepared.format, .apk)
+    }
+
     func testArchiveWithoutBaseAPKIsRejected() throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
