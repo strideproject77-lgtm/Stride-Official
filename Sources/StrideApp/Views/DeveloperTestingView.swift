@@ -11,6 +11,9 @@ struct DeveloperTestingView: View {
 
     @Environment(\.dismiss) private var dismiss
     @StateObject private var runner = DeveloperBatchTestRunner()
+    @State private var githubTokenInput = ""
+    @State private var hasGitHubToken = false
+    @State private var githubTokenMessage: String?
 
     var body: some View {
         NavigationView {
@@ -125,6 +128,76 @@ struct DeveloperTestingView: View {
                         }
                     }
 
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("AUTOMATIC GITHUB LOG UPLOAD")
+                            .font(.system(size: 9, weight: .heavy)).tracking(1.2).foregroundStyle(accent)
+                        Text("After each Developer Mode run, Stride commits the full report, every numbered part and run metadata in one commit to the dedicated branch.")
+                            .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
+                        Text("Repository: strideproject77-lgtm/Stride-Official")
+                            .font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(muted)
+                            .textSelection(.enabled)
+                        Text("Branch: \(GitHubTestLogPublisher.branch)")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(accent)
+                            .textSelection(.enabled)
+                        SecureField("GitHub fine-grained token", text: $githubTokenInput)
+                            .textContentType(.password)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(.horizontal, 12)
+                            .frame(height: 44)
+                            .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
+                        HStack(spacing: 8) {
+                            Button {
+                                let saved = GitHubTestLogPublisher.saveToken(githubTokenInput)
+                                hasGitHubToken = GitHubTestLogPublisher.loadToken() != nil
+                                githubTokenInput = ""
+                                githubTokenMessage = saved ? "Token saved securely in iOS Keychain." : "Could not save token to Keychain."
+                            } label: {
+                                Text("Save token")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 13).padding(.vertical, 9)
+                                    .background(accent, in: Capsule())
+                            }
+                            .disabled(githubTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("Remove token") {
+                                GitHubTestLogPublisher.removeToken()
+                                hasGitHubToken = false
+                                githubTokenInput = ""
+                                githubTokenMessage = "GitHub token removed from this device."
+                            }
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(muted)
+                            .disabled(!hasGitHubToken)
+                        }
+                        Text(hasGitHubToken ? "GitHub token is stored in Keychain. It is never included in uploaded logs." : "Create a fine-grained GitHub token limited to this repository with Contents: Read and write. The token stays on this device.")
+                            .font(.system(size: 9, weight: .medium)).foregroundStyle(muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let githubTokenMessage {
+                            Text(githubTokenMessage)
+                                .font(.system(size: 9, weight: .medium)).foregroundStyle(accent)
+                        }
+                        HStack(spacing: 8) {
+                            if runner.isPublishing { ProgressView().tint(accent) }
+                            Text(runner.publishStatus)
+                                .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                            if !runner.isRunning && !runner.isPublishing && !runner.reportParts.isEmpty && hasGitHubToken {
+                                Button("Retry upload") { runner.retryPublish() }
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(accent)
+                            }
+                        }
+                        if let url = runner.publishCommitURL {
+                            Link("Open GitHub commit", destination: url)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(accent)
+                        }
+                    }
+                    .padding(13)
+                    .background(panel.opacity(0.7), in: RoundedRectangle(cornerRadius: 16))
+
                     if !runner.reportParts.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("COMBINED COPYABLE LOG")
@@ -170,7 +243,7 @@ struct DeveloperTestingView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .onAppear { runner.restoreIfAvailable(packages: packages) }
+        .onAppear {\n            hasGitHubToken = GitHubTestLogPublisher.loadToken() != nil\n            runner.restoreIfAvailable(packages: packages)\n        }
     }
 
     private func iconName(for state: DeveloperBatchTestRow.State) -> String {
