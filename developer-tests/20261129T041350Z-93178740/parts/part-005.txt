@@ -1,0 +1,48 @@
+STRIDE BATCH TEST LOG — PART 5
+Total apps: 4
+Part size target: 9000 characters
+
+[RUNTIME] [1795925647256] #30 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libdatastore_shared_counter.so (Aarch64, 49152 bytes, 18 relocations, 3 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1795925647256] #31 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libfile_lock_pgl.so (Aarch64, 32768 bytes, 12 relocations, 4 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1795925648959] #32 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libil2cpp.so (Aarch64, 83460096 bytes, 550924 relocations, 4 dependencies) | JNI_OnLoad present: true; address: Some(123145342663404) | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1795925648959] #33 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libmain.so (Aarch64, 65536 bytes, 20 relocations, 4 dependencies) | JNI_OnLoad present: true; address: Some(123145394735728) | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1795925648960] #34 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libnms.so (Aarch64, 344064 bytes, 1796 relocations, 4 dependencies) | JNI_OnLoad present: true; address: Some(123145394935044) | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1795925648960] #35 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libpglarmor.so (Aarch64, 114688 bytes, 280 relocations, 5 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1795925648960] #36 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libtt_ugen_layout.so (Aarch64, 475136 bytes, 2244 relocations, 4 dependencies) | JNI_OnLoad present: true; address: Some(123145395785820) | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1795925648997] #37 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libunity.so (Aarch64, 20201472 bytes, 30592 relocations, 9 dependencies) | JNI_OnLoad present: true; address: Some(123145403609044) | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1795925649073] #38 [MISSING_API] NativeLinker [NATIVE_RELOCATIONS_INCOMPLETE]: 22 native relocation(s) could not be applied | libFirebaseCppAnalytics.so: unresolved relocation symbol __cxa_atexit
+[RUNTIME] libFirebaseCppApp-12_10_1.so: unresolved relocation symbol pthread_create
+[RUNTIME] libFirebaseCppCrashlytics.so: unresolved relocation symbol __cxa_atexit
+[RUNTIME] libFirebaseCppMessaging.so: unresolved relocation symbol __cxa_atexit
+[RUNTIME] libNatCorder.so: unresolved relocation symbol __cxa_finalize
+[RUNTIME] libNatRender.so: unresolved relocation symbol __cxa_finalize
+[RUNTIME] libapminsighta.so: unresolved relocation symbol __sF
+[RUNTIME] libapminsightb.so: unresolved relocation symbol __sF
+[RUNTIME] libapplovin-native-crash-reporter.so: unresolved relocation symbol free
+[RUNTIME] libbuffer_pgl.so: unresolved relocation symbol __cxa_finalize
+[RUNTIME] libcrashlytics-common.so: unresolved relocation symbol optarg
+[RUNTIME] libcrashlytics-handler.so: unresolved relocation symbol __sF
+[RUNTIME] libcrashlytics-trampoline.so: unresolved relocation symbol __libc_init
+[RUNTIME] libcrashlytics.so: unresolved relocation symbol __sF
+[RUNTIME] libdatastore_shared_counter.so: unresolved relocation symbol __cxa_finalize
+[RUNTIME] libfile_lock_pgl.so: unresolved relocation symbol __cxa_finalize
+[RUNTIME] libil2cpp.so: unresolved relocation symbol __sF
+[RUNTIME] libmain.so: unresolved relocation symbol __cxa_finalize
+[RUNTIME] libnms.so: unresolved relocation symbol memset
+[RUNTIME] libpglarmor.so: unresolved relocation symbol free
+[RUNTIME] libtt_ugen_layout.so: unresolved relocation symbol __sF
+[RUNTIME] libunity.so: unresolved relocation symbol memset | Recovery: Implement the missing relocation kinds or load the required dependency libraries before native execution
+[RUNTIME] [1795925649073] #39 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libFirebaseCppAnalytics.so has 4 unloaded DT_NEEDED dependency/dependencies | liblog.so, libm.so, libdl.so, libc.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925649073] #40 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libFirebaseCppApp-12_10_1.so has 4 unloaded DT_NEEDED dependency/dependencies | liblog.so, libm.so, libdl.so, libc.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925649073] #41 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libFirebaseCppCrashlytics.so has 4 unloaded DT_NEEDED dependency/dependencies | liblog.so, libm.so, libdl.so, libc.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925649073] #42 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libFirebaseCppMessaging.so has 4 unloaded DT_NEEDED dependency/dependencies | liblog.so, libm.so, libdl.so, libc.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925649073] #43 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libNatCorder.so has 3 unloaded DT_NEEDED dependency/dependencies | libm.so, libdl.so, libc.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925649073] #44 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libNatRender.so has 4 unloaded DT_NEEDED dependency/dependencies | libGLESv3.so, libm.so, libdl.so, libc.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925649073] #45 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libapminsighta.so has 4 unloaded DT_NEEDED dependency/dependencies | liblog.so, libc.so, libm.so, libdl.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925649073] #46 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libapminsightb.so has 4 unloaded DT_NEEDED dependency/dependencies | liblog.so, libc.so, libm.so, libdl.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925649073] #47 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libapplovin-native-crash-reporter.so has 5 unloaded DT_NEEDED dependency/dependencies | libandroid.so, liblog.so, libm.so, libdl.so, libc.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925649073] #48 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libbuffer_pgl.so has 4 unloaded DT_NEEDED dependency/dependencies | liblog.so, libm.so, libdl.so, libc.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925649073] #49 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libcrashlytics-common.so has 5 unloaded DT_NEEDED dependency/dependencies | liblog.so, libz.so, libdl.so, libc.so, libm.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925649073] #50 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libcrashlytics-handler.so has 5 unloaded DT_NEEDED dependency/dependencies | liblog.so, libz.so, libc.so, libm.so, libdl.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925649073] #51 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libcrashlytics-trampoline.so has 4 unloaded DT_NEEDED dependency/dependencies | liblog.so, libc.so, libm.so, libdl.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925649073] #52 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libcrashlytics.so has 4 unloaded DT_NEEDED dependency/dependencies | liblog.so, libc.so, libm.so, libdl.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations

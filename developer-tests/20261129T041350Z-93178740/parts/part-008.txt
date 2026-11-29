@@ -1,0 +1,94 @@
+STRIDE BATCH TEST LOG — PART 8
+Total apps: 4
+Part size target: 9000 characters
+
+[RUNTIME] [1795925650021] #111 [ERROR] ART [ONCREATE_INTERPRETER_ERROR]: ART interpreter failed while executing Activity onCreate | method_id=348958 error=Call site Lcom/sybogames/chili/multidex/ChiliMultidexSupportActivity;->onCreate(Landroid/os/Bundle;)V at PC 21: Call site Lcom/google/firebase/MessagingUnityPlayerActivity;->onCreate(Landroid/os/Bundle;)V at PC 10: Unresolved DEX method reference #37: Landroid/app/Activity;->getIntent()Landroid/content/Intent; | Recovery: Inspect the failing opcode, register indices, method reference mapping and DEX code-item bounds
+[RUNTIME] MISSING CLASSES
+[RUNTIME] MISSING METHODS
+[RUNTIME] Landroid/app/Activity;->getIntent()Landroid/content/Intent;
+[INFO] Runtime returned status=UncaughtException[2], lifecycle=Created, classes=70182, instructions=0, missing APIs=47
+[CRASH] Runtime reported an uncaught Activity lifecycle exception
+[FATAL] Android application crashed with uncaught exception: Runtime reported uncaught exception during Activity lifecycle
+RESULT: Blocked
+RUNTIME READINESS SCORE: 0%
+
+
+----- APP RESULT: dr-driving-mod-1.73-an1.com -----
+============================================================
+APK: dr-driving-mod-1.73-an1.com
+Package path: base.apk
+Started: 2026-11-29T04:14:11Z
+Package format: apk
+Split APK count: 0
+Native ABIs found by import inspection: arm64-v8a, armeabi-v7a
+[INFO] Launch requested for base.apk
+[INFO] Opening APK archive
+[INFO] Package components discovered: 1 APK(s), 0 split(s)
+[WARN] Skipping native library for non-selected ABI: lib/armeabi-v7a/libdatastore_shared_counter.so
+[WARN] Skipping native library for non-selected ABI: lib/armeabi-v7a/libagent.so
+[WARN] Skipping native library for non-selected ABI: lib/armeabi-v7a/libservice.so
+[INFO] Archive scan complete: manifest=true, manifest_bytes=28092, DEX=3, native libraries=3, assets=174 (10456793 bytes), APK components=1
+[INFO] Android package identity: com.ansangha.drdriving
+[INFO] Selected Android resource tables: base.apk (427344 bytes)
+[INFO] Initializing ART-compatible runtime
+[INFO] Registered 174/174 package assets for Android AssetManager (10456793 bytes scanned)
+[INFO] Android resource table merged: base.apk
+[INFO] Deferred eager Android image predecode for native/asset-heavy package (native libraries=3, assets=174); proceeding to DEX initialization
+[INFO] Loading DEX file 1/3: base.apk!classes.dex (8118184 bytes)
+[INFO] DEX file 1 loaded successfully: base.apk!classes.dex (8118184 bytes)
+[INFO] Loading DEX file 2/3: base.apk!classes2.dex (2461916 bytes)
+[INFO] DEX file 2 loaded successfully: base.apk!classes2.dex (2461916 bytes)
+[INFO] Loading DEX file 3/3: base.apk!classes3.dex (3020900 bytes)
+[INFO] DEX file 3 loaded successfully: base.apk!classes3.dex (3020900 bytes)
+[INFO] Loading native library base.apk!lib/arm64-v8a/libdatastore_shared_counter.so (7112 bytes)
+[INFO] Native ELF image base.apk!lib/arm64-v8a/libdatastore_shared_counter.so materialized; guest entry points and JNI_OnLoad are not yet executed
+[INFO] Loading native library base.apk!lib/arm64-v8a/libagent.so (6194760 bytes)
+[INFO] Native ELF image base.apk!lib/arm64-v8a/libagent.so materialized; guest entry points and JNI_OnLoad are not yet executed
+[INFO] Loading native library base.apk!lib/arm64-v8a/libservice.so (6376 bytes)
+[INFO] Native ELF image base.apk!lib/arm64-v8a/libservice.so materialized; guest entry points and JNI_OnLoad are not yet executed
+[WARN] Native dependency scan found 3 module(s) with unloaded DT_NEEDED libraries
+[INFO] APK launcher screenOrientation enum=6
+[INFO] Dispatching launcher Activity; instruction budget=200000
+[RUNTIME] STRIDE SESSION DIAGNOSTICS
+[RUNTIME] SESSION SUMMARY
+[RUNTIME] Retained events: 22
+[RUNTIME] Dropped older events: 0
+[RUNTIME] Info: 14
+[RUNTIME] Warnings: 0
+[RUNTIME] Missing API events: 7
+[RUNTIME] Runtime errors: 1
+[RUNTIME] Fatal events: 0
+[RUNTIME] Missing classes: 0
+[RUNTIME] Missing methods: 0
+[RUNTIME] DIAGNOSTICS BY COMPONENT
+[RUNTIME] Component | Events | Warnings | Missing API | Errors/Fatal
+[RUNTIME] ClassInitializer | 1 | 0 | 0 | 1
+[RUNTIME] DexLoader | 6 | 0 | 0 | 0
+[RUNTIME] Display | 1 | 0 | 0 | 0
+[RUNTIME] Launcher | 1 | 0 | 0 | 0
+[RUNTIME] NativeExecution | 6 | 0 | 3 | 0
+[RUNTIME] NativeLinker | 7 | 0 | 4 | 0
+[RUNTIME] FIRST FAILURE SIGNALS
+[RUNTIME] First runtime failure: [1795925652376] ClassInitializer [CLASS_INITIALIZATION_FAILED] Launcher class static initialization failed
+[RUNTIME] First missing API: [1795925652177] NativeLinker [NATIVE_RELOCATIONS_INCOMPLETE] 3 native relocation(s) could not be applied
+[RUNTIME] EVENT TIMELINE
+[RUNTIME] [1795925651301] #0 [INFO] DexLoader: DEX load started (8118184 bytes)
+[RUNTIME] [1795925651782] #1 [INFO] DexLoader: DEX load completed (12522 classes)
+[RUNTIME] [1795925651782] #2 [INFO] DexLoader: DEX load started (2461916 bytes)
+[RUNTIME] [1795925651979] #3 [INFO] DexLoader: DEX load completed (3727 classes)
+[RUNTIME] [1795925651979] #4 [INFO] DexLoader: DEX load started (3020900 bytes)
+[RUNTIME] [1795925652166] #5 [INFO] DexLoader: DEX load completed (1853 classes)
+[RUNTIME] [1795925652166] #6 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libdatastore_shared_counter.so (Aarch64, 49152 bytes, 18 relocations, 3 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1795925652174] #7 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libagent.so (Aarch64, 6438912 bytes, 24498 relocations, 4 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1795925652174] #8 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libservice.so (Aarch64, 16384 bytes, 15 relocations, 6 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1795925652177] #9 [MISSING_API] NativeLinker [NATIVE_RELOCATIONS_INCOMPLETE]: 3 native relocation(s) could not be applied | libdatastore_shared_counter.so: unresolved relocation symbol __cxa_finalize
+[RUNTIME] libagent.so: unresolved relocation symbol __sF
+[RUNTIME] libservice.so: unresolved relocation symbol __cxa_finalize | Recovery: Implement the missing relocation kinds or load the required dependency libraries before native execution
+[RUNTIME] [1795925652177] #10 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libdatastore_shared_counter.so has 3 unloaded DT_NEEDED dependency/dependencies | libm.so, libdl.so, libc.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925652177] #11 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libagent.so has 4 unloaded DT_NEEDED dependency/dependencies | liblog.so, libandroid.so, libdl.so, libc.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925652177] #12 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libservice.so has 5 unloaded DT_NEEDED dependency/dependencies | libandroid.so, liblog.so, libm.so, libdl.so, libc.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
+[RUNTIME] [1795925652177] #13 [INFO] NativeExecution [ELF_MATERIALIZED]: Materialized guest image for libdatastore_shared_counter.so (stage: Relocations applied) | image_base=0x700000000000; size=49152; stack_base=0x70000000c000
+[RUNTIME] [1795925652178] #14 [INFO] NativeExecution [ELF_MATERIALIZED]: Materialized guest image for libagent.so (stage: Relocations applied) | image_base=0x700000020000; size=6438912; stack_base=0x700000644000
+[RUNTIME] [1795925652178] #15 [INFO] NativeExecution [ELF_MATERIALIZED]: Materialized guest image for libservice.so (stage: Relocations applied) | image_base=0x700000660000; size=16384; stack_base=0x700000664000
+[RUNTIME] [1795925652178] #16 [MISSING_API] NativeExecution [NATIVE_INITIALIZATION_BLOCKED]: Skipping native initialization for libdatastore_shared_counter.so because its dependency closure is incomplete | libdatastore_shared_counter.so still requires unloaded dependencies: libm.so, libdl.so, libc.so | Recovery: Resolve every dependency and relocation in this module's dependency closure
+[RUNTIME] [1795925652178] #17 [MISSING_API] NativeExecution [NATIVE_INITIALIZATION_BLOCKED]: Skipping native initialization for libagent.so because its dependency closure is incomplete | libagent.so still requires unloaded dependencies: liblog.so, libandroid.so, libdl.so, libc.so | Recovery: Resolve every dependency and relocation in this module's dependency closure
