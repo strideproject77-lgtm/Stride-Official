@@ -20,6 +20,7 @@ use crate::arm64_guest::{
 
 pub const DEFAULT_GUEST_LOAD_BIAS: u64 = 0x0000_0001_0000_0000;
 pub const GUEST_NATIVE_STACK_SIZE: usize = 1024 * 1024;
+pub const GUEST_NATIVE_HEAP_SIZE: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeExecutionError {
@@ -240,7 +241,9 @@ impl NativeGuestImage {
     pub fn from_linked_module(module: &LoadedNativeModule) -> Result<Self, NativeExecutionError> {
         if module.architecture != ElfArchitecture::Aarch64 { return Err(NativeExecutionError::UnsupportedArchitecture); }
         if module.mapped_image.len() as u64 != module.plan.image_size
-            || module.mapped_image.len().checked_add(GUEST_NATIVE_STACK_SIZE).filter(|size| *size <= MAX_GUEST_MEMORY).is_none() {
+            || module.mapped_image.len().checked_add(GUEST_NATIVE_STACK_SIZE)
+                .and_then(|size| size.checked_add(GUEST_NATIVE_HEAP_SIZE))
+                .filter(|size| *size <= MAX_GUEST_MEMORY).is_none() {
             return Err(NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit));
         }
         let image_base = module.load_bias.checked_add(module.plan.image_virtual_start)
@@ -274,6 +277,7 @@ impl NativeGuestImage {
         memory.map_protection(stack_base, GUEST_NATIVE_STACK_SIZE, MemoryProtection {
             readable: true, writable: true, executable: false,
         }).map_err(NativeExecutionError::GuestMemory)?;
+        memory.configure_heap(GUEST_NATIVE_HEAP_SIZE).map_err(NativeExecutionError::GuestMemory)?;
         let (init_function, init_array) = collect_native_initializers(
             &memory, image_base, &module.plan, module.load_bias, &module.dynamic_tags,
         )?;
