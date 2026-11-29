@@ -10,6 +10,10 @@ use stride_native_loader::{materialize_native_image, plan_native_image, NativeIm
 use stride_elf_inspector::{Relocation, RelocationKind};
 use crate::types::Value;
 use crate::jni::JniEnv;
+use crate::arm64_guest::{
+    read_aapcs64_arguments, write_aapcs64_return, Arm64AbiType, Arm64AbiValue,
+    Arm64Cpu, Arm64Error, GuestMemory,
+};
 
 pub type BionicFn = Arc<dyn Fn(&[Value]) -> Result<Value, String> + Send + Sync>;
 
@@ -151,11 +155,20 @@ fn unsupported_symbol(name: &'static str) -> impl Fn(&[Value]) -> Result<Value, 
 pub struct BionicEnvironment {
     symbols: HashMap<String, BionicFn>,
     memory: Arc<Mutex<GuestAddressSpace>>,
+    abi_calls: HashMap<u16, (String, Vec<Arm64AbiType>, Arm64AbiType)>,
+    abi_call_names: HashMap<String, u16>,
+    next_abi_call_id: u16,
 }
 
 impl Default for BionicEnvironment {
     fn default() -> Self {
-        Self { symbols: HashMap::new(), memory: Arc::new(Mutex::new(GuestAddressSpace::default())) }
+        Self {
+            symbols: HashMap::new(),
+            memory: Arc::new(Mutex::new(GuestAddressSpace::default())),
+            abi_calls: HashMap::new(),
+            abi_call_names: HashMap::new(),
+            next_abi_call_id: 1,
+        }
     }
 }
 
@@ -177,6 +190,75 @@ impl BionicEnvironment {
         self.symbols.get(name)
     }
 
+    /// Register a scalar AAPCS64-callable Bionic symbol. A Rust closure alone
+    /// is not a guest function address or an ABI contract.
+    pub fn register_abi<F>(
+        &mut self,
+        name: &str,
+        arguments: &[Arm64AbiType],
+        returns: Arm64AbiType,
+        handler: F,
+    ) -> Result<u16, String>
+    where
+        F: Fn(&[Value]) -> Result<Value, String> + Send + Sync + 'static,
+    {
+        if let Some(existing) = self.abi_call_names.get(name) {
+            return Ok(*existing);
+        }
+        let id = self.next_abi_call_id;
+        if id == 0 {
+            return Err("Bionic ABI call ID space exhausted".into());
+        }
+        self.next_abi_call_id = id.checked_add(1).unwrap_or(0);
+        self.register(name, handler);
+        self.abi_calls.insert(id, (name.to_owned(), arguments.to_vec(), returns));
+        self.abi_call_names.insert(name.to_owned(), id);
+        Ok(id)
+    }
+
+    pub fn abi_call_id(&self, name: &str) -> Option<u16> {
+        self.abi_call_names.get(name).copied()
+    }
+
+    /// Dispatch a runtime-owned SVC ID using scalar AAPCS64 marshalling.
+    /// Pointer-bearing APIs remain unavailable until their memory is unified
+    /// with GuestMemory; they must not be routed through this scalar bridge.
+    pub fn invoke_abi(
+        &self,
+        id: u16,
+        cpu: &mut Arm64Cpu,
+        guest_memory: &GuestMemory,
+    ) -> Result<(), String> {
+        let (name, argument_types, return_type) = self.abi_calls.get(&id)
+            .ok_or_else(|| format!("unknown Bionic ABI call ID {}", id))?;
+        let handler = self.symbols.get(name)
+            .ok_or_else(|| format!("Bionic ABI handler {} is not registered", name))?;
+        let raw_arguments = read_aapcs64_arguments(cpu, guest_memory, argument_types)
+            .map_err(|error| format!("{} argument marshalling failed: {:?}", name, error))?;
+        let mut arguments = Vec::with_capacity(raw_arguments.len());
+        for (kind, value) in argument_types.iter().zip(raw_arguments) {
+            let value = match (kind, value) {
+                (Arm64AbiType::I32, Arm64AbiValue::Integer(value)) => Value::Int(value as u32 as i32),
+                (Arm64AbiType::U32, Arm64AbiValue::Integer(value)) => Value::Int(value as u32 as i32),
+                (Arm64AbiType::I64 | Arm64AbiType::U64 | Arm64AbiType::Pointer, Arm64AbiValue::Integer(value)) => Value::Long(value as i64),
+                (Arm64AbiType::F32, Arm64AbiValue::Float32(value)) => Value::Float(value),
+                (Arm64AbiType::F64, Arm64AbiValue::Float64(value)) => Value::Double(value),
+                _ => return Err(format!("{} received an invalid ABI argument class", name)),
+            };
+            arguments.push(value);
+        }
+        let result = handler(&arguments)?;
+        let result = match return_type {
+            Arm64AbiType::I32 | Arm64AbiType::U32 | Arm64AbiType::I64
+            | Arm64AbiType::U64 | Arm64AbiType::Pointer =>
+                Arm64AbiValue::Integer(result.as_long() as u64),
+            Arm64AbiType::F32 => Arm64AbiValue::Float32(result.as_float()),
+            Arm64AbiType::F64 => Arm64AbiValue::Float64(result.as_double()),
+        };
+        write_aapcs64_return(cpu, *return_type, result)
+            .map_err(|error| format!("{} return marshalling failed: {:?}", name, error))
+    }
+
     fn register_core_symbols(&mut self) {
         // --- liblog ---
         self.register("__android_log_print", |args| {
@@ -191,25 +273,25 @@ impl BionicEnvironment {
         });
 
         // --- libm ---
-        self.register("sin", |args| {
+        self.register_abi("sin", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(x.sin()))
-        });
+        }).expect("unique Bionic ABI registration");
 
-        self.register("cos", |args| {
+        self.register_abi("cos", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(x.cos()))
-        });
+        }).expect("unique Bionic ABI registration");
 
         self.register("tan", |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(x.tan()))
         });
 
-        self.register("sqrt", |args| {
+        self.register_abi("sqrt", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(x.sqrt()))
-        });
+        }).expect("unique Bionic ABI registration");
 
         self.register("atan2", |args| {
             let y = args.get(0).map(|v| v.as_double()).unwrap_or(0.0);
@@ -1167,6 +1249,32 @@ mod tests {
         assert!(linker.apply_relocations().is_empty());
         let image = &linker.modules["libfixture.so"].mapped_image;
         assert_eq!(u64::from_le_bytes(image[0..8].try_into().unwrap()), load_bias + 0x20);
+    }
+
+    #[test]
+    fn bionic_scalar_abi_dispatch_runs_through_guest_svc() {
+        use crate::arm64_guest::{run_aarch64_with_trap_handler, Arm64StopReason};
+
+        let env = BionicEnvironment::new();
+        let call_id = env.abi_call_id("sin").expect("sin has a scalar ABI registration");
+        let svc = 0xD400_0001 | ((call_id as u32) << 5);
+        let bytes = [svc.to_le_bytes(), 0xD65F03C0u32.to_le_bytes()].concat();
+        let mut guest_memory = GuestMemory::from_bytes(0x8000, bytes).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.v[0] = 0.5f64.to_bits() as u128;
+        cpu.x[30] = 0;
+
+        let report = run_aarch64_with_trap_handler(
+            &mut cpu, &mut guest_memory, 0x8000, 8,
+            |id, guest_cpu, memory| {
+                env.invoke_abi(id, guest_cpu, memory)
+                    .map_err(|_| Arm64Error::UnsupportedInstruction(0xD400_0001 | ((id as u32) << 5)))
+            },
+        ).unwrap();
+
+        assert_eq!(report.stop_reason, Arm64StopReason::Halted);
+        let actual = f64::from_bits(cpu.v[0] as u64);
+        assert!((actual - 0.5f64.sin()).abs() < 1e-12);
     }
 
     #[test]
