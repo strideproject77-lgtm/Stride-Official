@@ -236,6 +236,10 @@ pub struct NativeGuestProcess {
     pub stack_top: u64,
     pub module_exports: HashMap<String, HashMap<String, u64>>,
     executable_ranges: Vec<(u64, u64)>,
+    module_initializers: HashMap<String, (Option<u64>, Vec<u64>)>,
+    initialized_modules: HashSet<String>,
+    jni_onload_executed: HashSet<String>,
+    registered_natives: HashMap<(String, String, String), u64>,
     pub bionic: BionicEnvironment,
 }
 
@@ -346,9 +350,131 @@ impl NativeGuestProcess {
             .map_err(NativeExecutionError::GuestMemory)?;
         memory.enable_strict_protections();
 
+        // Constructor metadata is read only after every module has been copied
+        // into the shared address space, so relocated init-array pointers are
+        // validated against the same memory that guest code will execute.
+        let mut module_initializers = HashMap::new();
+        for module in modules {
+            let image_base = module.load_bias.checked_add(module.plan.image_virtual_start)
+                .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+            let (init_function, init_array) = collect_native_initializers(
+                &memory, image_base, &module.plan, module.load_bias, &module.dynamic_tags,
+            )?;
+            module_initializers.insert(module.name.clone(), (init_function, init_array));
+        }
+
         Ok(Self {
-            memory, stack_base, stack_top, module_exports, executable_ranges, bionic,
+            memory, stack_base, stack_top, module_exports, executable_ranges,
+            module_initializers, initialized_modules: HashSet::new(),
+            jni_onload_executed: HashSet::new(), registered_natives: HashMap::new(), bionic,
         })
+    }
+
+    /// Execute DT_INIT and DT_INIT_ARRAY exactly once in the shared process
+    /// memory. The caller must visit modules in dependency initialization order.
+    pub fn run_initializers_for_module(
+        &mut self,
+        soname: &str,
+        cpu: &mut Arm64Cpu,
+        instruction_budget_per_constructor: u64,
+    ) -> Result<Vec<Arm64RunReport>, NativeExecutionError> {
+        if self.initialized_modules.contains(soname) { return Ok(Vec::new()); }
+        let (init_function, init_array) = self.module_initializers.get(soname)
+            .cloned().ok_or_else(|| NativeExecutionError::NativeModuleNotFound(soname.to_owned()))?;
+        let mut targets = Vec::with_capacity(init_array.len() + usize::from(init_function.is_some()));
+        if let Some(address) = init_function { targets.push(address); }
+        targets.extend(init_array);
+        let mut reports = Vec::with_capacity(targets.len());
+        for target in targets {
+            let report = self.run_address(target, &[], cpu, instruction_budget_per_constructor)?;
+            reports.push(report);
+        }
+        self.initialized_modules.insert(soname.to_owned());
+        Ok(reports)
+    }
+
+    /// Create guest-side JavaVM/JNIEnv storage inside the shared process stack.
+    /// The function table remains a guarded compatibility stub table; full
+    /// guest-callable JNI callback marshalling is a separate capability gate.
+    pub fn setup_guest_jni_environment(&mut self) -> Result<(u64, u64), NativeExecutionError> {
+        let vm_struct = self.stack_base.checked_add(0x100).ok_or(NativeExecutionError::EntryAddressOverflow)?;
+        let vm_table = self.stack_base.checked_add(0x110).ok_or(NativeExecutionError::EntryAddressOverflow)?;
+        let env_struct = self.stack_base.checked_add(0x200).ok_or(NativeExecutionError::EntryAddressOverflow)?;
+        let env_table = self.stack_base.checked_add(0x210).ok_or(NativeExecutionError::EntryAddressOverflow)?;
+        let stub = self.executable_ranges.first().map(|range| range.0)
+            .ok_or(NativeExecutionError::MissingExecutableEntry)?;
+        self.memory.write_u64(vm_struct, vm_table).map_err(NativeExecutionError::GuestMemory)?;
+        for index in 0..10u64 {
+            self.memory.write_u64(vm_table + index * 8, stub).map_err(NativeExecutionError::GuestMemory)?;
+        }
+        self.memory.write_u64(env_struct, env_table).map_err(NativeExecutionError::GuestMemory)?;
+        for index in 0..250u64 {
+            self.memory.write_u64(env_table + index * 8, stub).map_err(NativeExecutionError::GuestMemory)?;
+        }
+        Ok((vm_struct, env_struct))
+    }
+
+    /// Run one module's JNI_OnLoad against the process-wide address space.
+    /// JNI version validation and exactly-once state are process-owned.
+    pub fn run_jni_onload_checked(
+        &mut self,
+        soname: &str,
+        cpu: &mut Arm64Cpu,
+        instruction_budget: u64,
+    ) -> Result<Option<(Arm64RunReport, u32)>, NativeExecutionError> {
+        if self.jni_onload_executed.contains(soname) { return Ok(None); }
+        let Some(target) = self.resolve_export(soname, "JNI_OnLoad") else { return Ok(None); };
+        let (java_vm, reserved) = self.setup_guest_jni_environment()?;
+        let report = self.run_address(target, &[java_vm, reserved], cpu, instruction_budget)?;
+        let version = NativeGuestImage::validate_jni_version(cpu.x[0] as u32 as i32)?;
+        self.jni_onload_executed.insert(soname.to_owned());
+        Ok(Some((report, version)))
+    }
+
+    /// Parse and atomically register a module's guest JNINativeMethod table.
+    pub fn register_jni_natives(
+        &mut self,
+        class_descriptor: &str,
+        methods_address: u64,
+        count: usize,
+    ) -> Result<usize, NativeExecutionError> {
+        if count > 4096 || (count > 0 && methods_address == 0)
+            || !class_descriptor.starts_with('L') || !class_descriptor.ends_with(';') {
+            return Err(NativeExecutionError::InvalidJniRegistration(
+                "invalid class descriptor, method count, or null method table".into(),
+            ));
+        }
+        let mut staged = Vec::with_capacity(count);
+        let mut seen = HashSet::with_capacity(count);
+        for index in 0..count {
+            let record = methods_address.checked_add((index as u64).checked_mul(24)
+                .ok_or(NativeExecutionError::EntryAddressOverflow)?)
+                .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+            let name_ptr = self.memory.read_u64(record).map_err(NativeExecutionError::GuestMemory)?;
+            let signature_ptr = self.memory.read_u64(record + 8).map_err(NativeExecutionError::GuestMemory)?;
+            let function_ptr = self.memory.read_u64(record + 16).map_err(NativeExecutionError::GuestMemory)?;
+            if name_ptr == 0 || signature_ptr == 0 || function_ptr == 0 || !self.is_executable_address(function_ptr) {
+                return Err(NativeExecutionError::InvalidJniRegistration(format!("invalid JNI method pointer at entry {index}")));
+            }
+            let name = String::from_utf8(self.memory.read_c_string(name_ptr, 256).map_err(NativeExecutionError::GuestMemory)?)
+                .map_err(|_| NativeExecutionError::InvalidJniRegistration(format!("method name {index} is not UTF-8")))?;
+            let signature = String::from_utf8(self.memory.read_c_string(signature_ptr, 1024).map_err(NativeExecutionError::GuestMemory)?)
+                .map_err(|_| NativeExecutionError::InvalidJniRegistration(format!("method signature {index} is not UTF-8")))?;
+            if name.is_empty() || !is_valid_jni_method_descriptor(&signature) {
+                return Err(NativeExecutionError::InvalidJniRegistration(format!("malformed JNI method declaration at entry {index}")));
+            }
+            let key = (class_descriptor.to_owned(), name, signature);
+            if !seen.insert(key.clone()) {
+                return Err(NativeExecutionError::InvalidJniRegistration(format!("duplicate JNI method declaration at entry {index}")));
+            }
+            staged.push((key, function_ptr));
+        }
+        for (key, address) in &staged { self.registered_natives.insert(key.clone(), *address); }
+        Ok(staged.len())
+    }
+
+    pub fn resolve_registered_native(&self, class_descriptor: &str, method_name: &str, prototype: &str) -> Option<u64> {
+        self.registered_natives.get(&(class_descriptor.to_owned(), method_name.to_owned(), prototype.to_owned())).copied()
     }
 
     pub fn resolve_export(&self, soname: &str, symbol: &str) -> Option<u64> {
