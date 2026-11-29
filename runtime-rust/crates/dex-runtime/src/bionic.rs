@@ -842,10 +842,17 @@ impl NativeLinker {
                 let Some(symbol_address) = symbol_address else {
                     let symbol_name = symbols.get(planned.relocation.symbol_index as usize)
                         .map(|symbol| symbol.name.as_str()).unwrap_or("<invalid>");
-                    module_issues.push(format!(
-                        "{}: unresolved relocation symbol {}",
-                        soname, symbol_name
-                    ));
+                    if self.bionic.resolve_symbol(symbol_name).is_some() {
+                        module_issues.push(format!(
+                            "{}: Bionic builtin {} has a host handler but no guest ABI thunk/address",
+                            soname, symbol_name
+                        ));
+                    } else {
+                        module_issues.push(format!(
+                            "{}: unresolved relocation symbol {}",
+                            soname, symbol_name
+                        ));
+                    }
                     continue;
                 };
 
@@ -1204,7 +1211,7 @@ mod tests {
                 ],
                 dynamic_symbols: vec![
                     DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
-                    DynamicSymbol { index: 1, name: "missing_one".into(), value: 0, size: 0, binding: 1, symbol_type: 0, section_index: 0 },
+                    DynamicSymbol { index: 1, name: "free".into(), value: 0, size: 0, binding: 1, symbol_type: 0, section_index: 0 },
                     DynamicSymbol { index: 2, name: "missing_two".into(), value: 0, size: 0, binding: 1, symbol_type: 0, section_index: 0 },
                 ],
                 load_bias,
@@ -1219,7 +1226,7 @@ mod tests {
 
         let original = linker.modules["libunresolved.so"].mapped_image.clone();
         let issues = linker.apply_relocations();
-        assert!(issues.iter().any(|issue| issue.contains("missing_one")), "{issues:?}");
+        assert!(issues.iter().any(|issue| issue.contains("free") && issue.contains("no guest ABI thunk")), "{issues:?}");
         assert!(issues.iter().any(|issue| issue.contains("missing_two")), "{issues:?}");
         assert_eq!(linker.modules["libunresolved.so"].mapped_image, original,
             "relocation writes must remain transactional when any symbol is unresolved");
