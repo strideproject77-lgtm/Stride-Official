@@ -87,23 +87,23 @@ enum GitHubTestLogPublisher {
             throw PublishError.missingValue("base tree SHA")
         }
 
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
-        let runFolder = formatter.string(from: startedAt) + "-" + UUID().uuidString.prefix(8).lowercased()
-        let prefix = "developer-tests/\(runFolder)"
+        // Keep exactly one current report in the branch. Each upload replaces every
+        // previously published file under developer-tests/ before writing this run.
+        let prefix = "developer-tests/latest"
+        let runID = UUID().uuidString.lowercased()
 
         let metadata: [String: Any] = [
             "project": "Stride",
             "repository": repository,
             "branch": branch,
+            "run_id": runID,
             "started_at": ISO8601DateFormatter().string(from: startedAt),
             "finished_at": ISO8601DateFormatter().string(from: finishedAt),
             "part_count": parts.count,
             "full_report": "full-report.txt",
             "parts_directory": "parts",
-            "publisher": "Stride iOS Developer Mode"
+            "publisher": "Stride iOS Developer Mode",
+            "retention": "latest-run-only"
         ]
         let metadataData = try JSONSerialization.data(withJSONObject: metadata, options: [.prettyPrinted, .sortedKeys])
         var files: [(String, Data)] = [("full-report.txt", Data(fullReport.utf8)), ("metadata.json", metadataData)]
@@ -111,7 +111,20 @@ enum GitHubTestLogPublisher {
             files.append(("parts/part-\(String(format: "%03d", index + 1)).txt", Data(part.utf8)))
         }
 
-        var treeEntries: [[String: Any]] = []
+        // Delete every previous report file so obsolete part numbers cannot remain.
+        let existingTree = try await request(
+            "GET",
+            path: "/repos/\(repository)/git/trees/\(headSHA)?recursive=1",
+            token: token
+        )
+        let existingEntries = existingTree["tree"] as? [[String: Any]] ?? []
+        var treeEntries: [[String: Any]] = existingEntries.compactMap { entry in
+            guard (entry["type"] as? String) == "blob",
+                  let path = entry["path"] as? String,
+                  path.hasPrefix("developer-tests/") else { return nil }
+            return ["path": path, "mode": "100644", "type": "blob", "sha": NSNull()]
+        }
+
         for (relativePath, data) in files {
             let blob = try await request("POST", path: "/repos/\(repository)/git/blobs", token: token, body: [
                 "content": data.base64EncodedString(),
@@ -133,7 +146,7 @@ enum GitHubTestLogPublisher {
         guard let treeSHA = tree["sha"] as? String else { throw PublishError.missingValue("tree SHA") }
 
         let commit = try await request("POST", path: "/repos/\(repository)/git/commits", token: token, body: [
-            "message": "test-logs: publish Developer Mode run \(runFolder)",
+            "message": "test-logs: replace latest Developer Mode report",
             "tree": treeSHA,
             "parents": [headSHA]
         ])
