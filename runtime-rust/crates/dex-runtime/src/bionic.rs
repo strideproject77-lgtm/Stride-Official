@@ -1122,6 +1122,14 @@ impl NativeLinker {
             for planned in relocations {
                 let Some(offset) = planned.image_offset else { continue };
                 let kind = planned.relocation.relocation_type;
+                let relocation_context = format!(
+                    "relocation type {} ({:?}) at {:#x}, symbol index {}, addend {:?}",
+                    kind,
+                    planned.relocation.kind,
+                    planned.relocation.offset,
+                    planned.relocation.symbol_index,
+                    planned.relocation.addend
+                );
                 let (width, relative, pc_relative) = match architecture {
                     ElfArchitecture::Aarch64 => match kind {
                         1027 => (8usize, true, false), // R_AARCH64_RELATIVE
@@ -1132,7 +1140,7 @@ impl NativeLinker {
                         261 => (4, false, true), // PREL32
                         262 => (2, false, true), // PREL16
                         _ => {
-                            module_issues.push(format!("{}: unsupported AArch64 relocation {}", soname, kind));
+                            module_issues.push(format!("{}: unsupported AArch64 {}", soname, relocation_context));
                             continue;
                         }
                     },
@@ -1140,12 +1148,12 @@ impl NativeLinker {
                         23 => (4usize, true, false), // R_ARM_RELATIVE
                         2 | 21 | 22 => (4, false, false), // ABS32, GLOB_DAT, JUMP_SLOT
                         _ => {
-                            module_issues.push(format!("{}: unsupported ARM relocation {}", soname, kind));
+                            module_issues.push(format!("{}: unsupported ARM {}", soname, relocation_context));
                             continue;
                         }
                     },
                     other => {
-                        module_issues.push(format!("{}: unsupported ELF architecture {:?}", soname, other));
+                        module_issues.push(format!("{}: unsupported ELF architecture {:?} for {}", soname, other, relocation_context));
                         continue;
                     }
                 };
@@ -1184,8 +1192,8 @@ impl NativeLinker {
                 } else {
                     let Some(symbol) = symbols.get(planned.relocation.symbol_index as usize) else {
                         module_issues.push(format!(
-                            "{}: missing relocation symbol index {}",
-                            soname, planned.relocation.symbol_index
+                            "{}: missing relocation symbol index {} for {}",
+                            soname, planned.relocation.symbol_index, relocation_context
                         ));
                         continue;
                     };
@@ -1204,13 +1212,13 @@ impl NativeLinker {
                         .map(|symbol| symbol.name.as_str()).unwrap_or("<invalid>");
                     if self.bionic.resolve_symbol(symbol_name).is_some() {
                         module_issues.push(format!(
-                            "{}: Bionic builtin {} has a host handler but no guest ABI thunk/address",
-                            soname, symbol_name
+                            "{}: Bionic builtin {} has a host handler but no guest ABI thunk/address ({})",
+                            soname, symbol_name, relocation_context
                         ));
                     } else {
                         module_issues.push(format!(
-                            "{}: unresolved relocation symbol {}",
-                            soname, symbol_name
+                            "{}: unresolved relocation symbol {} ({})",
+                            soname, symbol_name, relocation_context
                         ));
                     }
                     continue;
@@ -1241,8 +1249,8 @@ impl NativeLinker {
                 };
                 if !in_range {
                     module_issues.push(format!(
-                        "{}: relocation result overflow for type {}",
-                        soname, kind
+                        "{}: relocation result overflow for {}",
+                        soname, relocation_context
                     ));
                     continue;
                 }
