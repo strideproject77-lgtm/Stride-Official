@@ -60,7 +60,7 @@ final class AndroidPackageImporterTests: XCTestCase {
     func testLargeAPKComponentStreamsToDiskWithoutChangingBytes() throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
-        let archiveURL = root.appendingPathComponent("large.apk")
+        let archiveURL = root.appendingPathComponent("large.xapk")
         let archive = try XCTUnwrap(Archive(url: archiveURL, accessMode: .create))
         let payload = Data((0..<2_000_000).map { UInt8($0 % 251) })
         try add(payload, path: "base.apk", to: archive)
