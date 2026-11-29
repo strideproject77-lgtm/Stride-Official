@@ -202,6 +202,7 @@ impl AndroidRuntime {
             .filter(|total| *total <= MAX_TOTAL_ASSET_BYTES)
             .ok_or("Android asset store exceeds the package memory limit")?;
         let _ = updated_total;
+        self.native_linker.bionic.add_package_asset(normalized, data)?;
         self.environment.assets.add_asset(normalized, data.to_vec());
         Ok(())
     }

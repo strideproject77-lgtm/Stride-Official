@@ -158,6 +158,64 @@ fn unsupported_symbol(name: &'static str) -> impl Fn(&[Value]) -> Result<Value, 
     ))
 }
 
+
+const ASSET_MANAGER_TOKEN: u64 = 0xA55E_7000_0000_0001;
+const ASSET_HANDLE_BASE: u64 = 0xA55E_7000_0000_1000;
+
+#[derive(Debug)]
+struct GuestAssetHandle {
+    data: Arc<Vec<u8>>,
+    cursor: usize,
+}
+
+#[derive(Debug, Default)]
+struct GuestAssetStore {
+    assets: HashMap<String, Arc<Vec<u8>>>,
+    handles: HashMap<u64, GuestAssetHandle>,
+    next_handle: u64,
+}
+
+impl GuestAssetStore {
+    const MAX_SINGLE_ASSET: usize = 64 * 1024 * 1024;
+    const MAX_TOTAL_ASSETS: usize = 256 * 1024 * 1024;
+    const MAX_ASSET_COUNT: usize = 20_000;
+
+    fn add_asset(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        if path.is_empty() || path.starts_with('/') || path.contains('\\')
+            || path.as_bytes().contains(&0)
+            || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err("invalid Android asset path".into());
+        }
+        if data.len() > Self::MAX_SINGLE_ASSET {
+            return Err("Android asset exceeds the per-file memory limit".into());
+        }
+        let replaced = self.assets.get(path).map(|value| value.len()).unwrap_or(0);
+        let total = self.assets.values().try_fold(0usize, |sum, value| sum.checked_add(value.len()))
+            .ok_or("Android asset store size overflow")?;
+        let updated = total.checked_sub(replaced)
+            .and_then(|value| value.checked_add(data.len()))
+            .filter(|value| *value <= Self::MAX_TOTAL_ASSETS)
+            .ok_or("Android asset store exceeds the package memory limit")?;
+        let new_count = self.assets.len() + usize::from(!self.assets.contains_key(path));
+        if new_count > Self::MAX_ASSET_COUNT {
+            return Err("Android asset store exceeds the package entry limit".into());
+        }
+        let _ = updated;
+        self.assets.insert(path.to_owned(), Arc::new(data.to_vec()));
+        Ok(())
+    }
+
+    fn open(&mut self, path: &str) -> Option<u64> {
+        let data = self.assets.get(path)?.clone();
+        let id = if self.next_handle == 0 { ASSET_HANDLE_BASE } else { self.next_handle };
+        let next = id.checked_add(16)?;
+        self.next_handle = next;
+        self.handles.insert(id, GuestAssetHandle { data, cursor: 0 });
+        Some(id)
+    }
+}
+
 /// Bionic libc/libm/liblog/libdl symbol emulation environment.
 #[derive(Clone)]
 pub struct BionicEnvironment {
@@ -168,6 +226,7 @@ pub struct BionicEnvironment {
     next_abi_call_id: u16,
     cxa_callbacks: Arc<Mutex<Vec<CxaExitCallback>>>,
     clock_origin: Arc<Instant>,
+    assets: Arc<Mutex<GuestAssetStore>>,
 }
 
 impl std::fmt::Debug for BionicEnvironment {
@@ -190,6 +249,7 @@ impl Default for BionicEnvironment {
             next_abi_call_id: 1,
             cxa_callbacks: Arc::new(Mutex::new(Vec::new())),
             clock_origin: Arc::new(Instant::now()),
+            assets: Arc::new(Mutex::new(GuestAssetStore::default())),
         }
     }
 }
@@ -240,6 +300,11 @@ impl BionicEnvironment {
 
     pub fn abi_call_id(&self, name: &str) -> Option<u16> {
         self.abi_call_names.get(name).copied()
+    }
+
+    /// Add package-backed assets to the process-wide native AssetManager store.
+    pub fn add_package_asset(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.assets.lock().map_err(|_| "Android asset store lock poisoned")?.add_asset(path, data)
     }
 
     /// Register a native-memory operation without replacing the existing
@@ -337,6 +402,98 @@ impl BionicEnvironment {
             execution?;
             return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(0))
                 .map_err(|error| format!("__cxa_finalize return marshalling failed: {:?}", error));
+        }
+
+
+        if matches!(name.as_str(), "AAssetManager_fromJava" | "AAssetManager_open" | "AAsset_read"
+            | "AAsset_seek" | "AAsset_seek64" | "AAsset_getLength" | "AAsset_getLength64"
+            | "AAsset_getRemainingLength" | "AAsset_getRemainingLength64" | "AAsset_close") {
+            let integer = |index: usize| -> Result<u64, String> {
+                match raw_arguments.get(index) {
+                    Some(Arm64AbiValue::Integer(value)) => Ok(*value),
+                    _ => Err(format!("{} received an invalid pointer/integer argument {}", name, index)),
+                }
+            };
+            let result = match name.as_str() {
+                "AAssetManager_fromJava" => {
+                    if integer(0)? != 0 && integer(1)? != 0 { ASSET_MANAGER_TOKEN } else { 0 }
+                }
+                "AAssetManager_open" => {
+                    if integer(0)? != ASSET_MANAGER_TOKEN || integer(2)? > 3 { 0 }
+                    else {
+                        let path_bytes = guest_memory.read_c_string(integer(1)?, 4096)
+                            .map_err(|error| format!("AAssetManager_open path read failed: {:?}", error))?;
+                        let path = std::str::from_utf8(&path_bytes)
+                            .map_err(|_| "AAssetManager_open path is not valid UTF-8")?;
+                        self.assets.lock().map_err(|_| "Android asset store lock poisoned")?
+                            .open(path).unwrap_or(0)
+                    }
+                }
+                "AAsset_read" => {
+                    let handle = integer(0)?;
+                    let destination = integer(1)?;
+                    let requested = usize::try_from(integer(2)?).map_err(|_| "AAsset_read count overflow")?;
+                    if requested > 64 * 1024 * 1024 { return Err("AAsset_read exceeds the per-call byte limit".into()); }
+                    if requested != 0 && destination == 0 { return Err("AAsset_read received a null destination".into()); }
+                    let (chunk, new_cursor) = {
+                        let store = self.assets.lock().map_err(|_| "Android asset store lock poisoned")?;
+                        let asset = match store.handles.get(&handle) { Some(asset) => asset, None => {
+                            return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(u64::MAX))
+                                .map_err(|error| format!("AAsset_read return marshalling failed: {:?}", error));
+                        }};
+                        let end = asset.cursor.saturating_add(requested).min(asset.data.len());
+                        (asset.data[asset.cursor..end].to_vec(), end)
+                    };
+                    for (offset, byte) in chunk.iter().copied().enumerate() {
+                        let address = destination.checked_add(offset as u64).ok_or("AAsset_read destination overflow")?;
+                        guest_memory.write_u8(address, byte)
+                            .map_err(|error| format!("AAsset_read guest write failed: {:?}", error))?;
+                    }
+                    let mut store = self.assets.lock().map_err(|_| "Android asset store lock poisoned")?;
+                    if let Some(asset) = store.handles.get_mut(&handle) { asset.cursor = new_cursor; }
+                    chunk.len() as u64
+                }
+                "AAsset_seek" | "AAsset_seek64" => {
+                    let handle = integer(0)?;
+                    let offset = integer(1)? as i64;
+                    let whence = integer(2)? as i32;
+                    let mut store = self.assets.lock().map_err(|_| "Android asset store lock poisoned")?;
+                    match store.handles.get_mut(&handle) {
+                        None => u64::MAX,
+                        Some(asset) => {
+                            let origin = match whence {
+                                0 => Some(0i128),
+                                1 => Some(asset.cursor as i128),
+                                2 => Some(asset.data.len() as i128),
+                                _ => None,
+                            };
+                            match origin.and_then(|base| base.checked_add(offset as i128))
+                                .filter(|position| *position >= 0 && *position <= asset.data.len() as i128) {
+                                Some(position) => { asset.cursor = position as usize; position as u64 },
+                                None => u64::MAX,
+                            }
+                        }
+                    }
+                }
+                "AAsset_getLength" | "AAsset_getLength64" => {
+                    let store = self.assets.lock().map_err(|_| "Android asset store lock poisoned")?;
+                    store.handles.get(&integer(0)?).map(|asset| asset.data.len() as u64).unwrap_or(u64::MAX)
+                }
+                "AAsset_getRemainingLength" | "AAsset_getRemainingLength64" => {
+                    let store = self.assets.lock().map_err(|_| "Android asset store lock poisoned")?;
+                    store.handles.get(&integer(0)?)
+                        .map(|asset| asset.data.len().saturating_sub(asset.cursor) as u64)
+                        .unwrap_or(u64::MAX)
+                }
+                "AAsset_close" => {
+                    self.assets.lock().map_err(|_| "Android asset store lock poisoned")?
+                        .handles.remove(&integer(0)?);
+                    0
+                }
+                _ => unreachable!(),
+            };
+            return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(result))
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
         }
 
         if matches!(name.as_str(), "clock_gettime" | "gettimeofday" | "time") {
@@ -928,14 +1085,10 @@ impl BionicEnvironment {
         self.register("strtol", unsupported_symbol("strtol"));
         self.register("strtod", unsupported_symbol("strtod"));
 
-        // --- NDK system properties ---
-        // System-property and asset APIs need real guest buffers and package-backed
-        // asset handles. Do not return fabricated handles or success values.
+        // --- NDK system properties and APIs not yet backed by guest state ---
         for name in [
-            "__system_property_get", "__system_property_find", "AAssetManager_fromJava",
-            "AAssetManager_open", "AAsset_read", "AAsset_seek", "AAsset_getLength",
-            "AAsset_getLength64", "AAsset_close", "AAssetDir_open",
-            "AAssetDir_getNextFileName", "AAssetDir_close", "slCreateEngine",
+            "__system_property_get", "__system_property_find",
+            "AAssetDir_open", "AAssetDir_getNextFileName", "AAssetDir_close", "slCreateEngine",
         ] {
             self.register(name, unsupported_symbol(match name {
                 "__system_property_get" => "__system_property_get",
@@ -984,6 +1137,29 @@ impl BionicEnvironment {
         // These APIs receive pointers into the currently executing guest image.
         // Their guest thunks use GuestMemory, while the older managed-runtime
         // handlers above continue using the isolated BionicAddressSpace.
+        self.register_guest_memory_abi("AAssetManager_fromJava",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer], Arm64AbiType::Pointer)
+            .expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("AAssetManager_open",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::I32], Arm64AbiType::Pointer)
+            .expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("AAsset_read",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::U64], Arm64AbiType::I64)
+            .expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("AAsset_seek",
+            &[Arm64AbiType::Pointer, Arm64AbiType::I64, Arm64AbiType::I32], Arm64AbiType::I64)
+            .expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("AAsset_seek64",
+            &[Arm64AbiType::Pointer, Arm64AbiType::I64, Arm64AbiType::I32], Arm64AbiType::I64)
+            .expect("static Bionic ABI table fits");
+        for name in ["AAsset_getLength", "AAsset_getLength64", "AAsset_getRemainingLength", "AAsset_getRemainingLength64"] {
+            self.register_guest_memory_abi(name, &[Arm64AbiType::Pointer], Arm64AbiType::I64)
+                .expect("static Bionic ABI table fits");
+        }
+        self.register_guest_memory_abi("AAsset_close",
+            &[Arm64AbiType::Pointer], Arm64AbiType::U64)
+            .expect("static Bionic ABI table fits");
+
         self.register_guest_memory_abi("clock_gettime",
             &[Arm64AbiType::I32, Arm64AbiType::Pointer], Arm64AbiType::I32)
             .expect("static Bionic ABI table fits");
@@ -2556,3 +2732,64 @@ mod bionic_string_abi_tests {
         assert_eq!(invoke(&env, &mut memory, "strstr", &[0x2010, 0x20E0]), 0x2010);
     }
 }
+
+/// Package-backed NDK AssetManager ABI regression coverage.
+#[cfg(test)]
+mod bionic_asset_abi_tests {
+    use super::*;
+
+    fn write_string(memory: &mut GuestMemory, address: u64, value: &[u8]) {
+        for (index, byte) in value.iter().copied().chain(std::iter::once(0)).enumerate() {
+            memory.write_u8(address + index as u64, byte).unwrap();
+        }
+    }
+
+    fn call(env: &BionicEnvironment, memory: &mut GuestMemory, name: &str, args: &[u64]) -> u64 {
+        let mut cpu = Arm64Cpu::default();
+        for (index, value) in args.iter().copied().enumerate() { cpu.x[index] = value; }
+        let id = env.abi_call_id(name).expect("typed NDK AssetManager ABI");
+        env.invoke_abi(id, &mut cpu, memory).unwrap();
+        cpu.x[0]
+    }
+
+    #[test]
+    fn package_assets_open_read_seek_length_and_close_through_guest_abi() {
+        let env = BionicEnvironment::new();
+        env.add_package_asset("levels/track.bin", b"abcdefghij").unwrap();
+        let mut memory = GuestMemory::new(0x1000, 512).unwrap();
+        write_string(&mut memory, 0x1010, b"levels/track.bin");
+
+        let manager = call(&env, &mut memory, "AAssetManager_fromJava", &[0x2000, 0x3000]);
+        assert_eq!(manager, ASSET_MANAGER_TOKEN);
+        let asset = call(&env, &mut memory, "AAssetManager_open", &[manager, 0x1010, 2]);
+        assert_ne!(asset, 0);
+        assert_eq!(call(&env, &mut memory, "AAsset_getLength64", &[asset]), 10);
+        assert_eq!(call(&env, &mut memory, "AAsset_getRemainingLength64", &[asset]), 10);
+
+        assert_eq!(call(&env, &mut memory, "AAsset_read", &[asset, 0x1100, 4]), 4);
+        assert_eq!(memory.read_u8(0x1100).unwrap(), b'a');
+        assert_eq!(memory.read_u8(0x1103).unwrap(), b'd');
+        assert_eq!(call(&env, &mut memory, "AAsset_getRemainingLength", &[asset]), 6);
+
+        assert_eq!(call(&env, &mut memory, "AAsset_seek64", &[asset, (-2i64) as u64, 2]), 8);
+        assert_eq!(call(&env, &mut memory, "AAsset_read", &[asset, 0x1110, 8]), 2);
+        assert_eq!(memory.read_u8(0x1110).unwrap(), b'i');
+        assert_eq!(memory.read_u8(0x1111).unwrap(), b'j');
+
+        assert_eq!(call(&env, &mut memory, "AAsset_close", &[asset]), 0);
+        assert_eq!(call(&env, &mut memory, "AAsset_getLength64", &[asset]), u64::MAX);
+    }
+
+    #[test]
+    fn asset_manager_rejects_invalid_handles_and_invalid_asset_paths() {
+        let env = BionicEnvironment::new();
+        assert!(env.add_package_asset("../escape", b"x").is_err());
+        let mut memory = GuestMemory::new(0x1000, 128).unwrap();
+        write_string(&mut memory, 0x1010, b"missing.file");
+        let manager = call(&env, &mut memory, "AAssetManager_fromJava", &[0x2000, 0x3000]);
+        assert_eq!(call(&env, &mut memory, "AAssetManager_open", &[manager, 0x1010, 0]), 0);
+        assert_eq!(call(&env, &mut memory, "AAssetManager_open", &[manager + 1, 0x1010, 0]), 0);
+        assert_eq!(call(&env, &mut memory, "AAssetManager_fromJava", &[0, 0x3000]), 0);
+    }
+}
+
