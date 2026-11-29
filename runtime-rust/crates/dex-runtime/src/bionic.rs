@@ -166,6 +166,7 @@ const ASSET_HANDLE_BASE: u64 = 0xA55E_7000_0000_1000;
 struct GuestAssetHandle {
     data: Arc<Vec<u8>>,
     cursor: usize,
+    buffer_address: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -211,7 +212,7 @@ impl GuestAssetStore {
         let id = if self.next_handle == 0 { ASSET_HANDLE_BASE } else { self.next_handle };
         let next = id.checked_add(16)?;
         self.next_handle = next;
-        self.handles.insert(id, GuestAssetHandle { data, cursor: 0 });
+        self.handles.insert(id, GuestAssetHandle { data, cursor: 0, buffer_address: None });
         Some(id)
     }
 }
@@ -407,7 +408,7 @@ impl BionicEnvironment {
 
         if matches!(name.as_str(), "AAssetManager_fromJava" | "AAssetManager_open" | "AAsset_read"
             | "AAsset_seek" | "AAsset_seek64" | "AAsset_getLength" | "AAsset_getLength64"
-            | "AAsset_getRemainingLength" | "AAsset_getRemainingLength64" | "AAsset_close") {
+            | "AAsset_getRemainingLength" | "AAsset_getRemainingLength64" | "AAsset_getBuffer" | "AAsset_close") {
             let integer = |index: usize| -> Result<u64, String> {
                 match raw_arguments.get(index) {
                     Some(Arm64AbiValue::Integer(value)) => Ok(*value),
@@ -485,9 +486,34 @@ impl BionicEnvironment {
                         .map(|asset| asset.data.len().saturating_sub(asset.cursor) as u64)
                         .unwrap_or(u64::MAX)
                 }
+                "AAsset_getBuffer" => {
+                    let handle = integer(0)?;
+                    let mut store = self.assets.lock().map_err(|_| "Android asset store lock poisoned")?;
+                    if let Some(asset) = store.handles.get_mut(&handle) {
+                        if let Some(address) = asset.buffer_address {
+                            address
+                        } else {
+                            let address = guest_memory.heap_allocate(asset.data.len().max(1))
+                                .map_err(|error| format!("AAsset_getBuffer guest allocation failed: {:?}", error))?;
+                            for (offset, byte) in asset.data.iter().copied().enumerate() {
+                                let destination = address.checked_add(offset as u64)
+                                    .ok_or("AAsset_getBuffer destination address overflow")?;
+                                guest_memory.write_u8(destination, byte)
+                                    .map_err(|error| format!("AAsset_getBuffer guest write failed: {:?}", error))?;
+                            }
+                            asset.buffer_address = Some(address);
+                            address
+                        }
+                    } else { 0 }
+                }
                 "AAsset_close" => {
-                    self.assets.lock().map_err(|_| "Android asset store lock poisoned")?
-                        .handles.remove(&integer(0)?);
+                    let handle = integer(0)?;
+                    let removed = self.assets.lock().map_err(|_| "Android asset store lock poisoned")?
+                        .handles.remove(&handle);
+                    if let Some(address) = removed.and_then(|asset| asset.buffer_address) {
+                        guest_memory.heap_free(address)
+                            .map_err(|error| format!("AAsset_close buffer release failed: {:?}", error))?;
+                    }
                     0
                 }
                 _ => unreachable!(),
@@ -1096,7 +1122,7 @@ impl BionicEnvironment {
                 "AAssetManager_fromJava" => "AAssetManager_fromJava",
                 "AAssetManager_open" => "AAssetManager_open", "AAsset_read" => "AAsset_read",
                 "AAsset_seek" => "AAsset_seek", "AAsset_getLength" => "AAsset_getLength",
-                "AAsset_getLength64" => "AAsset_getLength64", "AAsset_close" => "AAsset_close",
+                "AAsset_getLength64" => "AAsset_getLength64", "AAsset_getBuffer" => "AAsset_getBuffer", "AAsset_close" => "AAsset_close",
                 "AAssetDir_open" => "AAssetDir_open",
                 "AAssetDir_getNextFileName" => "AAssetDir_getNextFileName",
                 "AAssetDir_close" => "AAssetDir_close", _ => "slCreateEngine",
@@ -1156,6 +1182,9 @@ impl BionicEnvironment {
             self.register_guest_memory_abi(name, &[Arm64AbiType::Pointer], Arm64AbiType::I64)
                 .expect("static Bionic ABI table fits");
         }
+        self.register_guest_memory_abi("AAsset_getBuffer",
+            &[Arm64AbiType::Pointer], Arm64AbiType::Pointer)
+            .expect("static Bionic ABI table fits");
         self.register_guest_memory_abi("AAsset_close",
             &[Arm64AbiType::Pointer], Arm64AbiType::U64)
             .expect("static Bionic ABI table fits");
@@ -1929,7 +1958,7 @@ mod tests {
             assert!(result.unwrap_err().contains(name));
         }
         for name in ["AAssetManager_fromJava", "AAssetManager_open", "AAsset_read",
-                     "AAsset_seek", "AAsset_getLength64", "AAsset_close"] {
+                     "AAsset_seek", "AAsset_getLength64", "AAsset_getBuffer", "AAsset_close"] {
             assert!(bionic.abi_call_id(name).is_some(), "{name} must have a guest-callable ABI thunk");
         }
     }
@@ -2761,6 +2790,7 @@ mod bionic_asset_abi_tests {
         let env = BionicEnvironment::new();
         env.add_package_asset("levels/track.bin", b"abcdefghij").unwrap();
         let mut memory = GuestMemory::new(0x1000, 512).unwrap();
+        memory.configure_heap(1024).unwrap();
         write_string(&mut memory, 0x1010, b"levels/track.bin");
 
         let manager = call(&env, &mut memory, "AAssetManager_fromJava", &[0x2000, 0x3000]);
@@ -2769,6 +2799,12 @@ mod bionic_asset_abi_tests {
         assert_ne!(asset, 0);
         assert_eq!(call(&env, &mut memory, "AAsset_getLength64", &[asset]), 10);
         assert_eq!(call(&env, &mut memory, "AAsset_getRemainingLength64", &[asset]), 10);
+
+        let buffer = call(&env, &mut memory, "AAsset_getBuffer", &[asset]);
+        assert_ne!(buffer, 0);
+        assert_eq!(memory.read_u8(buffer).unwrap(), b'a');
+        assert_eq!(memory.read_u8(buffer + 9).unwrap(), b'j');
+        assert_eq!(call(&env, &mut memory, "AAsset_getBuffer", &[asset]), buffer);
 
         assert_eq!(call(&env, &mut memory, "AAsset_read", &[asset, 0x1100, 4]), 4);
         assert_eq!(memory.read_u8(0x1100).unwrap(), b'a');
@@ -2782,6 +2818,7 @@ mod bionic_asset_abi_tests {
 
         assert_eq!(call(&env, &mut memory, "AAsset_close", &[asset]), 0);
         assert_eq!(call(&env, &mut memory, "AAsset_getLength64", &[asset]), u64::MAX);
+        assert_eq!(call(&env, &mut memory, "AAsset_getBuffer", &[asset]), 0);
     }
 
     #[test]
