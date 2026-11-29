@@ -843,6 +843,21 @@ pub struct LoadedNativeModule {
     pub jni_onload_address: Option<u64>,
 }
 
+const ELF_SHN_ABS: u16 = 0xfff1;
+const ELF_SHN_COMMON: u16 = 0xfff2;
+
+/// Convert a defined dynamic symbol to its guest address. SHN_ABS is already
+/// absolute; SHN_COMMON needs allocated storage and deliberately has no address
+/// until a real common-block allocator exists.
+fn defined_symbol_address(load_bias: u64, symbol: &DynamicSymbol) -> Option<u64> {
+    match symbol.section_index {
+        0 => None,
+        ELF_SHN_ABS => Some(symbol.value),
+        ELF_SHN_COMMON => None,
+        _ => load_bias.checked_add(symbol.value),
+    }
+}
+
 /// Native shared library linker coordinating ELF loading and symbol resolution.
 pub struct NativeLinker {
     pub bionic: BionicEnvironment,
@@ -1031,12 +1046,16 @@ impl NativeLinker {
         }
 
         for symbol in dynamic_info.symbols {
-            if !symbol.name.is_empty() && symbol.section_index != 0 && symbol.binding != 0 {
+            if !symbol.name.is_empty() && symbol.section_index != 0
+                && symbol.section_index != ELF_SHN_COMMON && symbol.binding != 0 {
+                let address = defined_symbol_address(load_bias, &symbol);
                 if symbol.name == "JNI_OnLoad" {
-                    has_jni_onload = true;
-                    jni_onload_address = load_bias.checked_add(symbol.value);
+                    has_jni_onload = address.is_some();
+                    jni_onload_address = address;
                 }
-                if let Some(address) = load_bias.checked_add(symbol.value) { exported_symbols.insert(symbol.name, address); }
+                if let Some(address) = address {
+                    exported_symbols.insert(symbol.name, address);
+                }
             }
         }
 
@@ -1197,10 +1216,7 @@ impl NativeLinker {
                         ));
                         continue;
                     };
-                    if symbol.section_index == 0xfff1 {
-                        // SHN_ABS values are already absolute and must not receive load bias.
-                        Some(symbol.value)
-                    } else if symbol.section_index == 0xfff2 {
+                    if symbol.section_index == ELF_SHN_COMMON {
                         // SHN_COMMON requires common-block allocation/alignment, not load-bias math.
                         module_issues.push(format!(
                             "{}: unsupported SHN_COMMON symbol {} (size {}, alignment/value {:#x})",
@@ -1208,7 +1224,7 @@ impl NativeLinker {
                         ));
                         None
                     } else if symbol.section_index != 0 {
-                        base.checked_add(symbol.value)
+                        defined_symbol_address(base, symbol)
                     } else {
                         // Weak undefined symbols still participate in normal ELF lookup.
                         // Only use the ABI-mandated zero fallback after dependency/global lookup fails.
