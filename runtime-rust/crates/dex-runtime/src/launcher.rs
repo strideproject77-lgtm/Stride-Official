@@ -212,7 +212,7 @@ impl AndroidRuntime {
         if !relocation_issues.is_empty() {
             self.diagnostics.record_detailed(
                 DiagnosticSeverity::MissingApi, "NativeLinker", "NATIVE_RELOCATIONS_INCOMPLETE",
-                &format!("{} native relocation(s) could not be applied", relocation_issues.len()),
+                &format!("{} distinct native relocation issue(s) found; module relocation remains transactional", relocation_issues.len()),
                 Some(&relocation_issues.join("\n")),
                 Some("Implement the missing relocation kinds or load the required dependency libraries before native execution"),
             );
