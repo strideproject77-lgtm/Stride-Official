@@ -155,17 +155,40 @@ struct AndroidPackageImporter: @unchecked Sendable {
             guard !fileManager.fileExists(atPath: destination.path) else {
                 throw APKLibraryImportError.duplicatePackageEntry(relativePath)
             }
-            var data = Data()
-            data.reserveCapacity(Int(size))
-            var exceeded = false
+            // Stream ZIP data directly to disk instead of buffering a complete APK
+            // in memory. This reduces peak RAM use for large split bundles.
+            let temporaryURL = destination.appendingPathExtension("partial")
+            guard fileManager.createFile(atPath: temporaryURL.path, contents: nil) else {
+                throw APKLibraryImportError.invalidPackageArchive
+            }
+            let output = try FileHandle(forWritingTo: temporaryURL)
+            var written: UInt64 = 0
+            var extractionError: Error?
             do {
                 _ = try archive.extract(entry) { chunk in
-                    guard data.count + chunk.count <= Int(self.maxAPKBytes) else { exceeded = true; return }
-                    data.append(chunk)
+                    guard extractionError == nil else { return }
+                    let chunkSize = UInt64(chunk.count)
+                    guard written <= self.maxAPKBytes, chunkSize <= self.maxAPKBytes - written else {
+                        extractionError = APKLibraryImportError.packageArchiveTooLarge
+                        return
+                    }
+                    do {
+                        try output.write(contentsOf: chunk)
+                        written += chunkSize
+                    } catch {
+                        extractionError = error
+                    }
                 }
-            } catch { throw APKLibraryImportError.invalidPackageArchive }
-            guard !exceeded, UInt64(data.count) == size else { throw APKLibraryImportError.invalidPackageArchive }
-            try data.write(to: destination, options: .atomic)
+                try output.close()
+                if let extractionError { throw extractionError }
+                guard written == size else { throw APKLibraryImportError.invalidPackageArchive }
+                try fileManager.moveItem(at: temporaryURL, to: destination)
+            } catch {
+                try? output.close()
+                try? fileManager.removeItem(at: temporaryURL)
+                if error is APKLibraryImportError { throw error }
+                throw APKLibraryImportError.invalidPackageArchive
+            }
             extracted[entry.path] = destination
         }
         guard let base = extracted[baseEntry.path],
