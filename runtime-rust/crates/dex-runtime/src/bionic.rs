@@ -448,67 +448,69 @@ impl BionicEnvironment {
         self.register("fflush", unsupported_symbol("fflush"));
 
         // --- libm extras ---
-        self.register("fabs", |args| {
+        self.register_abi("fabs", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(x.abs()))
-        });
-        self.register("fabsf", |args| {
-            let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
-            Ok(Value::Double(x.abs()))
-        });
-        self.register("fmod", |args| {
+        }).expect("unique Bionic ABI registration");
+        self.register_abi("fmod", &[Arm64AbiType::F64, Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.get(0).map(|v| v.as_double()).unwrap_or(0.0);
             let y = args.get(1).map(|v| v.as_double()).unwrap_or(1.0);
             Ok(Value::Double(x % y))
-        });
-        self.register("log", |args| {
+        }).expect("unique Bionic ABI registration");
+        self.register_abi("log", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(1.0);
             Ok(Value::Double(x.ln()))
-        });
-        self.register("log2", |args| {
+        }).expect("unique Bionic ABI registration");
+        self.register_abi("log2", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(1.0);
             Ok(Value::Double(x.log2()))
-        });
-        self.register("log10", |args| {
+        }).expect("unique Bionic ABI registration");
+        self.register_abi("log10", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(1.0);
             Ok(Value::Double(x.log10()))
-        });
-        self.register("exp", |args| {
+        }).expect("unique Bionic ABI registration");
+        self.register_abi("exp", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(x.exp()))
-        });
-        self.register("asin", |args| {
+        }).expect("unique Bionic ABI registration");
+        self.register_abi("asin", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(x.asin()))
-        });
-        self.register("acos", |args| {
+        }).expect("unique Bionic ABI registration");
+        self.register_abi("acos", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(x.acos()))
-        });
-        self.register("atan", |args| {
+        }).expect("unique Bionic ABI registration");
+        self.register_abi("atan", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(x.atan()))
-        });
-        self.register("round", |args| {
+        }).expect("unique Bionic ABI registration");
+        self.register_abi("round", &[Arm64AbiType::F64], Arm64AbiType::F64, |args| {
             let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Value::Double(x.round()))
-        });
-        self.register("roundf", |args| {
-            let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
-            Ok(Value::Double(x.round()))
-        });
-        self.register("sinf", |args| {
-            let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
-            Ok(Value::Double(x.sin()))
-        });
-        self.register("cosf", |args| {
-            let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
-            Ok(Value::Double(x.cos()))
-        });
-        self.register("sqrtf", |args| {
-            let x = args.first().map(|v| v.as_double()).unwrap_or(0.0);
-            Ok(Value::Double(x.sqrt()))
-        });
+        }).expect("unique Bionic ABI registration");
+
+        // Single-precision libm entry points use the independent SIMD F32 class.
+        self.register_abi("fabsf", &[Arm64AbiType::F32], Arm64AbiType::F32, |args| {
+            let x = args.first().map(|v| v.as_float()).unwrap_or(0.0);
+            Ok(Value::Float(x.abs()))
+        }).expect("unique Bionic ABI registration");
+        self.register_abi("roundf", &[Arm64AbiType::F32], Arm64AbiType::F32, |args| {
+            let x = args.first().map(|v| v.as_float()).unwrap_or(0.0);
+            Ok(Value::Float(x.round()))
+        }).expect("unique Bionic ABI registration");
+        self.register_abi("sinf", &[Arm64AbiType::F32], Arm64AbiType::F32, |args| {
+            let x = args.first().map(|v| v.as_float()).unwrap_or(0.0);
+            Ok(Value::Float(x.sin()))
+        }).expect("unique Bionic ABI registration");
+        self.register_abi("cosf", &[Arm64AbiType::F32], Arm64AbiType::F32, |args| {
+            let x = args.first().map(|v| v.as_float()).unwrap_or(0.0);
+            Ok(Value::Float(x.cos()))
+        }).expect("unique Bionic ABI registration");
+        self.register_abi("sqrtf", &[Arm64AbiType::F32], Arm64AbiType::F32, |args| {
+            let x = args.first().map(|v| v.as_float()).unwrap_or(0.0);
+            Ok(Value::Float(x.sqrt()))
+        }).expect("unique Bionic ABI registration");
 
         // --- libc time ---
         self.register("clock_gettime", unsupported_symbol("clock_gettime"));
@@ -1257,8 +1259,12 @@ mod tests {
         for name in ["sin", "cos", "tan", "sqrt", "floor", "ceil"] {
             assert!(env.abi_call_id(name).is_some(), "{name} must have a scalar ABI thunk ID");
         }
-        for name in ["atan2", "pow"] {
+        for name in ["atan2", "pow", "fmod"] {
             assert!(env.abi_call_id(name).is_some(), "{name} must have a two-argument scalar ABI thunk ID");
+        }
+        for name in ["fabs", "log", "log2", "log10", "exp", "asin", "acos", "atan", "round",
+                     "fabsf", "roundf", "sinf", "cosf", "sqrtf"] {
+            assert!(env.abi_call_id(name).is_some(), "{name} must have a typed scalar ABI registration");
         }
     }
 
