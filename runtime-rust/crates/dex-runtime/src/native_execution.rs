@@ -224,6 +224,174 @@ fn collect_native_initializers(
     Ok((init_function, init_array))
 }
 
+
+/// One Android process-wide guest address space shared by all loaded native modules.
+/// Unlike NativeGuestImage (a single-module diagnostic/execution view), this type
+/// maps every linked module at its assigned guest address so cross-DSO pointers
+/// refer to the same mutable bytes during execution.
+#[derive(Debug)]
+pub struct NativeGuestProcess {
+    pub memory: GuestMemory,
+    pub stack_base: u64,
+    pub stack_top: u64,
+    pub module_exports: HashMap<String, HashMap<String, u64>>,
+    executable_ranges: Vec<(u64, u64)>,
+    pub bionic: BionicEnvironment,
+}
+
+impl NativeGuestProcess {
+    /// Build a shared process mapping from already linked modules. Relocations
+    /// must have been applied before this call. The complete address span is
+    /// bounded by MAX_GUEST_MEMORY; sparse/unmapped gaps remain inaccessible.
+    pub fn from_modules(
+        modules: &[&LoadedNativeModule],
+        bionic: BionicEnvironment,
+    ) -> Result<Self, NativeExecutionError> {
+        if modules.is_empty() {
+            return Err(NativeExecutionError::DynamicInfo("native process has no loaded modules".into()));
+        }
+
+        let mut lowest = u64::MAX;
+        let mut highest = 0u64;
+        for module in modules {
+            if module.architecture != ElfArchitecture::Aarch64
+                || module.mapped_image.len() as u64 != module.plan.image_size {
+                return Err(NativeExecutionError::UnsupportedArchitecture);
+            }
+            let base = module.load_bias.checked_add(module.plan.image_virtual_start)
+                .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+            let end = base.checked_add(module.mapped_image.len() as u64)
+                .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+            lowest = lowest.min(base);
+            highest = highest.max(end);
+        }
+
+        let stack_base = highest.checked_add(15).map(|value| value & !15)
+            .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+        let stack_top = stack_base.checked_add(GUEST_NATIVE_STACK_SIZE as u64)
+            .ok_or(NativeExecutionError::EntryAddressOverflow)? & !0xF;
+        let process_end = stack_top;
+        let total_len = usize::try_from(process_end.checked_sub(lowest)
+            .ok_or(NativeExecutionError::EntryAddressOverflow)?)
+            .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
+        if total_len.checked_add(GUEST_NATIVE_HEAP_SIZE)
+            .filter(|size| *size <= MAX_GUEST_MEMORY).is_none() {
+            return Err(NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit));
+        }
+
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(total_len)
+            .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
+        bytes.resize(total_len, 0);
+
+        let mut module_exports = HashMap::new();
+        let mut executable_ranges = Vec::new();
+        for module in modules {
+            let image_base = module.load_bias.checked_add(module.plan.image_virtual_start)
+                .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+            let offset = usize::try_from(image_base.checked_sub(lowest)
+                .ok_or(NativeExecutionError::EntryAddressOverflow)?)
+                .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
+            let end = offset.checked_add(module.mapped_image.len())
+                .filter(|end| *end <= bytes.len())
+                .ok_or(NativeExecutionError::GuestMemory(Arm64Error::MemoryOutOfBounds))?;
+            if bytes[offset..end].iter().any(|byte| *byte != 0) {
+                return Err(NativeExecutionError::DynamicInfo(format!(
+                    "overlapping native module image mapping for {}", module.name
+                )));
+            }
+            bytes[offset..end].copy_from_slice(&module.mapped_image);
+            module_exports.insert(module.name.clone(), module.exported_symbols.clone());
+            for segment in &module.plan.segment_copies {
+                if !segment.protection.executable { continue; }
+                let start = image_base.checked_add(segment.image_offset)
+                    .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+                let finish = start.checked_add(segment.memory_size)
+                    .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+                executable_ranges.push((start, finish));
+            }
+        }
+
+        let mut memory = GuestMemory::from_bytes(lowest, bytes)
+            .map_err(NativeExecutionError::GuestMemory)?;
+        for module in modules {
+            let image_base = module.load_bias.checked_add(module.plan.image_virtual_start)
+                .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+            for segment in &module.plan.segment_copies {
+                let address = image_base.checked_add(segment.image_offset)
+                    .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+                let length = usize::try_from(segment.memory_size)
+                    .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
+                memory.map_protection(address, length, MemoryProtection {
+                    readable: segment.protection.readable,
+                    writable: segment.protection.writable,
+                    executable: segment.protection.executable,
+                }).map_err(NativeExecutionError::GuestMemory)?;
+            }
+        }
+        memory.map_protection(stack_base, GUEST_NATIVE_STACK_SIZE, MemoryProtection {
+            readable: true, writable: true, executable: false,
+        }).map_err(NativeExecutionError::GuestMemory)?;
+        memory.configure_heap(GUEST_NATIVE_HEAP_SIZE)
+            .map_err(NativeExecutionError::GuestMemory)?;
+        memory.enable_strict_protections();
+
+        Ok(Self {
+            memory, stack_base, stack_top, module_exports, executable_ranges, bionic,
+        })
+    }
+
+    pub fn resolve_export(&self, soname: &str, symbol: &str) -> Option<u64> {
+        self.module_exports.get(soname)?.get(symbol).copied()
+    }
+
+    pub fn is_executable_address(&self, address: u64) -> bool {
+        self.executable_ranges.iter().any(|(start, end)| address >= *start && address < *end)
+    }
+
+    /// Execute a linked module entry in the shared process address space.
+    /// Only scalar/pointer AAPCS64 arguments in x0..x7 are accepted here.
+    pub fn run_address(
+        &mut self,
+        target: u64,
+        arguments: &[u64],
+        cpu: &mut Arm64Cpu,
+        instruction_budget: u64,
+    ) -> Result<Arm64RunReport, NativeExecutionError> {
+        if arguments.len() > 8 || !self.is_executable_address(target) {
+            return Err(NativeExecutionError::MissingExecutableEntry);
+        }
+        cpu.x = [0; 31];
+        cpu.flags = Default::default();
+        cpu.halted = false;
+        cpu.pc = target;
+        cpu.sp = self.stack_top;
+        cpu.x[30] = 0;
+        NativeGuestImage::prepare_aapcs64_arguments(cpu, arguments)?;
+        run_aarch64_with_trap_handler(
+            cpu, &mut self.memory, target, instruction_budget,
+            |call_id, guest_cpu, guest_memory| {
+                self.bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|_| {
+                    Arm64Error::UnsupportedInstruction(0xD400_0001u32 | ((call_id as u32) << 5))
+                })
+            },
+        ).map_err(NativeExecutionError::GuestMemory)
+    }
+
+    pub fn run_export(
+        &mut self,
+        soname: &str,
+        symbol: &str,
+        arguments: &[u64],
+        cpu: &mut Arm64Cpu,
+        instruction_budget: u64,
+    ) -> Result<Arm64RunReport, NativeExecutionError> {
+        let target = self.resolve_export(soname, symbol)
+            .ok_or(NativeExecutionError::MissingExecutableEntry)?;
+        self.run_address(target, arguments, cpu, instruction_budget)
+    }
+}
+
 impl NativeGuestImage {
     /// Resolve an already-loaded NativeLinker module by SONAME and create its
     /// guest execution view. Call apply_relocations() first and reject the
