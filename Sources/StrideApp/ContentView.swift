@@ -8,7 +8,7 @@ struct ContentView: View {
     @State private var selectedPackage: ImportedAPK?
     @State private var quickLaunchPackagePath: String?
     @State private var selectedTab = 0
-    @AppStorage("stride.homeExperience") private var homeExperience = "ios"
+    @AppStorage("stride.homeExperience") private var homeExperience = "classic"
     @AppStorage("stride.iosHome.wallpaper") private var iosHomeWallpaper = "iphone"
     @State private var importError: String?
     @State private var importAlertTitle = "Import failed"
@@ -28,11 +28,12 @@ struct ContentView: View {
     @State private var showingWelcome = !UserDefaults.standard.bool(forKey: "stride.onboarding.completed")
     @AppStorage("stride.execution.defaultMode") private var defaultExecutionModeRaw = StrideExecutionMode.jitless.rawValue
     @AppStorage("stride.accentColorHex") private var accentColorHex = "A855F7"
-    @AppStorage("stride.surfaceTheme") private var surfaceTheme = "espresso"
+    @AppStorage("stride.surfaceTheme") private var surfaceTheme = "pureBlack"
     @ObservedObject private var diagnostics = StrideDiagnostics.shared
 
     private var background: Color {
         switch surfaceTheme {
+        case "pureBlack": return .black
         case "midnight": return Color(red: 0.018, green: 0.022, blue: 0.038)
         case "graphite": return Color(red: 0.035, green: 0.038, blue: 0.045)
         default: return Color(red: 0.045, green: 0.027, blue: 0.020)
@@ -40,6 +41,7 @@ struct ContentView: View {
     }
     private var panel: Color {
         switch surfaceTheme {
+        case "pureBlack": return Color(white: 0.035)
         case "midnight": return Color(red: 0.055, green: 0.064, blue: 0.095)
         case "graphite": return Color(red: 0.075, green: 0.080, blue: 0.092)
         default: return Color(red: 0.090, green: 0.055, blue: 0.038)
@@ -47,6 +49,7 @@ struct ContentView: View {
     }
     private var raised: Color {
         switch surfaceTheme {
+        case "pureBlack": return Color(white: 0.075)
         case "midnight": return Color(red: 0.090, green: 0.105, blue: 0.150)
         case "graphite": return Color(red: 0.115, green: 0.122, blue: 0.138)
         default: return Color(red: 0.135, green: 0.082, blue: 0.055)
@@ -601,6 +604,7 @@ struct ContentView: View {
                     }
                     VStack(spacing: 10) {
                         surfaceThemeOption("Espresso", value: "espresso", swatch: Color(red: 0.20, green: 0.12, blue: 0.08))
+                        surfaceThemeOption("Pure Black", value: "pureBlack", swatch: .black)
                         surfaceThemeOption("Midnight", value: "midnight", swatch: Color(red: 0.08, green: 0.10, blue: 0.18))
                         surfaceThemeOption("Graphite", value: "graphite", swatch: Color(red: 0.14, green: 0.15, blue: 0.17))
                     }
@@ -815,17 +819,35 @@ struct ContentView: View {
     private func handleImport(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
-            guard let url = urls.first else { return }
+            guard !urls.isEmpty else { return }
             isImporting = true
             Task { @MainActor in
-                do {
-                    try await library.importPackageAsync(from: url)
-                    selectedTab = 1
-                    importAlertTitle = "Import complete"
-                    importError = "\(url.lastPathComponent) was added to your Stride library."
-                } catch {
+                var imported: [String] = []
+                var failures: [String] = []
+
+                // Each archive is prepared off the main actor and committed before
+                // the next starts. One invalid file never cancels the remaining batch.
+                for url in urls {
+                    do {
+                        try await library.importPackageAsync(from: url)
+                        imported.append(url.lastPathComponent)
+                    } catch {
+                        failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                    }
+                }
+
+                if !imported.isEmpty { selectedTab = 1 }
+                if failures.isEmpty {
+                    importAlertTitle = imported.count == 1 ? "Import complete" : "Batch import complete"
+                    importError = imported.count == 1
+                        ? "\(imported[0]) was added to your Stride library."
+                        : "\(imported.count) packages were imported successfully."
+                } else if imported.isEmpty {
                     importAlertTitle = "Import failed"
-                    importError = "\(url.lastPathComponent): \(error.localizedDescription)"
+                    importError = failures.joined(separator: "\n")
+                } else {
+                    importAlertTitle = "Import partially complete"
+                    importError = "\(imported.count) imported successfully.\n\nFailed (\(failures.count)):\n" + failures.joined(separator: "\n")
                 }
                 isImporting = false
             }
@@ -2196,7 +2218,7 @@ private struct APKDocumentPicker: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
-        picker.allowsMultipleSelection = false
+        picker.allowsMultipleSelection = true
         picker.delegate = context.coordinator
         return picker
     }
