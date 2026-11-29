@@ -1919,3 +1919,25 @@ Build request:
 - Next validation: run the Rust workspace tests, then iOS compile and the authorized unsigned IPA packaging path if the workflow gates pass. This is a source-level regression fix only; 2048 device launch is not yet verified.
 
 - Validation trigger: this handoff-only commit intentionally requests the existing workflow's authorized unsigned IPA path after Rust tests and iOS compile validation; it does not sign or install the app.
+
+
+## 2026-11-29 — single native runtime integration batch on main
+
+Implemented and committed on `main` in `Stride-Official`:
+
+- Connected the resolved ARM64 dependency graph to a process-wide `NativeGuestProcess` owned by `AndroidRuntime`; incomplete graphs retain the guarded legacy path.
+- Moved native constructor execution and checked `JNI_OnLoad` invocation onto the shared guest address space, in dependency order. Failed modules block their dependents.
+- Shared-process Bionic calls now operate on the one process `GuestMemory` heap.
+- Added process-wide JNI native table validation/storage and an explicit shared JNI invocation API.
+- Added cooperative guest-thread contexts with per-thread CPU registers, stack, TLS/TPIDR_EL0, bounded execution slices, exit/join/detach state, and a guest-thread regression fixture.
+- Added `run_shared_native_export` to the Android runtime for explicit entry into the shared address space.
+
+Not claimed / still outstanding:
+- The cooperative scheduler is not yet connected to Bionic `pthread_create`/`pthread_join`; mutexes, condition variables, thread keys/destructors, concurrent execution, and cross-thread atomic arbitration are not supported.
+- JNI function-table callbacks and managed object/reference marshalling remain incomplete; the current JavaVM/JNIEnv table is a limited compatibility boundary.
+- Android `__libc_init` and the exact target process-entry ABI are not implemented.
+- Sparse memory regions and several Bionic ABI data objects (`__sF`, `optarg`, `_ctype_`) remain outstanding.
+- No local compile, Rust test suite, device test, or IPA build is claimed by this source update. GitHub Actions validation must complete before the code is called build-verified.
+- No game compatibility claim follows from this work.
+
+Repository/branch: `strideproject77-lgtm/Stride-Official`, `main` only. Infinity remains separate.
