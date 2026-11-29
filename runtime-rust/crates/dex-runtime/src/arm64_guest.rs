@@ -198,6 +198,93 @@ impl GuestMemory {
     }
 }
 
+/// Scalar AAPCS64 argument/return classes supported by the Bionic bridge.
+/// Aggregates, homogeneous floating-point aggregates and variadic promotions
+/// require dedicated ABI classification and are intentionally not inferred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arm64AbiType { I32, U32, I64, U64, Pointer, F32, F64 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Arm64AbiValue { Integer(u64), Float32(f32), Float64(f64) }
+
+/// Read simple scalar arguments using AAPCS64's independent GPR and SIMD
+/// argument banks. Overflow arguments are read from the guest stack.
+pub fn read_aapcs64_arguments(
+    cpu: &Arm64Cpu,
+    memory: &GuestMemory,
+    argument_types: &[Arm64AbiType],
+) -> Result<Vec<Arm64AbiValue>, Arm64Error> {
+    let mut gpr_index = 0usize;
+    let mut simd_index = 0usize;
+    let mut stack_offset = 0u64;
+    let mut values = Vec::with_capacity(argument_types.len());
+
+    for kind in argument_types {
+        let value = match kind {
+            Arm64AbiType::F32 => {
+                let bits = if simd_index < 8 {
+                    let bits = cpu.v[simd_index] as u32;
+                    simd_index += 1;
+                    bits
+                } else {
+                    let address = cpu.sp.checked_add(stack_offset).ok_or(Arm64Error::AddressOverflow)?;
+                    stack_offset = stack_offset.checked_add(8).ok_or(Arm64Error::AddressOverflow)?;
+                    memory.read_u32(address)?
+                };
+                Arm64AbiValue::Float32(f32::from_bits(bits))
+            }
+            Arm64AbiType::F64 => {
+                let bits = if simd_index < 8 {
+                    let bits = cpu.v[simd_index] as u64;
+                    simd_index += 1;
+                    bits
+                } else {
+                    let address = cpu.sp.checked_add(stack_offset).ok_or(Arm64Error::AddressOverflow)?;
+                    stack_offset = stack_offset.checked_add(8).ok_or(Arm64Error::AddressOverflow)?;
+                    memory.read_u64(address)?
+                };
+                Arm64AbiValue::Float64(f64::from_bits(bits))
+            }
+            integer_kind => {
+                let raw = if gpr_index < 8 {
+                    let value = cpu.x[gpr_index];
+                    gpr_index += 1;
+                    value
+                } else {
+                    let address = cpu.sp.checked_add(stack_offset).ok_or(Arm64Error::AddressOverflow)?;
+                    stack_offset = stack_offset.checked_add(8).ok_or(Arm64Error::AddressOverflow)?;
+                    memory.read_u64(address)?
+                };
+                let normalized = match integer_kind {
+                    Arm64AbiType::I32 => (raw as u32 as i32 as i64) as u64,
+                    Arm64AbiType::U32 => raw as u32 as u64,
+                    _ => raw,
+                };
+                Arm64AbiValue::Integer(normalized)
+            }
+        };
+        values.push(value);
+    }
+    Ok(values)
+}
+
+/// Place a scalar AAPCS64 return value in X0 or V0.
+pub fn write_aapcs64_return(
+    cpu: &mut Arm64Cpu,
+    return_type: Arm64AbiType,
+    value: Arm64AbiValue,
+) -> Result<(), Arm64Error> {
+    match (return_type, value) {
+        (Arm64AbiType::F32, Arm64AbiValue::Float32(value)) => cpu.v[0] = value.to_bits() as u128,
+        (Arm64AbiType::F64, Arm64AbiValue::Float64(value)) => cpu.v[0] = value.to_bits() as u128,
+        (Arm64AbiType::I32, Arm64AbiValue::Integer(value)) => cpu.x[0] = (value as u32 as i32 as i64) as u64,
+        (Arm64AbiType::U32, Arm64AbiValue::Integer(value)) => cpu.x[0] = value as u32 as u64,
+        (Arm64AbiType::I64 | Arm64AbiType::U64 | Arm64AbiType::Pointer, Arm64AbiValue::Integer(value)) => cpu.x[0] = value,
+        _ => return Err(Arm64Error::InvalidRegister),
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arm64StopReason { Halted, InstructionBudget }
 
@@ -1077,6 +1164,43 @@ mod tests {
         assert_eq!(cpu.x[0], 12);
         assert_eq!(report.stop_reason, Arm64StopReason::Halted);
         assert_eq!(report.instructions_executed, 3);
+    }
+
+    #[test]
+    fn aapcs64_reads_independent_integer_and_simd_argument_banks() {
+        let mut memory = GuestMemory::new(0x2000, 32).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[0] = 11;
+        cpu.x[1] = 22;
+        cpu.v[0] = 1.5f64.to_bits() as u128;
+        cpu.v[1] = 2.25f32.to_bits() as u128;
+        let values = read_aapcs64_arguments(
+            &cpu, &memory,
+            &[Arm64AbiType::I64, Arm64AbiType::F64, Arm64AbiType::U32, Arm64AbiType::F32],
+        ).unwrap();
+        assert_eq!(values, vec![
+            Arm64AbiValue::Integer(11),
+            Arm64AbiValue::Float64(1.5),
+            Arm64AbiValue::Integer(22),
+            Arm64AbiValue::Float32(2.25),
+        ]);
+
+        write_aapcs64_return(&mut cpu, Arm64AbiType::F64, Arm64AbiValue::Float64(9.5)).unwrap();
+        assert_eq!(f64::from_bits(cpu.v[0] as u64), 9.5);
+        write_aapcs64_return(&mut cpu, Arm64AbiType::I32, Arm64AbiValue::Integer(u32::MAX as u64)).unwrap();
+        assert_eq!(cpu.x[0], (-1i64) as u64);
+    }
+
+    #[test]
+    fn aapcs64_reads_overflow_integer_arguments_from_guest_stack() {
+        let mut memory = GuestMemory::new(0x3000, 32).unwrap();
+        memory.write_u64(0x3000, 0xAABB_CCDD_EEFF_0011).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.sp = 0x3000;
+        for index in 0..8 { cpu.x[index] = index as u64 + 1; }
+        let kinds = vec![Arm64AbiType::U64; 9];
+        let values = read_aapcs64_arguments(&cpu, &memory, &kinds).unwrap();
+        assert_eq!(values[8], Arm64AbiValue::Integer(0xAABB_CCDD_EEFF_0011));
     }
 
     #[test]
