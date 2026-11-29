@@ -191,6 +191,49 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Fill a complete guest range after validating its mapping and write permission.
+    pub fn fill(&mut self, address: u64, length: usize, value: u8) -> Result<(), Arm64Error> {
+        if length == 0 { return Ok(()); }
+        self.check_permission(address, length, false, true)?;
+        let range = self.range(address, length)?;
+        self.bytes[range].fill(value);
+        Ok(())
+    }
+
+    /// Copy between guest addresses. The operation is overlap-safe, matching memmove semantics.
+    pub fn copy(&mut self, destination: u64, source: u64, length: usize) -> Result<(), Arm64Error> {
+        if length == 0 { return Ok(()); }
+        self.check_permission(source, length, false, false)?;
+        self.check_permission(destination, length, false, true)?;
+        let source_range = self.range(source, length)?;
+        let destination_range = self.range(destination, length)?;
+        self.bytes.copy_within(source_range, destination_range.start);
+        Ok(())
+    }
+
+    /// Compare guest byte ranges and return the sign of the first differing byte.
+    pub fn compare(&self, left: u64, right: u64, length: usize) -> Result<i32, Arm64Error> {
+        if length == 0 { return Ok(0); }
+        self.check_permission(left, length, false, false)?;
+        self.check_permission(right, length, false, false)?;
+        let left_range = self.range(left, length)?;
+        let right_range = self.range(right, length)?;
+        for (a, b) in self.bytes[left_range].iter().zip(self.bytes[right_range].iter()) {
+            if a != b { return Ok(if a < b { -1 } else { 1 }); }
+        }
+        Ok(0)
+    }
+
+    /// Return the length of a NUL-terminated guest string with a strict scan bound.
+    pub fn c_string_length(&self, address: u64) -> Result<usize, Arm64Error> {
+        const MAX_STRING_LENGTH: usize = 1024 * 1024;
+        for length in 0..=MAX_STRING_LENGTH {
+            let current = address.checked_add(length as u64).ok_or(Arm64Error::AddressOverflow)?;
+            if self.read_u8(current)? == 0 { return Ok(length); }
+        }
+        Err(Arm64Error::MemoryLimit)
+    }
+
     fn fetch_instruction(&self, address: u64) -> Result<u32, Arm64Error> {
         self.check_permission(address, 4, true, false)?;
         let r = self.range(address, 4)?;
