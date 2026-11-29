@@ -686,7 +686,7 @@ impl NativeLinker {
         let guest_base = self.next_guest_base;
         let load_bias = guest_base.checked_sub(unbased_plan.image_virtual_start)
             .ok_or_else(|| format!("Cannot allocate guest address range for {}", soname))?;
-        let plan = plan_native_image(&elf_info, load_bias)
+        let mut plan = plan_native_image(&elf_info, load_bias)
             .map_err(|e| format!("Native image planning failed for {}: {:?}", soname, e))?;
         let mut mapped_image = materialize_native_image(elf_bytes, &plan)
             .map_err(|e| format!("Native image materialization failed for {}: {:?}", soname, e))?;
