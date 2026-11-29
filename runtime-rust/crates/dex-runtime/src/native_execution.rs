@@ -424,8 +424,14 @@ impl NativeGuestProcess {
             let _ = self.memory.heap_free(stack_base);
             return Err(NativeExecutionError::DynamicInfo("guest thread ID space exhausted".into()));
         };
-        let stack_top = stack_base.checked_add(stack_size as u64)
-            .ok_or(NativeExecutionError::EntryAddressOverflow)? & !0xF;
+        let stack_top = match stack_base.checked_add(stack_size as u64) {
+            Some(value) => value & !0xF,
+            None => {
+                let _ = self.memory.heap_free(tls_base);
+                let _ = self.memory.heap_free(stack_base);
+                return Err(NativeExecutionError::EntryAddressOverflow);
+            }
+        };
         let mut cpu = Arm64Cpu::default();
         cpu.pc = entry;
         cpu.sp = stack_top;
