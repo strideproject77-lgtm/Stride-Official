@@ -2,12 +2,37 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::types::Value;
 use crate::heap::{GcReport, ManagedHeap};
 use crate::framework::PackageInfo;
 use stride_axml::ManifestMetadata;
 use crate::native_symbols::{jni_long_symbol, jni_short_symbol};
+
+static MATH_RANDOM_STATE: AtomicU64 = AtomicU64::new(0);
+
+fn next_java_math_random() -> f64 {
+    let mut state = MATH_RANDOM_STATE.load(Ordering::Relaxed);
+    loop {
+        if state == 0 {
+            state = SystemTime::now().duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos() as u64)
+                .unwrap_or(0x9e37_79b9_7f4a_7c15)
+                .max(1);
+        }
+        let mut next = state;
+        next ^= next << 13;
+        next ^= next >> 7;
+        next ^= next << 17;
+        if next == 0 { next = 0x9e37_79b9_7f4a_7c15; }
+        if MATH_RANDOM_STATE.compare_exchange(state, next, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            return (next >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
+        }
+        state = MATH_RANDOM_STATE.load(Ordering::Relaxed);
+    }
+}
+
 
 
 // Process-relative monotonic clock used for Android uptime APIs. Unlike wall-clock
@@ -2505,12 +2530,88 @@ impl JniNativeRegistry {
             let d = args.first().map(|v| v.as_double()).unwrap_or(0.0);
             Ok(Some(Value::Double(d.sqrt())))
         });
+        self.register("Ljava/lang/Math;", "random", "()D", |_env, _args| {
+            Ok(Some(Value::Double(next_java_math_random())))
+        });
+        self.register("Ljava/lang/Math;", "pow", "(DD)D", |_env, args| {
+            let base = args.get(0).map(Value::as_double).unwrap_or(0.0);
+            let exponent = args.get(1).map(Value::as_double).unwrap_or(0.0);
+            Ok(Some(Value::Double(base.powf(exponent))))
+        });
+        self.register("Ljava/lang/Math;", "floor", "(D)D", |_env, args| {
+            let value = args.first().map(Value::as_double).unwrap_or(0.0);
+            Ok(Some(Value::Double(value.floor())))
+        });
+        self.register("Ljava/lang/Math;", "ceil", "(D)D", |_env, args| {
+            let value = args.first().map(Value::as_double).unwrap_or(0.0);
+            Ok(Some(Value::Double(value.ceil())))
+        });
+        self.register("Ljava/lang/Math;", "round", "(F)I", |_env, args| {
+            let value = args.first().map(Value::as_float).unwrap_or(0.0);
+            Ok(Some(Value::Int(if value.is_nan() { 0 } else { value.floor().mul_add(1.0, 0.5) as i32 })))
+        });
+        self.register("Ljava/lang/Math;", "round", "(D)J", |_env, args| {
+            let value = args.first().map(Value::as_double).unwrap_or(0.0);
+            Ok(Some(Value::Long(if value.is_nan() { 0 } else { (value + 0.5).floor() as i64 })))
+        });
+        self.register("Ljava/lang/Math;", "abs", "(F)F", |_env, args| {
+            let value = args.first().map(Value::as_float).unwrap_or(0.0);
+            Ok(Some(Value::Float(value.abs())))
+        });
+        self.register("Ljava/lang/Math;", "min", "(FF)F", |_env, args| {
+            let a = args.get(0).map(Value::as_float).unwrap_or(0.0);
+            let b = args.get(1).map(Value::as_float).unwrap_or(0.0);
+            Ok(Some(Value::Float(if a.is_nan() || b.is_nan() { f32::NAN } else { a.min(b) })))
+        });
+        self.register("Ljava/lang/Math;", "max", "(FF)F", |_env, args| {
+            let a = args.get(0).map(Value::as_float).unwrap_or(0.0);
+            let b = args.get(1).map(Value::as_float).unwrap_or(0.0);
+            Ok(Some(Value::Float(if a.is_nan() || b.is_nan() { f32::NAN } else { a.max(b) })))
+        });
+        self.register("Ljava/lang/Math;", "min", "(DD)D", |_env, args| {
+            let a = args.get(0).map(Value::as_double).unwrap_or(0.0);
+            let b = args.get(1).map(Value::as_double).unwrap_or(0.0);
+            Ok(Some(Value::Double(if a.is_nan() || b.is_nan() { f64::NAN } else { a.min(b) })))
+        });
+        self.register("Ljava/lang/Math;", "max", "(DD)D", |_env, args| {
+            let a = args.get(0).map(Value::as_double).unwrap_or(0.0);
+            let b = args.get(1).map(Value::as_double).unwrap_or(0.0);
+            Ok(Some(Value::Double(if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) })))
+        });
+        self.register("Ljava/lang/Math;", "min", "(JJ)J", |_env, args| {
+            let a = args.get(0).map(Value::as_long).unwrap_or(0);
+            let b = args.get(1).map(Value::as_long).unwrap_or(0);
+            Ok(Some(Value::Long(a.min(b))))
+        });
+        self.register("Ljava/lang/Math;", "max", "(JJ)J", |_env, args| {
+            let a = args.get(0).map(Value::as_long).unwrap_or(0);
+            let b = args.get(1).map(Value::as_long).unwrap_or(0);
+            Ok(Some(Value::Long(a.max(b))))
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn math_intrinsics_cover_game_random_layout_and_animation_operations() {
+        let registry = JniNativeRegistry::new();
+        let mut heap = ManagedHeap::default();
+        let mut env = JniEnv::new(&mut heap);
+        let random = registry.find("Ljava/lang/Math;", "random", "()D").unwrap().clone();
+        let sample = random(&mut env, &[]).unwrap().unwrap().as_double();
+        assert!((0.0..1.0).contains(&sample));
+        let pow = registry.find("Ljava/lang/Math;", "pow", "(DD)D").unwrap().clone();
+        assert_eq!(pow(&mut env, &[Value::Double(2.0), Value::Double(10.0)]).unwrap(), Some(Value::Double(1024.0)));
+        let floor = registry.find("Ljava/lang/Math;", "floor", "(D)D").unwrap().clone();
+        assert_eq!(floor(&mut env, &[Value::Double(7.9)]).unwrap(), Some(Value::Double(7.0)));
+        let max_float = registry.find("Ljava/lang/Math;", "max", "(FF)F").unwrap().clone();
+        assert_eq!(max_float(&mut env, &[Value::Float(2.5), Value::Float(4.0)]).unwrap(), Some(Value::Float(4.0)));
+        let max_long = registry.find("Ljava/lang/Math;", "max", "(JJ)J").unwrap().clone();
+        assert_eq!(max_long(&mut env, &[Value::Long(9), Value::Long(12)]).unwrap(), Some(Value::Long(12)));
+    }
 
     #[test]
     fn string_builder_append_int_and_java_random_constructor_are_registered() {
