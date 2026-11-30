@@ -1531,7 +1531,11 @@ private struct APKDetailSheet: View {
             // The guest framebuffer and touch surface share the full device canvas.
             // The guest image is resized to these exact bounds: no letterbox bars or cropped edges.
             guestFramebufferSurface
-                .overlay { guestTouchSurface }
+                .ignoresSafeArea()
+                .overlay {
+                    guestTouchSurface
+                        .ignoresSafeArea()
+                }
 
             if !isExecutionChromeHidden {
                 HStack(spacing: 10) {
@@ -1561,7 +1565,9 @@ private struct APKDetailSheet: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .ignoresSafeArea()
+        // Keep the execution controls inside the real iOS safe area so the
+        // portrait status bar sits below the Dynamic Island/notch and remains tappable.
+        // Only the guest framebuffer and touch canvas extend behind system cutouts.
         .statusBarHidden(true)
         .overlay(alignment: .bottom) {
             if showingGuestKeyboard {
