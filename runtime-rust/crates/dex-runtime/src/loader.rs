@@ -519,6 +519,19 @@ impl AppClassLoader {
             }
         }
 
+        // Install DEX-encoded static field constants before <clinit>. Android's
+        // generated R classes store resource IDs in class_def_item static_values;
+        // without copying them into the shared ART field store, every R field
+        // reads as zero even though the DEX metadata contains the real ID.
+        let initial_static_fields: Vec<(String, Value)> = self.classes.get(class_descriptor)
+            .map(|class| class.static_fields.iter()
+                .map(|(name, value)| (name.clone(), *value))
+                .collect())
+            .unwrap_or_default();
+        for (name, value) in initial_static_fields {
+            static_fields.entry((class_descriptor.to_owned(), name)).or_insert(value);
+        }
+
         // Look for <clinit>()V
         let clinit_id = self.find_method(class_descriptor, "<clinit>", "()V");
         if let Some(mid) = clinit_id {
@@ -578,6 +591,45 @@ impl AppClassLoader {
 #[cfg(test)]
 mod diagnostics_tests {
     use super::*;
+
+    #[test]
+    fn dex_static_constants_are_installed_before_class_initialization() {
+        let descriptor = "Ltest/R$string;";
+        let mut loader = AppClassLoader::new();
+        loader.classes.insert(descriptor.into(), LoadedClass {
+            descriptor: descriptor.into(),
+            super_descriptor: None,
+            interface_descriptors: Vec::new(),
+            access_flags: 0x0011,
+            init_state: ClassInitState::NotInitialized,
+            static_fields: HashMap::from([
+                ("instructions".into(), Value::Int(0x7f0e001c)),
+                ("game_over".into(), Value::Int(0x7f0e001d)),
+            ]),
+            instance_field_names: Vec::new(),
+            direct_methods: Vec::new(),
+            virtual_methods: Vec::new(),
+        });
+
+        let mut heap = ManagedHeap::new(1024 * 1024);
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let mut static_fields = HashMap::new();
+        loader.initialize_class(
+            descriptor, &mut heap, &mut hierarchy, &mut monitors,
+            &mut jni, &mut static_fields, &[],
+        ).expect("resource class initialization should succeed");
+
+        assert_eq!(
+            static_fields.get(&(descriptor.into(), "instructions".into())),
+            Some(&Value::Int(0x7f0e001c)),
+        );
+        assert_eq!(
+            static_fields.get(&(descriptor.into(), "game_over".into())),
+            Some(&Value::Int(0x7f0e001d)),
+        );
+    }
 
     #[test]
     fn callback_method_lookup_walks_superclasses_and_interfaces() {
