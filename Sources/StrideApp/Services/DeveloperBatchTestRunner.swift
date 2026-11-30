@@ -50,14 +50,11 @@ final class DeveloperBatchTestRunner: ObservableObject {
         let rows: [PersistedRow]
         let finishedCount: Int
         let overallLog: [String]
-        let reportParts: [String]
     }
     @Published private(set) var rows: [DeveloperBatchTestRow] = []
     @Published private(set) var isRunning = false
     @Published private(set) var activeAppName: String?
     @Published private(set) var previewImage: UIImage?
-    @Published private(set) var reportParts: [String] = []
-    @Published private(set) var reportPartURLs: [URL] = []
     @Published private(set) var fullReportURL: URL?
     @Published private(set) var finishedCount = 0
     @Published private(set) var overallLog: [String] = []
@@ -71,7 +68,6 @@ final class DeveloperBatchTestRunner: ObservableObject {
     private var didAttemptRestore = false
     private let observationWindowNanoseconds: UInt64 = 30_000_000_000
     private let pollIntervalNanoseconds: UInt64 = 300_000_000
-    private let promptFriendlyPartCharacterLimit = 9_000
 
     var overallProgress: Int {
         guard !rows.isEmpty else { return 0 }
@@ -116,7 +112,6 @@ final class DeveloperBatchTestRunner: ObservableObject {
         guard !rows.isEmpty else { return }
         finishedCount = rows.filter { $0.state != .queued && $0.state != .testing }.count
         overallLog = snapshot.overallLog
-        reportParts = snapshot.reportParts
         activeAppName = nil
         previewImage = nil
         isRunning = false
@@ -142,7 +137,6 @@ final class DeveloperBatchTestRunner: ObservableObject {
                 },
                 finishedCount: finishedCount,
                 overallLog: overallLog,
-                reportParts: reportParts
             )
             let data = try JSONEncoder().encode(snapshot)
             try data.write(to: latestSnapshotURL, options: .atomic)
@@ -158,8 +152,6 @@ final class DeveloperBatchTestRunner: ObservableObject {
         finishedCount = 0
         activeAppName = nil
         previewImage = nil
-        reportParts = []
-        reportPartURLs = []
         fullReportURL = nil
         reportStartedAt = Date()
         publishStatus = GitHubTestLogPublisher.loadToken() == nil ? "GitHub upload not configured" : "Waiting for test run to finish"
@@ -198,11 +190,6 @@ final class DeveloperBatchTestRunner: ObservableObject {
         }
     }
 
-    func copyPart(at index: Int) {
-        guard reportParts.indices.contains(index) else { return }
-        UIPasteboard.general.string = reportParts[index]
-    }
-
     private func runQueue() async {
         for index in rows.indices {
             if Task.isCancelled { break }
@@ -222,7 +209,9 @@ final class DeveloperBatchTestRunner: ObservableObject {
         appendOverall("QUEUE SUMMARY: \(finishedCount)/\(rows.count) apps received a result or cancellation state.")
         appendOverall("A 100% runtime readiness score means launch/lifecycle/instruction/frame checks passed; it is not a claim of full gameplay compatibility.")
         buildReportFiles()
-        await publishLatestReport()
+        publishStatus = GitHubTestLogPublisher.loadToken() == nil
+            ? "Log ready · add a GitHub token to upload"
+            : "Single log ready · tap Upload to GitHub when you want to publish"
         isRunning = false
         activeAppName = nil
         previewImage = nil
@@ -394,8 +383,8 @@ final class DeveloperBatchTestRunner: ObservableObject {
     }
 
     private func publishLatestReport() async {
-        guard !reportParts.isEmpty else {
-            publishStatus = "No completed report is available to upload"
+        guard let fullReportURL else {
+            publishStatus = "No completed single log is available to upload"
             return
         }
         guard GitHubTestLogPublisher.loadToken() != nil else {
@@ -403,16 +392,16 @@ final class DeveloperBatchTestRunner: ObservableObject {
             return
         }
         isPublishing = true
-        publishStatus = "Uploading full report and \(reportParts.count) parts to \(GitHubTestLogPublisher.branch)…"
+        publishStatus = "Splitting the single log into 5 MiB chunks and uploading to \(GitHubTestLogPublisher.branch)…"
         do {
+            let reportText = try String(contentsOf: fullReportURL, encoding: .utf8)
             let result = try await GitHubTestLogPublisher.publish(
-                fullReport: overallLog.joined(separator: "\n"),
-                parts: reportParts,
+                fullReport: reportText,
                 startedAt: reportStartedAt,
                 finishedAt: Date()
             )
             publishCommitURL = result.url
-            publishStatus = "Uploaded successfully · \(reportParts.count) parts committed"
+            publishStatus = "Uploaded successfully · \(result.chunkCount) chunks committed"
         } catch {
             publishStatus = error.localizedDescription
         }
@@ -508,56 +497,12 @@ final class DeveloperBatchTestRunner: ObservableObject {
             try reportText.write(to: fullURL, atomically: true, encoding: .utf8)
             fullReportURL = fullURL
 
-            var partBodies: [String] = []
-            var currentBody = ""
-            for line in reportText.components(separatedBy: .newlines) {
-                let lineCharacters = Array(line)
-                let segments: [String]
-                if lineCharacters.count > promptFriendlyPartCharacterLimit {
-                    segments = stride(from: 0, to: lineCharacters.count, by: promptFriendlyPartCharacterLimit).map { start in
-                        String(lineCharacters[start..<min(start + promptFriendlyPartCharacterLimit, lineCharacters.count)])
-                    }
-                } else {
-                    segments = [line]
-                }
-                for segment in segments {
-                    let addition = (currentBody.isEmpty ? 0 : 1) + segment.count
-                    if !currentBody.isEmpty && currentBody.count + addition > promptFriendlyPartCharacterLimit {
-                        partBodies.append(currentBody)
-                        currentBody = ""
-                    }
-                    if !currentBody.isEmpty { currentBody += "\n" }
-                    currentBody += segment
-                }
-            }
-            if !currentBody.isEmpty || partBodies.isEmpty { partBodies.append(currentBody) }
-
-            let existingParts = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-            for url in existingParts where url.lastPathComponent.hasPrefix("Stride-Batch-Test-LATEST-PART-") {
+            // Test runs keep one complete master log. Upload chunks are generated
+            // transiently by GitHubTestLogPublisher only after an explicit user action.
+            let existingFiles = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            for url in existingFiles where url.lastPathComponent.hasPrefix("Stride-Batch-Test-LATEST-PART-") {
                 try? FileManager.default.removeItem(at: url)
             }
-            var parts: [String] = []
-            var urls: [URL] = []
-            for (partIndex, body) in partBodies.enumerated() {
-                let partNumber = partIndex + 1
-                let header = "STRIDE BATCH TEST LOG — PART \(partNumber)\nTotal apps: \(rows.count)\nPart size target: \(promptFriendlyPartCharacterLimit) characters\n\n"
-                let part = header + body
-                let url = folder.appendingPathComponent("Stride-Batch-Test-LATEST-PART-\(String(format: "%03d", partNumber)).txt")
-                try part.write(to: url, atomically: true, encoding: .utf8)
-                parts.append(part)
-                urls.append(url)
-            }
-            if reportText.isEmpty {
-                let emptyPart = "STRIDE BATCH TEST LOG — PART 1\nNo log content was captured."
-                let url = folder.appendingPathComponent("Stride-Batch-Test-LATEST-PART-001.txt")
-                try emptyPart.write(to: url, atomically: true, encoding: .utf8)
-                parts = [emptyPart]
-                urls = [url]
-            }
-            reportParts = parts
-            reportPartURLs = urls
-            appendOverall("[REPORT] Full report: \(fullURL.lastPathComponent)")
-            appendOverall("[REPORT] Prompt-friendly parts generated: \(parts.count)")
             persistSnapshot(force: true)
         } catch {
             appendOverall("[REPORT ERROR] Could not save combined report: \(error.localizedDescription)")
