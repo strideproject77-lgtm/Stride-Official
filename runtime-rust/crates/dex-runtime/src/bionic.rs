@@ -575,6 +575,31 @@ impl BionicEnvironment {
                 .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
         }
 
+        if matches!(name.as_str(), "__android_log_print" | "__android_log_write") {
+            let integer = |index: usize| -> Result<u64, String> {
+                match raw_arguments.get(index) {
+                    Some(Arm64AbiValue::Integer(value)) => Ok(*value),
+                    _ => Err(format!("{} received an invalid argument {}", name, index)),
+                }
+            };
+            let priority = integer(0)? as i32;
+            let tag = integer(1)?;
+            let message = integer(2)?;
+            if !(2..=7).contains(&priority) || tag == 0 || message == 0 {
+                return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(u64::MAX))
+                    .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+            }
+            guest_memory.read_c_string(tag, 4096)
+                .map_err(|error| format!("{} tag read failed: {:?}", name, error))?;
+            guest_memory.read_c_string(message, 64 * 1024)
+                .map_err(|error| format!("{} message read failed: {:?}", name, error))?;
+            // Logging is intentionally a no-op at the host boundary. Validate
+            // guest pointers and return Android's success value without exposing
+            // host logging APIs or interpreting unsafe variadic format strings.
+            return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(0))
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
         if matches!(name.as_str(), "strtod" | "__system_property_get") {
             let integer = |index: usize| -> Result<u64, String> {
                 match raw_arguments.get(index) {
@@ -1279,6 +1304,12 @@ impl BionicEnvironment {
             .expect("static Bionic ABI table fits");
         self.register_guest_memory_abi("__system_property_get",
             &[Arm64AbiType::Pointer, Arm64AbiType::Pointer], Arm64AbiType::I32)
+            .expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("__android_log_print",
+            &[Arm64AbiType::I32, Arm64AbiType::Pointer, Arm64AbiType::Pointer], Arm64AbiType::I32)
+            .expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("__android_log_write",
+            &[Arm64AbiType::I32, Arm64AbiType::Pointer, Arm64AbiType::Pointer], Arm64AbiType::I32)
             .expect("static Bionic ABI table fits");
 
         self.register_guest_memory_abi("__cxa_atexit",
@@ -2039,6 +2070,9 @@ mod tests {
         for name in ["pthread_create", "pthread_mutex_lock"] {
             let result = bionic.resolve_symbol(name).expect("symbol should be discoverable")(&[]);
             assert!(result.unwrap_err().contains(name));
+        }
+        for name in ["strtod", "__system_property_get", "__android_log_print", "__android_log_write"] {
+            assert!(bionic.abi_call_id(name).is_some(), "{name} must have a guest-callable ABI thunk");
         }
         for name in ["AAssetManager_fromJava", "AAssetManager_open", "AAsset_read",
                      "AAsset_seek", "AAsset_getLength64", "AAsset_getBuffer", "AAsset_close"] {
