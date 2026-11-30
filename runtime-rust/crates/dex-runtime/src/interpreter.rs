@@ -4741,6 +4741,70 @@ mod tests {
     }
 
     #[test]
+    fn string_builder_supports_long_append_and_to_string() {
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let builder = heap.allocate_instance("Ljava/lang/StringBuilder;").unwrap();
+        let methods = HashMap::from([(
+            1u32,
+            MethodCode {
+                class_descriptor: "Ltest/StringBuilderCaller;".into(),
+                name: "drawScore".into(),
+                prototype: "(J)Ljava/lang/String;".into(),
+                // v0 is the builder receiver; v1/v2 contain the incoming long.
+                // Invoke constructor, append(long), then toString.
+                code_units: vec![
+                    0x106e, 0x0000, 0x0000,
+                    0x306e, 0x0001, 0x0021,
+                    0x000c,
+                    0x106e, 0x0002, 0x0000,
+                    0x000c,
+                    0x0011,
+                ],
+                registers_size: 3,
+                ins_size: 2,
+                try_blocks: vec![],
+            },
+        )]);
+        let references = vec![
+            MethodReference {
+                method_index: 0,
+                class_descriptor: "Ljava/lang/StringBuilder;".into(),
+                name: "<init>".into(),
+                prototype: "()V".into(),
+            },
+            MethodReference {
+                method_index: 1,
+                class_descriptor: "Ljava/lang/StringBuilder;".into(),
+                name: "append".into(),
+                prototype: "(J)Ljava/lang/StringBuilder;".into(),
+            },
+            MethodReference {
+                method_index: 2,
+                class_descriptor: "Ljava/lang/StringBuilder;".into(),
+                name: "toString".into(),
+                prototype: "()Ljava/lang/String;".into(),
+            },
+        ];
+        let lookup = HashMap::new();
+        let types = Vec::new();
+        let fields = Vec::new();
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        vm.attach_dex_metadata(&types, &fields);
+        vm.attach_method_resolver(&references, &lookup);
+
+        let report = vm.execute_method(1, &[Value::Object(builder), Value::Long(2048)], 32)
+            .expect("StringBuilder long append should execute");
+        let result = match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(id)) => id,
+            other => panic!("expected String result, received {:?}", other),
+        };
+        assert_eq!(vm.heap.get_string(result).unwrap(), "2048");
+    }
+
+    #[test]
     fn long_shift_2addr_reads_narrow_int_shift_distance() {
         let mut heap = ManagedHeap::default();
         let mut hierarchy = ClassHierarchy::new();
