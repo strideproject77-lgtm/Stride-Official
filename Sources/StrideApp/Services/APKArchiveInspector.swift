@@ -310,7 +310,69 @@ struct APKArchiveInspector: Sendable {
             return nil
         }
         guard !exceededLimit, Self.looksLikeSupportedImage(data) else { return nil }
-        return data
+        return Self.trimTransparentIconPadding(data) ?? data
+    }
+
+    /// Android launcher artwork frequently includes large transparent insets
+    /// (especially adaptive-icon foregrounds). Trim only genuinely transparent
+    /// borders so the host Home Screen can size the visible artwork correctly.
+    /// A small proportional inset is retained to avoid clipping antialiased edges.
+    private static func trimTransparentIconPadding(_ data: Data) -> Data? {
+        guard let source = UIImage(data: data)?.cgImage else { return nil }
+        let width = source.width
+        let height = source.height
+        guard width > 2, height > 2, width <= 4096, height <= 4096 else { return nil }
+
+        let bytesPerPixel = 4
+        let bytesPerRow = width * bytesPerPixel
+        var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.union(
+            CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        )
+        guard let context = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo.rawValue
+        ) else { return nil }
+        context.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var minX = width
+        var minY = height
+        var maxX = -1
+        var maxY = -1
+        for y in 0..<height {
+            for x in 0..<width {
+                let alpha = pixels[y * bytesPerRow + x * bytesPerPixel + 3]
+                if alpha > 12 {
+                    minX = min(minX, x)
+                    minY = min(minY, y)
+                    maxX = max(maxX, x)
+                    maxY = max(maxY, y)
+                }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return nil }
+        let visibleWidth = maxX - minX + 1
+        let visibleHeight = maxY - minY + 1
+        // Ignore negligible edge noise; do not re-encode an already full-bleed icon.
+        guard visibleWidth < Int(Double(width) * 0.97)
+                || visibleHeight < Int(Double(height) * 0.97) else { return nil }
+
+        let insetX = max(1, Int(Double(visibleWidth) * 0.012))
+        let insetY = max(1, Int(Double(visibleHeight) * 0.012))
+        let crop = CGRect(
+            x: max(0, minX - insetX),
+            y: max(0, minY - insetY),
+            width: min(width - max(0, minX - insetX), visibleWidth + insetX * 2),
+            height: min(height - max(0, minY - insetY), visibleHeight + insetY * 2)
+        )
+        guard let trimmed = source.cropping(to: crop) else { return nil }
+        return UIImage(cgImage: trimmed, scale: 1, orientation: .up).pngData()
     }
 
     static func isLauncherIconCandidate(_ path: String) -> Bool {
