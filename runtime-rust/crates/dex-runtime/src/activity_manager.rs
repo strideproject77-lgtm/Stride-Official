@@ -185,8 +185,9 @@ impl ActivityManager {
         vm.heap.set_instance_field(obj_ref, "mIntent", Value::Object(guest_intent))
             .map_err(|error| format!("Activity launch Intent attachment failed: {:?}", error))?;
 
-        // 3. Dispatch onCreate -> onStart -> onResume
-        Self::dispatch_constructor(&class_name, obj_ref, class_loader, vm)?;
+        // 3. Dispatch onCreate -> onStart -> onResume.
+        // The constructor has already run before mIntent was attached above.
+        // Running it again here resets framework fields and breaks Activity.getIntent().
         Self::dispatch_create(&class_name, obj_ref, class_loader, vm)?;
         record.state = ActivityLifecycleState::Started;
         Self::dispatch_method(&class_name, "onStart", "()V", Some(obj_ref), class_loader, vm)?;
