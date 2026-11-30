@@ -44,7 +44,7 @@ fn parse_descriptor(bytes: &[u8], cursor: &mut usize, allow_void: bool) -> bool 
             let name = &bytes[start..end];
             if name[0] == b'/' || name[name.len() - 1] == b'/'
                 || name.windows(2).any(|pair| pair == b"//")
-                || name.iter().any(|b| matches!(*b, b'.' | b'[' | b'(' | b')' | b';' | b'[' | b']') || *b == 0)
+                || name.iter().any(|b| matches!(*b, b'.' | b'[' | b'(' | b')' | b';' | b']') || *b == 0)
             {
                 return false;
             }
