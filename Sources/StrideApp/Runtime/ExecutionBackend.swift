@@ -290,7 +290,9 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
                         ? packageArchiveNames[archiveIndex]
                         : "package-component-\(archiveIndex)"
                     dexDataList.append((source: sourceName, path: entry.path, data: dex))
-                } else if entry.path.hasPrefix("assets/") && entry.path.count > "assets/".count {
+                } else if (entry.path.hasPrefix("assets/") && entry.path.count > "assets/".count)
+                    || (entry.path.hasPrefix("res/drawable") && entry.path.hasSuffix(".xml")) {
+                    let isDrawableResourceXML = entry.path.hasPrefix("res/drawable") && entry.path.hasSuffix(".xml")
                     let declaredSize = Int(entry.uncompressedSize)
                     guard assetDataList.count < maxPackageAssetCount,
                           declaredSize >= 0,
@@ -306,7 +308,9 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
                         onLog("[WARN] Extracted package asset exceeded memory budget: \(entry.path)")
                         continue
                     }
-                    let relativeAssetPath = String(entry.path.dropFirst("assets/".count))
+                    let relativeAssetPath = isDrawableResourceXML
+                        ? entry.path
+                        : String(entry.path.dropFirst("assets/".count))
                     let sourceName = packageArchiveNames.indices.contains(archiveIndex)
                         ? packageArchiveNames[archiveIndex]
                         : "package-component-\(archiveIndex)"
@@ -417,7 +421,7 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
             if status == 0 {
                 registeredAssets += 1
             } else {
-                onLog("[WARN] Could not register package asset \(asset.source)!assets/\(asset.path) (status \(status))")
+                onLog("[WARN] Could not register package file \(asset.source)!\(asset.path) (status \(status))")
             }
             if (index + 1).isMultiple(of: 256) {
                 onLog("[INFO] Package asset registration progress: \(index + 1)/\(assetDataList.count)")
