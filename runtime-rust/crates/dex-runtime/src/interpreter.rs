@@ -1603,6 +1603,42 @@ impl<'a> ArtVm<'a> {
                         continue;
                     }
 
+                    // Array.clone is a real virtual method on every DEX array type.
+                    // Arrays are not class_def entries, so ordinary hierarchy lookup cannot
+                    // resolve this method_id owner. Clone the managed backing array while
+                    // preserving its exact runtime descriptor and shallow element semantics.
+                    if target_method.is_none()
+                        && target_class.starts_with('[')
+                        && target_name == "clone"
+                        && target_proto == "()Ljava/lang/Object;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Array.clone receiver is null at PC {}", pc))?;
+                        let actual_descriptor = self.heap.get(receiver)
+                            .map_err(|error| format!("Array.clone receiver lookup failed at PC {}: {:?}", pc, error))?
+                            .class_descriptor().to_owned();
+                        if actual_descriptor != target_class {
+                            return Err(format!(
+                                "Array.clone owner mismatch at PC {}: DEX owner {} but receiver is {}",
+                                pc, target_class, actual_descriptor
+                            ));
+                        }
+                        let length = self.heap.array_length(receiver)
+                            .map_err(|error| format!("Array.clone receiver is not an array at PC {}: {:?}", pc, error))?;
+                        let clone = self.heap.allocate_array(&actual_descriptor, length as i32)
+                            .map_err(|error| format!("Array.clone allocation failed at PC {}: {:?}", pc, error))?;
+                        for index in 0..length {
+                            let value = self.heap.get_array_element(receiver, index as i32)
+                                .map_err(|error| format!("Array.clone read failed at index {}: {:?}", index, error))?;
+                            self.heap.set_array_element(clone, index as i32, value)
+                                .map_err(|error| format!("Array.clone write failed at index {}: {:?}", index, error))?;
+                        }
+                        pending_result = Some(Value::Object(clone));
+                        pc += 3;
+                        continue;
+                    }
+
                     // Class.forName is used by apps that keep framework and application
                     // class names in metadata instead of emitting const-class instructions.
                     // Resolve the binary name against the package's DEX type inventory and
@@ -3246,6 +3282,61 @@ mod tests {
             ExecutionStopReason::ReturnedValue(Value::Int(42))
         );
     }
+    #[test]
+    fn array_clone_intrinsic_returns_independent_array_with_same_contents() {
+        let mut heap = ManagedHeap::default();
+        let source = heap.allocate_array("[I", 3).unwrap();
+        heap.set_array_element(source, 0, Value::Int(7)).unwrap();
+        heap.set_array_element(source, 1, Value::Int(11)).unwrap();
+        heap.set_array_element(source, 2, Value::Int(19)).unwrap();
+
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let methods = HashMap::from([(
+            1u32,
+            MethodCode {
+                class_descriptor: "Ltest/ArrayCloneCaller;".into(),
+                name: "copy".into(),
+                prototype: "([I)Ljava/lang/Object;".into(),
+                // invoke-virtual {v1}, [I.clone(); move-result-object v0; return-object v0.
+                code_units: vec![0x106e, 0x0000, 0x1000, 0x000c, 0x0011],
+                registers_size: 2,
+                ins_size: 1,
+                try_blocks: vec![],
+            },
+        )]);
+        let references = vec![MethodReference {
+            method_index: 0,
+            class_descriptor: "[I".into(),
+            name: "clone".into(),
+            prototype: "()Ljava/lang/Object;".into(),
+        }];
+        let lookup = HashMap::new();
+        let types = Vec::new();
+        let fields = Vec::new();
+
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        vm.attach_dex_metadata(&types, &fields);
+        vm.attach_method_resolver(&references, &lookup);
+        let report = vm.execute_method(1, &[Value::Object(source)], 32)
+            .expect("array clone should execute");
+        let Value::Object(clone) = match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(value) => value,
+            other => panic!("expected cloned array result, got {:?}", other),
+        } else {
+            panic!("array clone should return an object");
+        };
+        assert_ne!(clone, source, "clone must allocate an independent array");
+        assert_eq!(vm.heap.get(clone).unwrap().class_descriptor(), "[I");
+        assert_eq!(vm.heap.array_length(clone).unwrap(), 3);
+        assert_eq!(vm.heap.get_array_element(clone, 0).unwrap(), Value::Int(7));
+        assert_eq!(vm.heap.get_array_element(clone, 1).unwrap(), Value::Int(11));
+        assert_eq!(vm.heap.get_array_element(clone, 2).unwrap(), Value::Int(19));
+        vm.heap.set_array_element(source, 0, Value::Int(99)).unwrap();
+        assert_eq!(vm.heap.get_array_element(clone, 0).unwrap(), Value::Int(7));
+    }
+
     #[test]
     fn invoke_virtual_dispatches_to_the_receivers_most_specific_override() {
         let mut heap = ManagedHeap::default();
