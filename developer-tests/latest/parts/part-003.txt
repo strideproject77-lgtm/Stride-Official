@@ -1,35 +1,7 @@
 STRIDE BATCH TEST LOG — PART 3
-Total apps: 4
+Total apps: 5
 Part size target: 9000 characters
 
-[RUNTIME] [1795925638736] #47 [ERROR] ClassInitializer [CLASS_INITIALIZATION_FAILED]: Launcher class static initialization failed | Class initializer execution failed for Lcom/fingersoft/game/MainActivity;: "UnsatisfiedLinkError: libgame.so is not fully linked and initialized" | Recovery: Inspect <clinit>, static field references and unresolved superclass dependencies
-[RUNTIME] MISSING CLASSES
-[RUNTIME] MISSING METHODS
-[INFO] Runtime returned status=UncaughtException[2], lifecycle=NotStarted, classes=64522, instructions=0, missing APIs=15
-[CRASH] Runtime reported an uncaught Activity lifecycle exception
-[FATAL] Android application crashed with uncaught exception: Runtime reported uncaught exception during Activity lifecycle
-RESULT: Blocked
-RUNTIME READINESS SCORE: 0%
-
-
------ APP RESULT: Subway+Surfers_3.70.3_APKPure -----
-============================================================
-APK: Subway+Surfers_3.70.3_APKPure
-Package path: base.apk
-Started: 2026-11-29T04:13:59Z
-Package format: apk
-Split APK count: 0
-Native ABIs found by import inspection: arm64-v8a, armeabi-v7a
-[INFO] Launch requested for base.apk
-[INFO] Opening APK archive
-[INFO] Package components discovered: 1 APK(s), 0 split(s)
-[WARN] Skipping native library for non-selected ABI: lib/armeabi-v7a/libFirebaseCppAnalytics.so
-[WARN] Skipping native library for non-selected ABI: lib/armeabi-v7a/libFirebaseCppApp-12_10_1.so
-[WARN] Skipping native library for non-selected ABI: lib/armeabi-v7a/libFirebaseCppCrashlytics.so
-[WARN] Skipping native library for non-selected ABI: lib/armeabi-v7a/libFirebaseCppMessaging.so
-[WARN] Skipping native library for non-selected ABI: lib/armeabi-v7a/libNatCorder.so
-[WARN] Skipping native library for non-selected ABI: lib/armeabi-v7a/libNatRender.so
-[WARN] Skipping native library for non-selected ABI: lib/armeabi-v7a/libapminsighta.so
 [WARN] Skipping native library for non-selected ABI: lib/armeabi-v7a/libapminsightb.so
 [WARN] Skipping native library for non-selected ABI: lib/armeabi-v7a/libapplovin-native-crash-reporter.so
 [WARN] Skipping native library for non-selected ABI: lib/armeabi-v7a/libbuffer_pgl.so
@@ -67,46 +39,33 @@ Native ABIs found by import inspection: arm64-v8a, armeabi-v7a
 [INFO] Android resource table merged: base.apk
 [INFO] Deferred eager Android image predecode for native/asset-heavy package (native libraries=22, assets=3769); proceeding to DEX initialization
 [INFO] Loading DEX file 1/8: base.apk!classes.dex (8991476 bytes)
-[INFO] DEX file 1 loaded successfully: base.apk!classes.dex (8991476 bytes)
-[INFO] Loading DEX file 2/8: base.apk!classes2.dex (8819824 bytes)
-[INFO] DEX file 2 loaded successfully: base.apk!classes2.dex (8819824 bytes)
-[INFO] Loading DEX file 3/8: base.apk!classes3.dex (7781432 bytes)
-[INFO] DEX file 3 loaded successfully: base.apk!classes3.dex (7781432 bytes)
-[INFO] Loading DEX file 4/8: base.apk!classes4.dex (8844808 bytes)
-[INFO] DEX file 4 loaded successfully: base.apk!classes4.dex (8844808 bytes)
-[INFO] Loading DEX file 5/8: base.apk!classes5.dex (8708144 bytes)
-[INFO] DEX file 5 loaded successfully: base.apk!classes5.dex (8708144 bytes)
-[INFO] Loading DEX file 6/8: base.apk!classes6.dex (9745208 bytes)
-[INFO] DEX file 6 loaded successfully: base.apk!classes6.dex (9745208 bytes)
-[INFO] Loading DEX file 7/8: base.apk!classes7.dex (5303344 bytes)
-[INFO] DEX file 7 loaded successfully: base.apk!classes7.dex (5303344 bytes)
-[INFO] Loading DEX file 8/8: base.apk!classes8.dex (6779404 bytes)
-[INFO] DEX file 8 loaded successfully: base.apk!classes8.dex (6779404 bytes)
-[INFO] Loading native library base.apk!lib/arm64-v8a/libFirebaseCppAnalytics.so (67080 bytes)
-[INFO] Native ELF image base.apk!lib/arm64-v8a/libFirebaseCppAnalytics.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library base.apk!lib/arm64-v8a/libFirebaseCppApp-12_10_1.so (6040520 bytes)
-[INFO] Native ELF image base.apk!lib/arm64-v8a/libFirebaseCppApp-12_10_1.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library base.apk!lib/arm64-v8a/libFirebaseCppCrashlytics.so (46928 bytes)
-[INFO] Native ELF image base.apk!lib/arm64-v8a/libFirebaseCppCrashlytics.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library base.apk!lib/arm64-v8a/libFirebaseCppMessaging.so (90056 bytes)
-[INFO] Native ELF image base.apk!lib/arm64-v8a/libFirebaseCppMessaging.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library base.apk!lib/arm64-v8a/libNatCorder.so (10144 bytes)
-[INFO] Native ELF image base.apk!lib/arm64-v8a/libNatCorder.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library base.apk!lib/arm64-v8a/libNatRender.so (5912 bytes)
-[INFO] Native ELF image base.apk!lib/arm64-v8a/libNatRender.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library base.apk!lib/arm64-v8a/libapminsighta.so (102256 bytes)
-[INFO] Native ELF image base.apk!lib/arm64-v8a/libapminsighta.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library base.apk!lib/arm64-v8a/libapminsightb.so (124352 bytes)
-[INFO] Native ELF image base.apk!lib/arm64-v8a/libapminsightb.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library base.apk!lib/arm64-v8a/libapplovin-native-crash-reporter.so (843152 bytes)
-[INFO] Native ELF image base.apk!lib/arm64-v8a/libapplovin-native-crash-reporter.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library base.apk!lib/arm64-v8a/libbuffer_pgl.so (9000 bytes)
-[INFO] Native ELF image base.apk!lib/arm64-v8a/libbuffer_pgl.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library base.apk!lib/arm64-v8a/libcrashlytics-common.so (755864 bytes)
-[INFO] Native ELF image base.apk!lib/arm64-v8a/libcrashlytics-common.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library base.apk!lib/arm64-v8a/libcrashlytics-handler.so (185960 bytes)
-[INFO] Native ELF image base.apk!lib/arm64-v8a/libcrashlytics-handler.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library base.apk!lib/arm64-v8a/libcrashlytics-trampoline.so (9584 bytes)
-[INFO] Native ELF image base.apk!lib/arm64-v8a/libcrashlytics-trampoline.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library base.apk!lib/arm64-v8a/libcrashlytics.so (195568 bytes)
-[INFO] Native ELF image base.apk!lib/arm64-v8a/libcrashlytics.so materialized; guest entry points and JNI_OnLoad are not yet executed
+[ERROR] DEX 1 base.apk!classes.dex load failed with status 2
+[RUNTIME] STRIDE SESSION DIAGNOSTICS
+[RUNTIME] SESSION SUMMARY
+[RUNTIME] Retained events: 3
+[RUNTIME] Dropped older events: 0
+[RUNTIME] Info: 1
+[RUNTIME] Warnings: 0
+[RUNTIME] Missing API events: 0
+[RUNTIME] Runtime errors: 2
+[RUNTIME] Fatal events: 0
+[RUNTIME] Missing classes: 0
+[RUNTIME] Missing methods: 0
+[RUNTIME] DIAGNOSTICS BY COMPONENT
+[RUNTIME] Component | Events | Warnings | Missing API | Errors/Fatal
+[RUNTIME] DexLoader | 3 | 0 | 0 | 2
+[RUNTIME] FIRST FAILURE SIGNALS
+[RUNTIME] First runtime failure: [1796002781576] DexLoader [DEX_INVENTORY_AUDIT_FAILED] DEX metadata failed the inventory audit
+[RUNTIME] EVENT TIMELINE
+[RUNTIME] [1796002781356] #0 [INFO] DexLoader: DEX load started (8991476 bytes)
+[RUNTIME] [1796002781576] #1 [ERROR] DexLoader [DEX_INVENTORY_AUDIT_FAILED]: DEX metadata failed the inventory audit | DEX inventory audit failed: InvalidMethodReference("[I->clone()Ljava/lang/Object;") | Recovery: Inspect class, method, field and type descriptors before retrying package loading
+[RUNTIME] [1796002781591] #2 [ERROR] DexLoader [DEX_LOAD_FAILED]: DEX load failed | DEX inventory audit failed: InvalidMethodReference("[I->clone()Ljava/lang/Object;") | Recovery: Check DEX header, checksum, map offsets and class-data/code-item bounds
+[RUNTIME] MISSING CLASSES
+[RUNTIME] MISSING METHODS
+[FATAL] Failed to load DEX file #1 (runtime status 2): base.apk!classes.dex: [1796002781591] #2 [ERROR] DexLoader [DEX_LOAD_FAILED]: DEX load failed | DEX inventory audit failed: InvalidMethodReference("[I->clone()Ljava/lang/Object;") | Recovery: Check DEX header, checksum, map offsets and class-data/code-item bounds
+RESULT: Blocked
+RUNTIME READINESS SCORE: 0%
+
+
+QUEUE SUMMARY: 5/5 apps received a result or cancellation state.
+A 100% runtime readiness score means launch/lifecycle/instruction/frame checks passed; it is not a claim of full gameplay compatibility.

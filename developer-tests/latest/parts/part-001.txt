@@ -1,118 +1,148 @@
 STRIDE BATCH TEST LOG — PART 1
-Total apps: 4
+Total apps: 5
 Part size target: 9000 characters
 
 STRIDE DEVELOPER MODE — BATCH RUNTIME TEST
-Started: 2026-11-29T04:13:50Z
-Imported apps: 4
+Started: 2026-11-30T01:39:26Z
+Imported apps: 5
 Execution policy: sequential guest sessions; one runtime at a time
 Observation window per app: up to 30 seconds unless a fatal runtime signal is observed
 Interpretation: a completed observation window is not proof of playable gameplay.
 
 
------ APP RESULT: Hill+Climb+Racing_1.73.2_APKPure -----
+----- APP RESULT: 2048_1.7.0_APKPure -----
 ============================================================
-APK: Hill+Climb+Racing_1.73.2_APKPure
+APK: 2048_1.7.0_APKPure
 Package path: base.apk
-Started: 2026-11-29T04:13:50Z
+Started: 2026-11-30T01:39:26Z
 Package format: xapk
-Split APK count: 3
-Native ABIs found by import inspection: arm64-v8a
+Split APK count: 18
+Native ABIs found by import inspection: none
 [INFO] Launch requested for base.apk
 [INFO] Opening APK archive
-[INFO] Package components discovered: 4 APK(s), 3 split(s)
-[INFO] Archive scan complete: manifest=true, manifest_bytes=58236, DEX=8, native libraries=7, assets=2399 (106702031 bytes), APK components=4
-[INFO] Android package identity: com.fingersoft.hillclimb
-[INFO] Split package identity verified: /privateconfig.arm64_v8a.apk -> com.fingersoft.hillclimb
-[INFO] Split package identity verified: /privateconfig.en.apk -> com.fingersoft.hillclimb
-[INFO] Split package identity verified: /privateconfig.mdpi.apk -> com.fingersoft.hillclimb
-[INFO] Selected Android resource tables: base.apk, /privateconfig.en.apk (620328 bytes)
+[INFO] Package components discovered: 19 APK(s), 18 split(s)
+[INFO] Archive scan complete: manifest=true, manifest_bytes=9552, DEX=1, native libraries=0, assets=3 (272408 bytes), APK components=19
+[INFO] Android package identity: com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.ar.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.de.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.en.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.es.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.fr.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.hi.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.in.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.it.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.ja.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.ko.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.my.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.pt.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.ru.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.th.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.tr.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.vi.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.xxhdpi.apk -> com.tpcstld.twozerogame
+[INFO] Split package identity verified: config.zh.apk -> com.tpcstld.twozerogame
+[INFO] Selected Android resource tables: base.apk, config.en.apk, config.xxhdpi.apk (162572 bytes)
 [INFO] Initializing ART-compatible runtime
-[INFO] Package asset registration progress: 256/2399
-[INFO] Package asset registration progress: 512/2399
-[INFO] Package asset registration progress: 768/2399
-[INFO] Package asset registration progress: 1024/2399
-[INFO] Package asset registration progress: 1280/2399
-[INFO] Package asset registration progress: 1536/2399
-[INFO] Package asset registration progress: 1792/2399
-[INFO] Package asset registration progress: 2048/2399
-[INFO] Package asset registration progress: 2304/2399
-[INFO] Registered 2399/2399 package assets for Android AssetManager (106702031 bytes scanned)
+[INFO] Registered 3/3 package assets for Android AssetManager (272408 bytes scanned)
 [INFO] Android resource table merged: base.apk
-[INFO] Android resource table merged: /privateconfig.en.apk
-[INFO] Deferred eager Android image predecode for native/asset-heavy package (native libraries=7, assets=2399); proceeding to DEX initialization
-[INFO] Loading DEX file 1/8: base.apk!classes.dex (12179040 bytes)
-[INFO] DEX file 1 loaded successfully: base.apk!classes.dex (12179040 bytes)
-[INFO] Loading DEX file 2/8: base.apk!classes2.dex (9213616 bytes)
-[INFO] DEX file 2 loaded successfully: base.apk!classes2.dex (9213616 bytes)
-[INFO] Loading DEX file 3/8: base.apk!classes3.dex (10178944 bytes)
-[INFO] DEX file 3 loaded successfully: base.apk!classes3.dex (10178944 bytes)
-[INFO] Loading DEX file 4/8: base.apk!classes4.dex (7959136 bytes)
-[INFO] DEX file 4 loaded successfully: base.apk!classes4.dex (7959136 bytes)
-[INFO] Loading DEX file 5/8: base.apk!classes5.dex (7663528 bytes)
-[INFO] DEX file 5 loaded successfully: base.apk!classes5.dex (7663528 bytes)
-[INFO] Loading DEX file 6/8: base.apk!classes6.dex (9122080 bytes)
-[INFO] DEX file 6 loaded successfully: base.apk!classes6.dex (9122080 bytes)
-[INFO] Loading DEX file 7/8: base.apk!classes7.dex (10634992 bytes)
-[INFO] DEX file 7 loaded successfully: base.apk!classes7.dex (10634992 bytes)
-[INFO] Loading DEX file 8/8: base.apk!classes8.dex (714884 bytes)
-[INFO] DEX file 8 loaded successfully: base.apk!classes8.dex (714884 bytes)
-[INFO] Loading native library /privateconfig.arm64_v8a.apk!lib/arm64-v8a/libapplovin-native-crash-reporter.so (843152 bytes)
-[INFO] Native ELF image /privateconfig.arm64_v8a.apk!lib/arm64-v8a/libapplovin-native-crash-reporter.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library /privateconfig.arm64_v8a.apk!lib/arm64-v8a/libcrashlytics-common.so (865608 bytes)
-[INFO] Native ELF image /privateconfig.arm64_v8a.apk!lib/arm64-v8a/libcrashlytics-common.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library /privateconfig.arm64_v8a.apk!lib/arm64-v8a/libcrashlytics-handler.so (222400 bytes)
-[INFO] Native ELF image /privateconfig.arm64_v8a.apk!lib/arm64-v8a/libcrashlytics-handler.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library /privateconfig.arm64_v8a.apk!lib/arm64-v8a/libcrashlytics-trampoline.so (9152 bytes)
-[INFO] Native ELF image /privateconfig.arm64_v8a.apk!lib/arm64-v8a/libcrashlytics-trampoline.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library /privateconfig.arm64_v8a.apk!lib/arm64-v8a/libcrashlytics.so (232384 bytes)
-[INFO] Native ELF image /privateconfig.arm64_v8a.apk!lib/arm64-v8a/libcrashlytics.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library /privateconfig.arm64_v8a.apk!lib/arm64-v8a/libdatastore_shared_counter.so (7112 bytes)
-[INFO] Native ELF image /privateconfig.arm64_v8a.apk!lib/arm64-v8a/libdatastore_shared_counter.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Loading native library /privateconfig.arm64_v8a.apk!lib/arm64-v8a/libgame.so (8921176 bytes)
-[INFO] Native ELF image /privateconfig.arm64_v8a.apk!lib/arm64-v8a/libgame.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[WARN] Native dependency scan found 7 module(s) with unloaded DT_NEEDED libraries
-[INFO] APK launcher screenOrientation enum=6
-[INFO] Dispatching launcher Activity; instruction budget=200000
+[INFO] Android resource table merged: config.en.apk
+[INFO] Android resource table merged: config.xxhdpi.apk
+[INFO] Resource image scan: 253 entries; bounded to 253 entries, 128 images and 8388608 pixels
+[INFO] Resource image scan progress: 128/253
+[INFO] Decoded 50 Android image resources (1274218 pixels); scanned 253/253, deferred 0 entries
+[INFO] Loading DEX file 1/1: base.apk!classes.dex (7059288 bytes)
+[ERROR] DEX 1 base.apk!classes.dex load failed with status 2
 [RUNTIME] STRIDE SESSION DIAGNOSTICS
 [RUNTIME] SESSION SUMMARY
-[RUNTIME] Retained events: 48
+[RUNTIME] Retained events: 3
 [RUNTIME] Dropped older events: 0
-[RUNTIME] Info: 32
+[RUNTIME] Info: 1
 [RUNTIME] Warnings: 0
-[RUNTIME] Missing API events: 15
-[RUNTIME] Runtime errors: 1
+[RUNTIME] Missing API events: 0
+[RUNTIME] Runtime errors: 2
 [RUNTIME] Fatal events: 0
 [RUNTIME] Missing classes: 0
 [RUNTIME] Missing methods: 0
 [RUNTIME] DIAGNOSTICS BY COMPONENT
 [RUNTIME] Component | Events | Warnings | Missing API | Errors/Fatal
-[RUNTIME] ClassInitializer | 1 | 0 | 0 | 1
-[RUNTIME] DexLoader | 16 | 0 | 0 | 0
-[RUNTIME] Display | 1 | 0 | 0 | 0
-[RUNTIME] Launcher | 1 | 0 | 0 | 0
-[RUNTIME] NativeExecution | 14 | 0 | 7 | 0
-[RUNTIME] NativeLinker | 15 | 0 | 8 | 0
+[RUNTIME] DexLoader | 3 | 0 | 0 | 2
 [RUNTIME] FIRST FAILURE SIGNALS
-[RUNTIME] First runtime failure: [1795925638736] ClassInitializer [CLASS_INITIALIZATION_FAILED] Launcher class static initialization failed
-[RUNTIME] First missing API: [1795925636898] NativeLinker [NATIVE_RELOCATIONS_INCOMPLETE] 7 native relocation(s) could not be applied
+[RUNTIME] First runtime failure: [1796002767586] DexLoader [DEX_INVENTORY_AUDIT_FAILED] DEX metadata failed the inventory audit
 [RUNTIME] EVENT TIMELINE
-[RUNTIME] [1795925631464] #0 [INFO] DexLoader: DEX load started (12179040 bytes)
-[RUNTIME] [1795925632032] #1 [INFO] DexLoader: DEX load completed (10996 classes)
-[RUNTIME] [1795925632032] #2 [INFO] DexLoader: DEX load started (9213616 bytes)
-[RUNTIME] [1795925632625] #3 [INFO] DexLoader: DEX load completed (7908 classes)
-[RUNTIME] [1795925632625] #4 [INFO] DexLoader: DEX load started (10178944 bytes)
-[RUNTIME] [1795925633340] #5 [INFO] DexLoader: DEX load completed (9338 classes)
-[RUNTIME] [1795925633340] #6 [INFO] DexLoader: DEX load started (7959136 bytes)
-[RUNTIME] [1795925633978] #7 [INFO] DexLoader: DEX load completed (9680 classes)
-[RUNTIME] [1795925633978] #8 [INFO] DexLoader: DEX load started (7663528 bytes)
-[RUNTIME] [1795925634828] #9 [INFO] DexLoader: DEX load completed (8144 classes)
-[RUNTIME] [1795925634828] #10 [INFO] DexLoader: DEX load started (9122080 bytes)
-[RUNTIME] [1795925635588] #11 [INFO] DexLoader: DEX load completed (9079 classes)
-[RUNTIME] [1795925635588] #12 [INFO] DexLoader: DEX load started (10634992 bytes)
-[RUNTIME] [1795925636434] #13 [INFO] DexLoader: DEX load completed (8720 classes)
-[RUNTIME] [1795925636435] #14 [INFO] DexLoader: DEX load started (714884 bytes)
-[RUNTIME] [1795925636859] #15 [INFO] DexLoader: DEX load completed (657 classes)
-[RUNTIME] [1795925636860] #16 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libapplovin-native-crash-reporter.so (Aarch64, 884736 bytes, 3452 relocations, 5 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
-[RUNTIME] [1795925636861] #17 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libcrashlytics-common.so (Aarch64, 901120 bytes, 3193 relocations, 5 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
-[RUNTIME] [1795925636861] #18 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libcrashlytics-handler.so (Aarch64, 245760 bytes, 1350 relocations, 5 dependencies) | JNI_OnLoad present: true; address: Some(123145304354884) | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1796002767439] #0 [INFO] DexLoader: DEX load started (7059288 bytes)
+[RUNTIME] [1796002767586] #1 [ERROR] DexLoader [DEX_INVENTORY_AUDIT_FAILED]: DEX metadata failed the inventory audit | DEX inventory audit failed: InvalidMethodReference("[I->clone()Ljava/lang/Object;") | Recovery: Inspect class, method, field and type descriptors before retrying package loading
+[RUNTIME] [1796002767596] #2 [ERROR] DexLoader [DEX_LOAD_FAILED]: DEX load failed | DEX inventory audit failed: InvalidMethodReference("[I->clone()Ljava/lang/Object;") | Recovery: Check DEX header, checksum, map offsets and class-data/code-item bounds
+[RUNTIME] MISSING CLASSES
+[RUNTIME] MISSING METHODS
+[FATAL] Failed to load DEX file #1 (runtime status 2): base.apk!classes.dex: [1796002767596] #2 [ERROR] DexLoader [DEX_LOAD_FAILED]: DEX load failed | DEX inventory audit failed: InvalidMethodReference("[I->clone()Ljava/lang/Object;") | Recovery: Check DEX header, checksum, map offsets and class-data/code-item bounds
+RESULT: Blocked
+RUNTIME READINESS SCORE: 0%
+
+
+----- APP RESULT: Beach+Buggy+Racing+2_2026.10.26_APKPure -----
+============================================================
+APK: Beach+Buggy+Racing+2_2026.10.26_APKPure
+Package path: base.apk
+Started: 2026-11-30T01:39:27Z
+Package format: xapk
+Split APK count: 20
+Native ABIs found by import inspection: arm64-v8a
+[INFO] Launch requested for base.apk
+[INFO] Opening APK archive
+[INFO] Package components discovered: 21 APK(s), 20 split(s)
+[WARN] Skipping oversized or excess package asset: assets/Assets.apf
+[INFO] Archive scan complete: manifest=true, manifest_bytes=41864, DEX=5, native libraries=18, assets=24 (20709130 bytes), APK components=21
+[INFO] Android package identity: com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: asset_pack.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.ar.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.arm64_v8a.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.de.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.en.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.es.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.fr.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.hi.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.in.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.it.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.ja.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.ko.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.my.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.pt.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.ru.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.th.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.tr.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.vi.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.xxhdpi.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Split package identity verified: config.zh.apk -> com.vectorunit.cobalt.googleplay
+[INFO] Selected Android resource tables: base.apk, config.en.apk, config.xxhdpi.apk (815316 bytes)
+[INFO] Initializing ART-compatible runtime
+[INFO] Registered 24/24 package assets for Android AssetManager (20709130 bytes scanned)
+[INFO] Android resource table merged: base.apk
+[INFO] Android resource table merged: config.en.apk
+[INFO] Android resource table merged: config.xxhdpi.apk
+[INFO] Resource image scan: 1139 entries; bounded to 1024 entries, 128 images and 8388608 pixels
+[INFO] Resource image scan progress: 128/1024
+[INFO] Resource image scan progress: 256/1024
+[INFO] Resource image scan progress: 384/1024
+[INFO] Resource image scan progress: 512/1024
+[INFO] Resource image scan progress: 640/1024
+[INFO] Resource image scan progress: 768/1024
+[INFO] Resource image scan progress: 896/1024
+[INFO] Resource image scan progress: 1024/1024
+[INFO] Decoded 128 Android image resources (4346545 pixels); scanned 1024/1139, deferred 115 entries
+[INFO] Loading DEX file 1/5: base.apk!classes.dex (9709068 bytes)
+[ERROR] DEX 1 base.apk!classes.dex load failed with status 2
+[RUNTIME] STRIDE SESSION DIAGNOSTICS
+[RUNTIME] SESSION SUMMARY
+[RUNTIME] Retained events: 3
+[RUNTIME] Dropped older events: 0
+[RUNTIME] Info: 1
+[RUNTIME] Warnings: 0
+[RUNTIME] Missing API events: 0
+[RUNTIME] Runtime errors: 2
+[RUNTIME] Fatal events: 0
+[RUNTIME] Missing classes: 0
+[RUNTIME] Missing methods: 0
+[RUNTIME] DIAGNOSTICS BY COMPONENT
+[RUNTIME] Component | Events | Warnings | Missing API | Errors/Fatal
+[RUNTIME] DexLoader | 3 | 0 | 0 | 2
+[RUNTIME] FIRST FAILURE SIGNALS
