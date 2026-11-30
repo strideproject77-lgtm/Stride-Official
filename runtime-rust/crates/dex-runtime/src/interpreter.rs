@@ -2621,6 +2621,49 @@ impl<'a> ArtVm<'a> {
                         continue;
                     }
 
+                    // java.util.Collections.reverse is used by 2048 to order
+                    // traversal coordinates before sliding tiles. Operate on the
+                    // same managed ArrayList backing fields as the ArrayList intrinsic.
+                    if target_method.is_none()
+                        && target_class == "Ljava/util/Collections;"
+                        && target_name == "reverse"
+                        && target_proto == "(Ljava/util/List;)V"
+                    {
+                        let list = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Collections.reverse received null List at PC {}", pc))?;
+                        let descriptor = self.heap.get(list)
+                            .map_err(|error| format!("Collections.reverse List lookup failed: {:?}", error))?
+                            .class_descriptor().to_owned();
+                        if descriptor != "Ljava/util/ArrayList;" {
+                            return Err(format!(
+                                "Collections.reverse currently requires managed ArrayList, received {} at PC {}",
+                                descriptor, pc
+                            ));
+                        }
+                        let size = match self.heap.get_instance_field(list, "__stride_arraylist_size")
+                            .map_err(|error| format!("Collections.reverse size lookup failed: {:?}", error))? {
+                            Value::Int(value) if value >= 0 => value as usize,
+                            other => return Err(format!("Collections.reverse invalid List size {:?} at PC {}", other, pc)),
+                        };
+                        for left in 0..(size / 2) {
+                            let right = size - 1 - left;
+                            let left_field = format!("__stride_arraylist_entry_{left}");
+                            let right_field = format!("__stride_arraylist_entry_{right}");
+                            let left_value = self.heap.get_instance_field(list, &left_field)
+                                .map_err(|error| format!("Collections.reverse read failed: {:?}", error))?;
+                            let right_value = self.heap.get_instance_field(list, &right_field)
+                                .map_err(|error| format!("Collections.reverse read failed: {:?}", error))?;
+                            self.heap.set_instance_field(list, &left_field, right_value)
+                                .map_err(|error| format!("Collections.reverse write failed: {:?}", error))?;
+                            self.heap.set_instance_field(list, &right_field, left_value)
+                                .map_err(|error| format!("Collections.reverse write failed: {:?}", error))?;
+                        }
+                        pending_result = None;
+                        pc += 3;
+                        continue;
+                    }
+
                     // Managed ArrayList subset used by AndroidX lifecycle state
                     // stacks. Entries are indexed by position and shifted/compacted
                     // on insertion/removal; all signatures are exact and bounds-checked.
@@ -3354,6 +3397,48 @@ mod tests {
             ExecutionStopReason::ReturnedValue(Value::Int(42))
         );
     }
+    #[test]
+    fn collections_reverse_reorders_managed_arraylist_for_game_traversal() {
+        let mut heap = ManagedHeap::default();
+        let list = heap.allocate_instance("Ljava/util/ArrayList;").unwrap();
+        heap.set_instance_field(list, "__stride_arraylist_size", Value::Int(4)).unwrap();
+        for (index, value) in [3, 5, 7, 9].into_iter().enumerate() {
+            heap.set_instance_field(list, &format!("__stride_arraylist_entry_{index}"), Value::Int(value)).unwrap();
+        }
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let methods = HashMap::from([(
+            1u32,
+            MethodCode {
+                class_descriptor: "Ltest/TraversalCaller;".into(),
+                name: "reverse".into(),
+                prototype: "(Ljava/util/List;)V".into(),
+                // invoke-static {v0}, Collections.reverse(List); return-void.
+                code_units: vec![0x1071, 0x0000, 0x0000, 0x000e],
+                registers_size: 1,
+                ins_size: 1,
+                try_blocks: vec![],
+            },
+        )]);
+        let references = vec![MethodReference {
+            method_index: 0,
+            class_descriptor: "Ljava/util/Collections;".into(),
+            name: "reverse".into(),
+            prototype: "(Ljava/util/List;)V".into(),
+        }];
+        let lookup = HashMap::new();
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        vm.attach_method_resolver(&references, &lookup);
+        let report = vm.execute_method(1, &[Value::Object(list)], 16)
+            .expect("Collections.reverse should execute");
+        assert_eq!(report.stop_reason, ExecutionStopReason::ReturnedVoid);
+        assert_eq!(vm.heap.get_instance_field(list, "__stride_arraylist_entry_0").unwrap(), Value::Int(9));
+        assert_eq!(vm.heap.get_instance_field(list, "__stride_arraylist_entry_1").unwrap(), Value::Int(7));
+        assert_eq!(vm.heap.get_instance_field(list, "__stride_arraylist_entry_2").unwrap(), Value::Int(5));
+        assert_eq!(vm.heap.get_instance_field(list, "__stride_arraylist_entry_3").unwrap(), Value::Int(3));
+    }
+
     #[test]
     fn array_clone_intrinsic_returns_independent_array_with_same_contents() {
         let mut heap = ManagedHeap::default();
