@@ -2145,6 +2145,7 @@ impl<'a> ArtVm<'a> {
                                 | ("isEmpty", "()Z")
                                 | ("clear", "()V")
                                 | ("iterator", "()Ljava/util/Iterator;")
+                                | ("iterator", "()Ljava/util/Iterator;")
                         )
                     {
                         let receiver = match args.first() {
@@ -2398,22 +2399,22 @@ impl<'a> ArtVm<'a> {
                         let iterator_object = self.heap.get(iterator).map_err(|error| format!(
                             "Invalid snapshot iterator at PC {}: {:?}", pc, error
                         ))?;
-                        if !matches!(
-                            iterator_object.class_descriptor(),
+                        let (cursor_field, size_field, entry_prefix) = match iterator_object.class_descriptor() {
                             "Ljava/util/concurrent/CopyOnWriteArraySet$StrideSnapshotIterator;"
-                                | "Ljava/util/concurrent/CopyOnWriteArrayList$StrideSnapshotIterator;"
-                        ) {
-                            return Err(format!(
-                                "Iterator receiver is not a Stride copy-on-write snapshot at PC {}",
-                                pc
-                            ));
-                        }
-                        let cursor = match self.heap.get_instance_field(iterator, "__stride_snapshot_cursor")
+                            | "Ljava/util/concurrent/CopyOnWriteArrayList$StrideSnapshotIterator;" =>
+                                ("__stride_snapshot_cursor", "__stride_snapshot_size", "__stride_snapshot_entry_"),
+                            "Ljava/util/ArrayList$StrideIterator;" =>
+                                ("__stride_arraylist_iterator_cursor", "__stride_arraylist_iterator_size", "__stride_arraylist_iterator_entry_"),
+                            other => return Err(format!(
+                                "Iterator receiver {} is not a supported Stride iterator at PC {}", other, pc
+                            )),
+                        };
+                        let cursor = match self.heap.get_instance_field(iterator, cursor_field)
                             .map_err(|error| format!("Snapshot iterator cursor read failed: {:?}", error))? {
                             Value::Int(value) if value >= 0 => value as usize,
                             _ => 0,
                         };
-                        let size = match self.heap.get_instance_field(iterator, "__stride_snapshot_size")
+                        let size = match self.heap.get_instance_field(iterator, size_field)
                             .map_err(|error| format!("Snapshot iterator size read failed: {:?}", error))? {
                             Value::Int(value) if value >= 0 => value as usize,
                             _ => 0,
@@ -2424,9 +2425,9 @@ impl<'a> ArtVm<'a> {
                             return Err(format!("CopyOnWriteArraySet iterator exhausted at PC {}", pc));
                         } else {
                             let value = self.heap.get_instance_field(
-                                iterator, &format!("__stride_snapshot_entry_{}", cursor)
+                                iterator, &format!("{}{}", entry_prefix, cursor)
                             ).map_err(|error| format!("Snapshot iterator element read failed: {:?}", error))?;
-                            self.heap.set_instance_field(iterator, "__stride_snapshot_cursor", Value::Int((cursor + 1) as i32))
+                            self.heap.set_instance_field(iterator, cursor_field, Value::Int((cursor + 1) as i32))
                                 .map_err(|error| format!("Snapshot iterator cursor update failed: {:?}", error))?;
                             pending_result = Some(if value == Value::Object(0) { Value::Null } else { value });
                         }
@@ -2668,7 +2669,7 @@ impl<'a> ArtVm<'a> {
                     // stacks. Entries are indexed by position and shifted/compacted
                     // on insertion/removal; all signatures are exact and bounds-checked.
                     if target_method.is_none()
-                        && target_class == "Ljava/util/ArrayList;"
+                        && matches!(target_class, "Ljava/util/ArrayList;" | "Ljava/util/List;")
                         && matches!(
                             (target_name, target_proto),
                             ("add", "(Ljava/lang/Object;)Z")
@@ -2687,9 +2688,15 @@ impl<'a> ArtVm<'a> {
                             Some(Value::Object(id)) if *id != 0 => *id,
                             _ => return Err(format!("Invalid null receiver for ArrayList.{}{} at PC {}", target_name, target_proto, pc)),
                         };
-                        self.heap.get(receiver).map_err(|error| format!(
+                        let receiver_descriptor = self.heap.get(receiver).map_err(|error| format!(
                             "Invalid ArrayList receiver for {}{} at PC {}: {:?}", target_name, target_proto, pc, error
-                        ))?;
+                        ))?.class_descriptor().to_owned();
+                        if receiver_descriptor != "Ljava/util/ArrayList;" {
+                            return Err(format!(
+                                "List/ArrayList intrinsic received unsupported implementation {} at PC {}",
+                                receiver_descriptor, pc
+                            ));
+                        }
                         let prefix = "__stride_arraylist_entry_";
                         let size_field = "__stride_arraylist_size";
                         let size = match self.heap.get_instance_field(receiver, size_field)
@@ -2789,6 +2796,21 @@ impl<'a> ArtVm<'a> {
                                 } else {
                                     pending_result = Some(Value::Int(0));
                                 }
+                            }
+                            ("iterator", "()Ljava/util/Iterator;") => {
+                                let iterator = self.heap.allocate_instance("Ljava/util/ArrayList$StrideIterator;")
+                                    .map_err(|error| format!("ArrayList iterator allocation failed: {:?}", error))?;
+                                self.heap.set_instance_field(iterator, "__stride_arraylist_iterator_cursor", Value::Int(0))
+                                    .map_err(|error| format!("ArrayList iterator cursor initialization failed: {:?}", error))?;
+                                self.heap.set_instance_field(iterator, "__stride_arraylist_iterator_size", Value::Int(size as i32))
+                                    .map_err(|error| format!("ArrayList iterator size initialization failed: {:?}", error))?;
+                                for index in 0..size {
+                                    let value = read_at(self.heap, index)?;
+                                    self.heap.set_instance_field(
+                                        iterator, &format!("__stride_arraylist_iterator_entry_{index}"), value,
+                                    ).map_err(|error| format!("ArrayList iterator snapshot failed: {:?}", error))?;
+                                }
+                                pending_result = Some(Value::Object(iterator));
                             }
                             ("size", "()I") => pending_result = Some(Value::Int(size as i32)),
                             ("isEmpty", "()Z") => pending_result = Some(Value::Int(i32::from(size == 0))),
