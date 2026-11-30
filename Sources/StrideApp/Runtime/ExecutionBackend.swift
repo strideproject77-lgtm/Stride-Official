@@ -405,6 +405,28 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
                 stride_runtime_destroy(runtime)
             }
         }
+        let appSupport = try FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let packageKey = Data(packageName.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let packageStorage = appSupport
+            .appendingPathComponent("Stride", isDirectory: true)
+            .appendingPathComponent("Apps", isDirectory: true)
+            .appendingPathComponent(packageKey, isDirectory: true)
+            .appendingPathComponent("data", isDirectory: true)
+        try FileManager.default.createDirectory(at: packageStorage, withIntermediateDirectories: true)
+        let storageStatus = packageStorage.path.withCString { stride_runtime_set_storage_dir(runtime, $0) }
+        guard storageStatus >= 0 else {
+            onLog("[WARN] SharedPreferences storage setup failed for package \(packageName) (status \(storageStatus))")
+            throw RuntimeExecutionError.runtimeInitializationFailed
+        }
+        onLog("[INFO] Package-isolated app data ready: \(packageName) (\(storageStatus) preference file(s) restored)")
         try Task.checkCancellation()
         var registeredAssets = 0
         for (index, asset) in assetDataList.enumerated() {

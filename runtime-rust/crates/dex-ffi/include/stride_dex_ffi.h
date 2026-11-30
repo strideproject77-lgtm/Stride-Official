@@ -38,6 +38,8 @@ int32_t stride_dex_inventory_counts(
  * Create an ART-compatible Android runtime instance.
  */
 AndroidRuntime *stride_runtime_create(const char *package_name);
+/* Configure the package-private app data directory before guest launch. */
+int32_t stride_runtime_set_storage_dir(AndroidRuntime *runtime, const char *path);
 
 /*
  * Load a DEX binary into the active runtime.

@@ -88,7 +88,24 @@ pub unsafe extern "C" fn stride_runtime_create(package_name: *const c_char) -> *
     Box::into_raw(runtime)
 }
 
-
+/// Configure package-private app data and restore SharedPreferences before launch.
+/// Returns loaded preference file count, or a negative status on failure.
+#[no_mangle]
+pub unsafe extern "C" fn stride_runtime_set_storage_dir(
+    runtime: *mut AndroidRuntime,
+    path: *const c_char,
+) -> i32 {
+    if runtime.is_null() || path.is_null() { return -1; }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let path = unsafe { CStr::from_ptr(path) }.to_str().map_err(|_| -2i32)?;
+        unsafe { &mut *runtime }.set_storage_dir(path).map_err(|_| -3i32)
+    }));
+    match result {
+        Ok(Ok(loaded)) => i32::try_from(loaded).unwrap_or(-4),
+        Ok(Err(code)) => code,
+        Err(_) => -5,
+    }
+}
 
 /// Copy resource file entries as packed (id, UTF-8 path) records.
 #[no_mangle]

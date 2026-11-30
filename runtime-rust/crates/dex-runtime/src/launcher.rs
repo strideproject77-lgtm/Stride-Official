@@ -73,6 +73,10 @@ pub struct AndroidRuntime {
     pub static_fields: HashMap<(String, String), crate::types::Value>,
     /// Preference values shared by Activity instances for this guest process.
     pub shared_preferences_store: crate::shared_prefs::PreferenceStore,
+    /// Pending changes staged by each guest SharedPreferences.Editor.
+    pub shared_preferences_editors: crate::shared_prefs::EditorStore,
+    /// Package-private directory backing guest SharedPreferences.
+    pub shared_preferences_dir: crate::shared_prefs::PreferenceDir,
     /// Shared parsed resource catalog visible to guest Resources JNI calls.
     pub shared_resource_catalog: crate::resource_jni::SharedResourceCatalog,
     pub jni: JniNativeRegistry,
@@ -759,17 +763,31 @@ impl AndroidRuntime {
         Ok(handled)
     }
 
+    /// Configure this package's private app data directory and restore saved preferences.
+    /// Must be called before guest Activity launch.
+    pub fn set_storage_dir(&mut self, dir: &str) -> Result<usize, String> {
+        let directory = std::path::PathBuf::from(dir).join("shared_prefs");
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
+        let loaded = crate::shared_prefs::load_preferences_dir(&self.shared_preferences_store, &directory)?;
+        *self.shared_preferences_dir.lock()
+            .map_err(|_| "preference directory lock poisoned".to_owned())? = Some(directory);
+        Ok(loaded)
+    }
+
     /// Creates a new Android runtime environment.
     pub fn new(package_name: &str) -> Self {
         let mut jni = JniNativeRegistry::new();
         let shared_preferences_store = Arc::new(Mutex::new(HashMap::new()));
+        let shared_preferences_editors: crate::shared_prefs::EditorStore = Arc::new(Mutex::new(HashMap::new()));
+        let shared_preferences_dir: crate::shared_prefs::PreferenceDir = Arc::new(Mutex::new(None));
         let shared_resource_catalog = Arc::new(Mutex::new(ResourceCatalog::default()));
                 let pending_intent_queue = Arc::new(Mutex::new(VecDeque::new()));
         let pending_finish_requested = Arc::new(Mutex::new(false));
         let native_library_ready = Arc::new(Mutex::new(HashSet::new()));
         let main_looper_ref = Arc::new(Mutex::new(None));
         let pending_runnables: RunnableQueue = Arc::new(Mutex::new(Vec::new()));
-        Self::register_core_jni(&mut jni, shared_preferences_store.clone(), shared_resource_catalog.clone(), pending_intent_queue.clone(), pending_finish_requested.clone(), native_library_ready.clone());
+        Self::register_core_jni(&mut jni, shared_preferences_store.clone(), shared_preferences_editors.clone(), shared_resource_catalog.clone(), pending_intent_queue.clone(), pending_finish_requested.clone(), native_library_ready.clone());
         Self::register_game_jni(&mut jni);
         // Override the old integer-returning Looper stubs with managed object
         // references after generic game JNI registration.
@@ -777,6 +795,7 @@ impl AndroidRuntime {
         UnityPlayerBridge::register_unity_jni(&mut jni);
         let mut cocos2dx_bridge = Cocos2dxEngineBridge::new();
         cocos2dx_bridge.register_jni_bridges(&mut jni);
+        crate::shared_prefs::register_persistence(&mut jni, shared_preferences_store.clone(), shared_preferences_editors.clone(), shared_preferences_dir.clone());
 
         Self {
             class_loader: AppClassLoader::new(),
@@ -785,6 +804,8 @@ impl AndroidRuntime {
             monitors: MonitorTable::new(),
             static_fields: HashMap::new(),
             shared_preferences_store,
+            shared_preferences_editors,
+            shared_preferences_dir,
             shared_resource_catalog,
             jni,
             environment: AndroidEnvironment::new(package_name),
@@ -972,6 +993,7 @@ impl AndroidRuntime {
     fn register_core_jni(
         jni: &mut JniNativeRegistry,
         shared_preferences_store: crate::shared_prefs::PreferenceStore,
+        shared_preferences_editors: crate::shared_prefs::EditorStore,
         shared_resource_catalog: crate::resource_jni::SharedResourceCatalog,
         pending_intent_queue: Arc<Mutex<VecDeque<Intent>>>,
         pending_finish_requested: Arc<Mutex<bool>>,
@@ -1321,7 +1343,7 @@ impl AndroidRuntime {
         crate::bitmap::register_core_bitmap_methods(jni);
         crate::typeface::register_core_typeface_methods(jni);
         crate::drawable::register_core_drawable_methods(jni);
-        crate::shared_prefs::register_shared_preferences(jni, shared_preferences_store);
+        crate::shared_prefs::register_shared_preferences(jni, shared_preferences_store, shared_preferences_editors);
         crate::resource_jni::register_resource_methods(jni, shared_resource_catalog);
     }
 
