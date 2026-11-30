@@ -1,14 +1,14 @@
 {
   "branch" : "stride-developer-test-logs",
-  "finished_at" : "2026-11-30T09:42:45Z",
+  "finished_at" : "2026-11-30T10:10:19Z",
   "full_report" : "Reconstruct by concatenating files in parts\/ in numeric order",
   "maximum_part_bytes" : 5242880,
-  "part_count" : 2,
+  "part_count" : 1,
   "parts_directory" : "parts",
   "project" : "Stride",
   "publisher" : "Stride iOS Developer Mode",
   "repository" : "strideproject77-lgtm\/Stride-Official",
   "retention" : "latest-run-only",
-  "run_id" : "d7a17da4-8609-47f6-87ab-80f43386dd0e",
-  "started_at" : "2026-11-30T09:40:15Z"
+  "run_id" : "bddd6ff7-c2ef-43a9-8458-cdbdec550b91",
+  "started_at" : "2026-11-30T10:08:01Z"
 }
