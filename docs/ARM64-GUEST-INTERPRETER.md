@@ -135,22 +135,23 @@ The bounded guest interpreter now recognizes AArch64 LDXR/LDAXR and STXR/STLXR i
 
 **Known limitation:** reservations are currently per interpreter CPU, not globally arbitrated across concurrent guest threads. This is not yet sufficient to claim correct pthread synchronization or multi-threaded Cocos2d-x execution. The guest-thread scheduler/shared-memory reservation model remains outstanding.
 
+## Extended coverage and decoder fixes (2026-11-30, source-only)
 
-## Extended AArch64 fallback and decoder corrections (2026-11-30)
+`arm64_ext::execute_extended` is called only when the base interpreter does not
+recognise an instruction, so existing behaviour is unchanged. It adds HINT/PAC
+NOPs and barriers, TBZ/TBNZ, MOVN, variable shifts, RBIT/REV/CLZ/CLS, ADC/SBC,
+CCMP/CCMN, EXTR, extended-register ADD/SUB, LDAR/STLR, pre/post-index and
+register-offset loads/stores (GPR and FP/SIMD), FP/SIMD LDP/STP/LDNP/STNP,
+scalar FP arithmetic/compare/convert/FMOV-immediate/FMADD family.
 
-The fallback decoder now covers common compiler-emitted integer/control-flow,
-memory and scalar FP instructions beyond the primary interpreter: HINT/barrier
-instructions, TBZ/TBNZ, MOVN, variable shifts, bit-reversal/count operations,
-ADC/SBC, conditional compare, EXTR, extended-register ADD/SUB, acquire/release
-loads/stores, indexed and register-offset transfers, FP/SIMD pair transfers,
-and scalar single/double-precision arithmetic, comparisons and conversions.
+Decoder bugs fixed in `arm64_guest.rs`:
 
-The primary decoder also distinguishes exclusive loads from exclusive stores
-using the acquire/load class bit, and handles unsigned-offset FP/SIMD B/H/S/D/Q
-transfers including both halves of 128-bit Q registers. Regression tests cover
-an LDXR→STXR reservation sequence and Q-register load/store offsets.
+- LDXR/LDAXR/LDAR matched the STXR constant (the `exclusive_class` mask compared
+  against a constant containing bits outside the mask), so exclusive loads never
+  loaded and every STXR loop retried until the instruction budget ended.
+- FP/SIMD unsigned-offset LDR/STR used an impossible mask (dead code), treated
+  Q stores as loads, and capped the immediate at 2047 elements.
 
-Known gaps remain: NEON vector arithmetic and permutations, LSE atomics,
-half-precision FP, crypto/CRC, authenticated pointer semantics, and cross-thread
-exclusive reservation arbitration. This is instruction coverage only; it does
-not imply a complete Android ABI or app compatibility.
+Not implemented: NEON vector arithmetic/permutes/DUP/INS/MOVI, LSE atomics,
+half-precision FP, PAC-authenticated returns. No local compile or test run was
+possible for this change; it is unverified until the Rust workspace tests pass in CI.
