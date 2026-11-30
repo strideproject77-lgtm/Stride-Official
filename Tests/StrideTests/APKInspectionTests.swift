@@ -106,6 +106,24 @@ final class APKInspectionTests: XCTestCase {
         )
     }
 
+
+    func testCompleteLauncherArtworkOutranksSingleAdaptiveIconLayers() {
+        let completeLauncher = "res/mipmap-xxxhdpi/publisher_artwork.png"
+        let adaptiveForeground = "res/mipmap-xxxhdpi/ic_launcher_foreground.png"
+        let adaptiveBackground = "res/mipmap-xxxhdpi/ic_launcher_background.png"
+
+        XCTAssertTrue(APKArchiveInspector.isLauncherIconCandidate(completeLauncher))
+        XCTAssertGreaterThan(APKArchiveInspector.iconScore(completeLauncher), APKArchiveInspector.iconScore(adaptiveForeground))
+        XCTAssertGreaterThan(APKArchiveInspector.iconScore(completeLauncher), APKArchiveInspector.iconScore(adaptiveBackground))
+    }
+
+    func testConventionalLauncherIconOutranksAdaptiveForeground() {
+        XCTAssertGreaterThan(
+            APKArchiveInspector.iconScore("res/mipmap-xxxhdpi/ic_launcher.png"),
+            APKArchiveInspector.iconScore("res/mipmap-xxxhdpi/ic_launcher_foreground.png")
+        )
+    }
+
     func testMultidexSequenceGapIsReported() {
         XCTAssertEqual(
             APKArchiveInspector.multidexSequenceGaps(["classes.dex", "classes3.dex"]),
