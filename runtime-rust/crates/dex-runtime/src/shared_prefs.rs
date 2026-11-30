@@ -201,7 +201,7 @@ pub(crate) fn register_shared_preferences(jni: &mut JniNativeRegistry, store: Pr
 
 fn escape_field(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text { match ch { '\\' => out.push_str("\\\\"), '\t' => out.push_str("\\t"),
+    for ch in text.chars() { match ch { '\\' => out.push_str("\\\\"), '\t' => out.push_str("\\t"),
         '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), other => out.push(other) } }
     out
 }
