@@ -1723,7 +1723,7 @@ private struct APKDetailSheet: View {
                                 }
                                 frameScheduler = scheduler
                                 scheduler.start()
-                                appendSessionLog("[SESSION] Host display-link polls guest input and copies the framebuffer; FPS counts successful guest GL swaps only")
+                                appendSessionLog("[SESSION] Host display-link polls guest input; FPS counts successful guest GL swaps or managed Canvas frames")
                                 appendSessionLog("[SESSION] Tap Close to return to Stride and release runtime resources")
                             } catch {
                                 guard !Task.isCancelled else { return }
@@ -1757,7 +1757,7 @@ private struct APKDetailSheet: View {
                     bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue),
                     provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) {
                     Image(uiImage: UIImage(cgImage: cg)).resizable().interpolation(.none)
-                        // Fill the host bounds without aspect-fit bars or aspect-fill cropping.
+                        .aspectRatio(CGFloat(guestFramebufferWidth) / CGFloat(guestFramebufferHeight), contentMode: .fit)
                         .frame(width: geometry.size.width, height: geometry.size.height)
                 } else { Color.black }
             }.frame(width: geometry.size.width, height: geometry.size.height).background(Color.black)
@@ -1808,11 +1808,20 @@ private struct APKDetailSheet: View {
         surfaceWidth: Int,
         surfaceHeight: Int
     ) -> CGPoint? {
-        guard container.width > 0, container.height > 0, surfaceWidth > 0, surfaceHeight > 0,
-              point.x >= 0, point.y >= 0, point.x <= container.width, point.y <= container.height else { return nil }
+        guard container.width > 0, container.height > 0, surfaceWidth > 0, surfaceHeight > 0 else { return nil }
+        let aspect = CGFloat(surfaceWidth) / CGFloat(surfaceHeight)
+        let fittedWidth = min(container.width, container.height * aspect)
+        let fittedHeight = fittedWidth / aspect
+        let fittedRect = CGRect(
+            x: (container.width - fittedWidth) * 0.5,
+            y: (container.height - fittedHeight) * 0.5,
+            width: fittedWidth,
+            height: fittedHeight
+        )
+        guard fittedRect.contains(point) else { return nil }
         return CGPoint(
-            x: point.x / container.width * CGFloat(surfaceWidth),
-            y: point.y / container.height * CGFloat(surfaceHeight)
+            x: (point.x - fittedRect.minX) / fittedRect.width * CGFloat(surfaceWidth),
+            y: (point.y - fittedRect.minY) / fittedRect.height * CGFloat(surfaceHeight)
         )
     }
 
@@ -1826,7 +1835,7 @@ private struct APKDetailSheet: View {
         return .secondary
     }
 
-    // FPS is sourced only from successful guest OpenGL buffer swaps.
+    // FPS is sourced only from successful guest GL swaps or managed Canvas presentations.
     // Host CADisplayLink ticks and framebuffer polling never count as guest frames.
     private var liveFPSLabel: String {
         guard let fps = liveGuestFPS else { return "--" }
