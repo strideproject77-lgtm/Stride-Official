@@ -325,11 +325,15 @@ fn typed_attr(bytes: &[u8], offset: usize, pool: &StringPool) -> Result<Option<S
         0x12 => Ok(Some((data != 0).to_string())),
         0x1c => Ok(Some(format!("#{data:08x}"))),
         0x1d => {
+            let rgb = data & 0x00ff_ffff;
+            let argb = if data >> 24 == 0 { 0xff00_0000 | rgb } else { data };
+            Ok(Some(format!("#{argb:08x}")))
+        }
+        0x1e => {
             let a=((data>>12)&0xf)*17; let r=((data>>8)&0xf)*17;
             let g=((data>>4)&0xf)*17; let b=(data&0xf)*17;
             Ok(Some(format!("#{a:02x}{r:02x}{g:02x}{b:02x}")))
         }
-        0x1e => Ok(Some(format!("#ff{data:06x}"))),
         0x1f => {
             let r=((data>>8)&0xf)*17; let g=((data>>4)&0xf)*17; let b=(data&0xf)*17;
             Ok(Some(format!("#ff{r:02x}{g:02x}{b:02x}")))
@@ -848,5 +852,36 @@ mod layout_tree_tests {
         let root = parse_layout_tree(bytes).expect("binary XML tree should parse");
         assert_eq!(root.name, "manifest");
         assert!(root.children.iter().any(|node| node.name == "application"));
+    }
+}
+
+#[cfg(test)]
+mod typed_drawable_attribute_tests {
+    use super::*;
+
+    fn encoded_attribute(data_type: u8, data: u32) -> [u8; 20] {
+        let mut bytes = [0u8; 20];
+        bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[15] = data_type;
+        bytes[16..20].copy_from_slice(&data.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn preserves_resource_references_and_android_color_encodings() {
+        let pool = StringPool { strings: Vec::new() };
+        let reference = encoded_attribute(0x01, 0x7f06_0001);
+        assert_eq!(typed_attr(&reference, 0, &pool).unwrap().as_deref(), Some("@0x7f060001"));
+        let rgb8 = encoded_attribute(0x1d, 0xffd6_cdc4);
+        assert_eq!(typed_attr(&rgb8, 0, &pool).unwrap().as_deref(), Some("#ffd6cdc4"));
+        let argb4 = encoded_attribute(0x1e, 0x0000_f123);
+        assert_eq!(typed_attr(&argb4, 0, &pool).unwrap().as_deref(), Some("#ff112233"));
+    }
+
+    #[test]
+    fn preserves_android_dimension_complex_values_for_drawable_radii() {
+        let pool = StringPool { strings: Vec::new() };
+        let dimension = encoded_attribute(0x05, 0x0000_0501);
+        assert_eq!(typed_attr(&dimension, 0, &pool).unwrap().as_deref(), Some("~0x00000501"));
     }
 }
