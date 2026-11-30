@@ -21,6 +21,8 @@ enum GitHubTestLogPublisher {
             switch self {
             case .tokenMissing:
                 return "Add a GitHub fine-grained token with Contents read/write access to Stride-Official."
+            case .emptyReport:
+                return "The latest Developer Mode report is empty; nothing was uploaded. Run the app tests again and verify captured output first."
             case .invalidResponse:
                 return "GitHub returned an unreadable response."
             case .api(let message):
@@ -79,6 +81,9 @@ enum GitHubTestLogPublisher {
     /// The local master log remains one file; only chunks and metadata are committed.
     static func publish(fullReport: String, startedAt: Date, finishedAt: Date) async throws -> (commit: String, url: URL, chunkCount: Int) {
         guard let token = loadToken() else { throw PublishError.tokenMissing }
+        guard !fullReport.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw PublishError.emptyReport
+        }
         let chunks = splitUTF8(fullReport, maximumBytes: 5 * 1024 * 1024)
 
         let headSHA = try await ensureBranch(token: token)

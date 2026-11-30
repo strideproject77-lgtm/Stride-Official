@@ -492,9 +492,28 @@ final class DeveloperBatchTestRunner: ObservableObject {
         let folder = reportsFolder
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let reportText = overallLog.joined(separator: "\n")
+            var reportLines = overallLog
+            if reportLines.allSatisfy({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                reportLines = [
+                    "STRIDE DEVELOPER MODE — RECOVERED BATCH REPORT",
+                    "[REPORT WARNING] The combined event stream was empty; preserving per-app snapshots instead.",
+                    "Recovered at: \\(ISO8601DateFormatter().string(from: Date()))"
+                ]
+                for row in rows {
+                    reportLines.append("----- APP: \\(row.package.displayName) · \\(row.state.rawValue) -----")
+                    reportLines.append(contentsOf: row.logLines)
+                    reportLines.append("Result detail: \\(row.detail)")
+                }
+            }
+            if reportLines.allSatisfy({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                reportLines = ["[REPORT ERROR] No app output or per-app snapshot was captured. This report is intentionally non-empty so the failure is diagnosable."]
+            }
+            let reportText = reportLines.joined(separator: "\n")
             let fullURL = folder.appendingPathComponent("Stride-Batch-Test-LATEST-FULL.txt")
             try reportText.write(to: fullURL, atomically: true, encoding: .utf8)
+            guard let writtenSize = try? fullURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, writtenSize > 0 else {
+                throw CocoaError(.fileWriteUnknown)
+            }
             fullReportURL = fullURL
 
             // Test runs keep one complete master log. Upload chunks are generated
