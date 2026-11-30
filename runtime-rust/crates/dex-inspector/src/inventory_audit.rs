@@ -75,6 +75,14 @@ pub fn is_valid_class_descriptor(descriptor: &str) -> bool {
         && is_valid_type_descriptor(descriptor, false)
 }
 
+/// DEX method_id.class_idx may legally name an array type for array-specific
+/// virtual methods such as [I.clone(). It is still a reference type, even
+/// though it is not a class_def descriptor.
+pub fn is_valid_method_owner_descriptor(descriptor: &str) -> bool {
+    is_valid_class_descriptor(descriptor)
+        || (descriptor.starts_with('[') && is_valid_type_descriptor(descriptor, false))
+}
+
 pub fn is_valid_method_prototype(prototype: &str) -> bool {
     let bytes = prototype.as_bytes();
     if bytes.first() != Some(&b'(') { return false; }
@@ -166,7 +174,7 @@ pub fn audit_inventory(inventory: &ClassInventory) -> Result<InventoryAuditRepor
 
     let mut method_refs = HashSet::new();
     for reference in &inventory.method_references {
-        if !is_valid_class_descriptor(&reference.class_descriptor)
+        if !is_valid_method_owner_descriptor(&reference.class_descriptor)
             || reference.name.is_empty()
             || !is_valid_method_prototype(&reference.prototype)
             || !method_refs.insert((reference.class_descriptor.as_str(), reference.name.as_str(), reference.prototype.as_str()))
@@ -220,6 +228,33 @@ mod tests {
         for prototype in ["", "(V)V", "(I)", "()VV", "(Ljava/lang/String)V", &format!("({})V", "I".repeat(256))] {
             assert!(!is_valid_method_prototype(prototype), "{prototype}");
         }
+    }
+
+    #[test]
+    fn accepts_array_owned_method_references_from_real_dex_method_ids() {
+        let mut data = inventory();
+        for (method_index, class_descriptor) in [
+            (0, "[I"),
+            (1, "[B"),
+            (2, "[Ljava/lang/Object;"),
+        ] {
+            data.method_references.push(crate::classes::MethodReference {
+                method_index,
+                class_descriptor: class_descriptor.into(),
+                name: "clone".into(),
+                prototype: "()Ljava/lang/Object;".into(),
+            });
+        }
+        let report = audit_inventory(&data).expect("array method owners are valid DEX references");
+        assert_eq!(report.method_references_checked, 3);
+    }
+
+    #[test]
+    fn rejects_primitive_non_array_method_owners() {
+        assert!(!is_valid_method_owner_descriptor("I"));
+        assert!(!is_valid_method_owner_descriptor("V"));
+        assert!(!is_valid_method_owner_descriptor("[V"));
+        assert!(!is_valid_method_owner_descriptor("[["));
     }
 
     #[test]
