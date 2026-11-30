@@ -48,6 +48,13 @@ fn is_invoke(opcode: u8) -> bool {
     matches!(opcode, 0x6e..=0x72 | 0x74..=0x78 | 0xfa..=0xfd)
 }
 
+/// DEX move-result may consume a method return value or the array produced by
+/// filled-new-array / filled-new-array-range. Those array instructions are not
+/// method invokes, but they are valid producers for move-result-object.
+fn is_result_producer(opcode: u8) -> bool {
+    is_invoke(opcode) || matches!(opcode, 0x24 | 0x25)
+}
+
 fn parse_type_descriptor(bytes: &[u8], cursor: &mut usize, allow_void: bool) -> bool {
     let Some(&first) = bytes.get(*cursor) else { return false; };
     match first {
@@ -239,7 +246,14 @@ pub fn verify_method(
                 candidate.kind == InstructionKind::Opcode
                     && candidate.code_unit_offset + candidate.width == pc
             });
-            if !previous.is_some_and(|candidate| is_invoke(candidate.opcode)) {
+            let valid_producer = previous.is_some_and(|candidate| {
+                if matches!(candidate.opcode, 0x24 | 0x25) {
+                    opcode == 0x0c
+                } else {
+                    is_result_producer(candidate.opcode)
+                }
+            });
+            if !valid_producer {
                 return Err(VerifyError::InvalidMoveResult { pc });
             }
         }
@@ -373,6 +387,30 @@ mod tests {
     #[test]
     fn accepts_integer_return() {
         assert!(verify_method(&words(&[0x0012, 0x000f]), 1, 0, 0x0008, "()I", &[]).is_ok());
+    }
+
+    #[test]
+    fn accepts_move_result_object_after_filled_new_array() {
+        // filled-new-array v0; move-result-object v0; return-void
+        let code = words(&[0x0024, 0x0000, 0x0000, 0x000c, 0x000e]);
+        assert!(verify_method(&code, 1, 0, 0x0008, "()V", &[]).is_ok());
+    }
+
+    #[test]
+    fn accepts_move_result_object_after_filled_new_array_range() {
+        // filled-new-array/range {v0 .. v0}; move-result-object v0; return-void
+        let code = words(&[0x0025, 0x0000, 0x0000, 0x000c, 0x000e]);
+        assert!(verify_method(&code, 1, 0, 0x0008, "()V", &[]).is_ok());
+    }
+
+    #[test]
+    fn rejects_primitive_move_result_after_filled_new_array() {
+        // filled-new-array only produces an object reference.
+        let code = words(&[0x0024, 0x0000, 0x0000, 0x000a, 0x000e]);
+        assert!(matches!(
+            verify_method(&code, 1, 0, 0x0008, "()V", &[]),
+            Err(VerifyError::InvalidMoveResult { .. })
+        ));
     }
 
     #[test]
