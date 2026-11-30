@@ -14,11 +14,74 @@ use crate::heap::ManagedHeap;
 use crate::hierarchy::ClassHierarchy;
 use crate::exceptions::{TryBlock, ThrownException, RuntimeStackTrace};
 use crate::sync::MonitorTable;
-use crate::jni::JniNativeRegistry;
+use crate::jni::{JniEnv, JniNativeRegistry};
 use stride_dex_inspector::classes::{ClassInventory, FieldReference, MethodReference};
 use crate::diagnostics::{DiagnosticSeverity, RuntimeDiagnostics};
 
 #[derive(Debug, Clone, PartialEq)]
+
+/// Lightweight bridge for AppCompatActivity-based games whose actual UI is
+/// supplied by Stride's Activity/View/Canvas host. It deliberately bypasses
+/// AppCompat's decor/fragment/lifecycle delegate machinery, while preserving
+/// the app-owned lifecycle callbacks and routing content installation and
+/// resource access to the real Android compatibility bridges.
+fn dispatch_appcompat_activity_shim(
+    heap: &mut ManagedHeap,
+    jni: &JniNativeRegistry,
+    owner: &str,
+    name: &str,
+    prototype: &str,
+    args: &[Value],
+) -> Result<Option<Option<Value>>, String> {
+    let compat_owner = matches!(
+        owner,
+        "Landroidx/appcompat/app/AppCompatActivity;"
+            | "Landroidx/fragment/app/FragmentActivity;"
+            | "Landroidx/activity/ComponentActivity;"
+            | "Landroidx/core/app/ComponentActivity;"
+    );
+    if !compat_owner { return Ok(None); }
+
+    let no_op = match (owner, name, prototype) {
+        ("Landroidx/appcompat/app/AppCompatActivity;", "<init>", "()V") => true,
+        (_, "onCreate", "(Landroid/os/Bundle;)V") => true,
+        (_, "onStart", "()V") => true,
+        (_, "onResume", "()V") => true,
+        (_, "onPause", "()V") => true,
+        (_, "onStop", "()V") => true,
+        (_, "onDestroy", "()V") => true,
+        (_, "onSaveInstanceState", "(Landroid/os/Bundle;)V") => true,
+        (_, "onPostCreate", "(Landroid/os/Bundle;)V") => true,
+        (_, "onPostResume", "()V") => true,
+        _ => false,
+    };
+    if no_op { return Ok(Some(None)); }
+    if name == "onKeyDown" && prototype == "(ILandroid/view/KeyEvent;)Z" {
+        return Ok(Some(Some(Value::Int(0))));
+    }
+
+    let bridge = match (name, prototype) {
+        ("getResources", "()Landroid/content/res/Resources;") =>
+            Some(("Landroid/content/Context;", name, prototype)),
+        ("setContentView", "(Landroid/view/View;)V")
+        | ("setContentView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") =>
+            Some(("Landroid/app/Activity;", name, prototype)),
+        ("findViewById", "(I)Landroid/view/View;") =>
+            Some(("Landroid/app/Activity;", name, prototype)),
+        _ => None,
+    };
+    let Some((bridge_class, bridge_name, bridge_proto)) = bridge else {
+        return Ok(None);
+    };
+    let handler = jni.find(bridge_class, bridge_name, bridge_proto).cloned()
+        .ok_or_else(|| format!(
+            "AppCompatActivity compatibility bridge missing: {}->{}{}",
+            bridge_class, bridge_name, bridge_proto
+        ))?;
+    let result = handler(&mut JniEnv::new(heap), args)?;
+    Ok(Some(result))
+}
+
 pub enum ExecutionStopReason {
     ReturnedVoid,
     ReturnedValue(Value),
@@ -1498,6 +1561,16 @@ impl<'a> ArtVm<'a> {
                         }
                     }
                     let target_method = dispatched_method_id.and_then(|id| self.methods.get(&id));
+                    let resolved_owner = target_method
+                        .map(|method| method.class_descriptor.as_str())
+                        .unwrap_or(target_class);
+                    if let Some(result) = dispatch_appcompat_activity_shim(
+                        self.heap, self.jni, resolved_owner, target_name, target_proto, &args,
+                    )? {
+                        pending_result = result;
+                        pc += 3;
+                        continue;
+                    }
 
                     // Framework and native references are dispatched by their complete
                     // DEX signature even when no app-defined MethodCode exists.
