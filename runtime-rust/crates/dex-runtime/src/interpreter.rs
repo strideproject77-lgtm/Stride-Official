@@ -4756,7 +4756,7 @@ mod tests {
                 // v0 is the builder receiver; v1/v2 contain the incoming long.
                 // Invoke constructor, append(long), then toString.
                 code_units: vec![
-                    0x106e, 0x0000, 0x0000,
+                    0x1070, 0x0000, 0x0000,
                     0x306e, 0x0001, 0x0021,
                     0x000c,
                     0x106e, 0x0002, 0x0000,
@@ -4764,7 +4764,7 @@ mod tests {
                     0x0011,
                 ],
                 registers_size: 3,
-                ins_size: 2,
+                ins_size: 3,
                 try_blocks: vec![],
             },
         )]);
