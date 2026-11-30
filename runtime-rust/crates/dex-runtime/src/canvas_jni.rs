@@ -369,6 +369,16 @@ pub(crate) fn record_bitmap_draw_bounds(
     ])
 }
 
+pub(crate) fn record_resource_draw(
+    env: &mut JniEnv<'_>, canvas: u32, resource_id: u32,
+    left: i32, top: i32, right: i32, bottom: i32, alpha: i32,
+) -> Result<(), String> {
+    append(env, canvas, 13, &[
+        Value::Int(resource_id as i32), Value::Int(left), Value::Int(top),
+        Value::Int(right), Value::Int(bottom), Value::Int(alpha.clamp(0, 255)),
+    ])
+}
+
 pub(crate) fn register_core_canvas_methods(registry: &mut JniNativeRegistry) {
     register(registry);
 
