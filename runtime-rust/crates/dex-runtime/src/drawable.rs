@@ -52,7 +52,7 @@ fn register(jni: &mut JniNativeRegistry) {
             let bottom = env.get_object_field(drawable, "mStrideBottom")?.as_int();
             let alpha = env.get_object_field(drawable, "mStrideAlpha")?.as_int().clamp(0, 255);
             if let Some(bitmap) = env.get_object_field(drawable, "mStrideBitmap")
-                .ok().and_then(Value::as_object) {
+                .ok().and_then(|value| value.as_object()) {
                 let width = env.get_object_field(bitmap, "mStrideWidth")?.as_int();
                 let height = env.get_object_field(bitmap, "mStrideHeight")?.as_int();
                 let right = if right > left { right } else { left.saturating_add(width) };
