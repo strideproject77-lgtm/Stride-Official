@@ -2241,6 +2241,11 @@ impl JniNativeRegistry {
         self.register("Landroid/util/Log;", "e", "(Ljava/lang/String;Ljava/lang/String;)I", log_fn);
         self.register("Landroid/util/Log;", "w", "(Ljava/lang/String;Ljava/lang/String;)I", log_fn);
         self.register("Landroid/util/Log;", "v", "(Ljava/lang/String;Ljava/lang/String;)I", log_fn);
+        self.register("Landroid/util/Log;", "i", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I", log_fn);
+        self.register("Landroid/util/Log;", "d", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I", log_fn);
+        self.register("Landroid/util/Log;", "e", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I", log_fn);
+        self.register("Landroid/util/Log;", "w", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I", log_fn);
+        self.register("Landroid/util/Log;", "v", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I", log_fn);
 
         // java.lang.StringBuilder bridges used by ordinary DEX-generated input handlers.
         // Keep builder contents on the guest object so constructor/append/toString calls
