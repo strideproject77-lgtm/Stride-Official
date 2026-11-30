@@ -3420,6 +3420,74 @@ mod tests {
         );
     }
     #[test]
+    fn list_interface_add_iterator_and_next_support_2048_game_logic() {
+        let mut heap = ManagedHeap::default();
+        let list = heap.allocate_instance("Ljava/util/ArrayList;").unwrap();
+        heap.set_instance_field(list, "__stride_arraylist_size", Value::Int(0)).unwrap();
+        let first = heap.allocate_instance("Ltest/TileA;").unwrap();
+        let second = heap.allocate_instance("Ltest/TileB;").unwrap();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let methods = HashMap::from([
+            (1u32, MethodCode {
+                class_descriptor: "Ltest/ListCaller;".into(),
+                name: "add".into(),
+                prototype: "(Ljava/util/List;Ljava/lang/Object;)V".into(),
+                // invoke-interface {v0, v1}, List.add(Object); return-void.
+                code_units: vec![0x2072, 0x0000, 0x0010, 0x000e],
+                registers_size: 2, ins_size: 2, try_blocks: vec![],
+            }),
+            (2u32, MethodCode {
+                class_descriptor: "Ltest/ListCaller;".into(),
+                name: "iterator".into(),
+                prototype: "(Ljava/util/List;)Ljava/util/Iterator;".into(),
+                // invoke-interface {v0}, List.iterator; move-result-object v0; return-object v0.
+                code_units: vec![0x1072, 0x0001, 0x0000, 0x000c, 0x0011],
+                registers_size: 1, ins_size: 1, try_blocks: vec![],
+            }),
+            (3u32, MethodCode {
+                class_descriptor: "Ltest/ListCaller;".into(),
+                name: "hasNext".into(),
+                prototype: "(Ljava/util/Iterator;)Z".into(),
+                code_units: vec![0x1072, 0x0002, 0x0000, 0x000a, 0x000f],
+                registers_size: 1, ins_size: 1, try_blocks: vec![],
+            }),
+            (4u32, MethodCode {
+                class_descriptor: "Ltest/ListCaller;".into(),
+                name: "next".into(),
+                prototype: "(Ljava/util/Iterator;)Ljava/lang/Object;".into(),
+                code_units: vec![0x1072, 0x0003, 0x0000, 0x000c, 0x0011],
+                registers_size: 1, ins_size: 1, try_blocks: vec![],
+            }),
+        ]);
+        let references = vec![
+            MethodReference { method_index: 0, class_descriptor: "Ljava/util/List;".into(), name: "add".into(), prototype: "(Ljava/lang/Object;)Z".into() },
+            MethodReference { method_index: 1, class_descriptor: "Ljava/util/List;".into(), name: "iterator".into(), prototype: "()Ljava/util/Iterator;".into() },
+            MethodReference { method_index: 2, class_descriptor: "Ljava/util/Iterator;".into(), name: "hasNext".into(), prototype: "()Z".into() },
+            MethodReference { method_index: 3, class_descriptor: "Ljava/util/Iterator;".into(), name: "next".into(), prototype: "()Ljava/lang/Object;".into() },
+        ];
+        let lookup = HashMap::new();
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        vm.attach_method_resolver(&references, &lookup);
+        vm.execute_method(1, &[Value::Object(list), Value::Object(first)], 16).unwrap();
+        vm.execute_method(1, &[Value::Object(list), Value::Object(second)], 16).unwrap();
+        let iterator_report = vm.execute_method(2, &[Value::Object(list)], 16).unwrap();
+        let iterator = match iterator_report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(id)) => id,
+            other => panic!("Expected List.iterator object, got {:?}", other),
+        };
+        assert_eq!(vm.execute_method(3, &[Value::Object(iterator)], 16).unwrap().stop_reason,
+            ExecutionStopReason::ReturnedValue(Value::Int(1)));
+        assert_eq!(vm.execute_method(4, &[Value::Object(iterator)], 16).unwrap().stop_reason,
+            ExecutionStopReason::ReturnedValue(Value::Object(first)));
+        assert_eq!(vm.execute_method(4, &[Value::Object(iterator)], 16).unwrap().stop_reason,
+            ExecutionStopReason::ReturnedValue(Value::Object(second)));
+        assert_eq!(vm.execute_method(3, &[Value::Object(iterator)], 16).unwrap().stop_reason,
+            ExecutionStopReason::ReturnedValue(Value::Int(0)));
+    }
+
+    #[test]
     fn collections_reverse_reorders_managed_arraylist_for_game_traversal() {
         let mut heap = ManagedHeap::default();
         let list = heap.allocate_instance("Ljava/util/ArrayList;").unwrap();
