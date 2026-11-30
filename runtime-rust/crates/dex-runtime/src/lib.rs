@@ -8,6 +8,7 @@
 pub mod types;
 pub mod heap;
 pub mod hierarchy;
+pub mod linkage_access;
 pub mod sync;
 pub mod exceptions;
 pub mod jni;

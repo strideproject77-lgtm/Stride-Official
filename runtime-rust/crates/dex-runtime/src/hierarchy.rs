@@ -66,6 +66,13 @@ impl RuntimeClass {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HierarchyError {
+    CircularSuperclass(Vec<String>),
+    CircularInterface(Vec<String>),
+    InvalidSelfInheritance(String),
+}
+
 /// Manages class inheritance hierarchies, resolving method overrides and interfaces.
 #[derive(Debug, Default, Clone)]
 pub struct ClassHierarchy {
@@ -95,30 +102,51 @@ impl ClassHierarchy {
         self.classes.len()
     }
 
-    /// Check if `sub_type` can be assigned to `super_type` (e.g. `super_type.isAssignableFrom(sub_type)`).
+    /// Cycle-safe Java reference assignability, including JVM array covariance.
     pub fn is_assignable_from(&self, target_type: &str, source_type: &str) -> bool {
-        if target_type == source_type || target_type == "Ljava/lang/Object;" {
+        if target_type == source_type {
+            return true;
+        }
+        if source_type.starts_with('[') && !target_type.starts_with('[') {
+            return matches!(
+                target_type,
+                "Ljava/lang/Object;" | "Ljava/lang/Cloneable;" | "Ljava/io/Serializable;"
+            );
+        }
+        if target_type.starts_with('[') {
+            if !source_type.starts_with('[') {
+                return false;
+            }
+            let target_component = &target_type[1..];
+            let source_component = &source_type[1..];
+            let primitive = |value: &str| {
+                matches!(value, "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D")
+            };
+            if primitive(target_component) || primitive(source_component) {
+                return target_component == source_component;
+            }
+            return self.is_assignable_from(target_component, source_component);
+        }
+        if target_type == "Ljava/lang/Object;" {
             return true;
         }
 
-        let mut current = source_type.to_owned();
-        while let Some(class) = self.classes.get(&current) {
-            // Check direct match
-            if class.descriptor == target_type {
+        let mut pending = vec![source_type.to_owned()];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(current) = pending.pop() {
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            if current == target_type {
                 return true;
             }
-            // Check interfaces implemented
-            for iface in &class.interface_descriptors {
-                if self.is_assignable_from(target_type, iface) {
-                    return true;
-                }
+            let Some(class) = self.classes.get(&current) else {
+                continue;
+            };
+            if let Some(parent) = &class.superclass_descriptor {
+                pending.push(parent.clone());
             }
-            // Move up superclass chain
-            if let Some(super_desc) = &class.superclass_descriptor {
-                current = super_desc.clone();
-            } else {
-                break;
-            }
+            pending.extend(class.interface_descriptors.iter().cloned());
         }
         false
     }
@@ -136,20 +164,26 @@ impl ClassHierarchy {
         let key = (name.to_owned(), prototype.to_owned());
         let mut current = receiver_class.to_owned();
         let mut pending_interfaces = Vec::new();
+        let mut visited_classes = std::collections::HashSet::new();
 
-        // A class declaration (including an abstract override) wins over any
-        // interface default. Static and private methods are not virtual targets.
-        while let Some(class) = self.classes.get(&current) {
+        // A malformed superclass cycle must never trap dispatch in a loop.
+        // Class declarations (including abstract overrides) precede interface defaults.
+        loop {
+            if !visited_classes.insert(current.clone()) {
+                break;
+            }
+            let Some(class) = self.classes.get(&current) else {
+                break;
+            };
             if let Some(method) = class.methods.get(&key) {
                 if !method.is_direct && method.access_flags & (0x0008 | 0x0002) == 0 {
                     return Some((class, method));
                 }
             }
             pending_interfaces.extend(class.interface_descriptors.iter().cloned());
-            if let Some(super_desc) = &class.superclass_descriptor {
-                current = super_desc.clone();
-            } else {
-                break;
+            match &class.superclass_descriptor {
+                Some(super_desc) => current = super_desc.clone(),
+                None => break,
             }
         }
 
@@ -221,6 +255,108 @@ impl ClassHierarchy {
             }
         }
         None
+    }
+
+    /// Resolves a field by its complete DEX identity. Interface paths are
+    /// searched before superclass paths, with every node visited at most once.
+    pub fn resolve_field_typed(
+        &self,
+        class_descriptor: &str,
+        field_name: &str,
+        field_type: &str,
+    ) -> Option<(&RuntimeClass, &FieldDefinition)> {
+        let mut pending = vec![class_descriptor.to_owned()];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(current) = pending.pop() {
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            let Some(class) = self.classes.get(&current) else {
+                continue;
+            };
+            if let Some(field) = class.fields.values().find(|field| {
+                field.name == field_name && field.field_type == field_type
+            }) {
+                return Some((class, field));
+            }
+            // Stack is LIFO: push superclass first so direct/transitive
+            // superinterfaces are examined before the superclass path.
+            if let Some(parent) = &class.superclass_descriptor {
+                pending.push(parent.clone());
+            }
+            pending.extend(class.interface_descriptors.iter().rev().cloned());
+        }
+        None
+    }
+
+    /// Validate known inheritance metadata. Unknown framework parents are valid
+    /// unresolved edges and are intentionally not rejected here.
+    pub fn validate_hierarchy(&self) -> Result<(), HierarchyError> {
+        use std::collections::{HashMap, HashSet};
+        for descriptor in self.classes.keys() {
+            let mut current = descriptor.clone();
+            let mut chain = Vec::new();
+            let mut visited = HashSet::new();
+            loop {
+                if !visited.insert(current.clone()) {
+                    chain.push(current);
+                    return Err(HierarchyError::CircularSuperclass(chain));
+                }
+                chain.push(current.clone());
+                let Some(class) = self.classes.get(&current) else {
+                    break;
+                };
+                if let Some(parent) = &class.superclass_descriptor {
+                    if parent == descriptor {
+                        return Err(HierarchyError::InvalidSelfInheritance(descriptor.clone()));
+                    }
+                    current = parent.clone();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Three-colour DFS detects back-edges anywhere in the interface graph,
+        // including cycles that do not lead back to the original root.
+        fn visit_interface(
+            node: &str,
+            classes: &HashMap<String, RuntimeClass>,
+            marks: &mut HashMap<String, u8>,
+            stack: &mut Vec<String>,
+        ) -> Result<(), HierarchyError> {
+            match marks.get(node).copied() {
+                Some(1) => {
+                    let start = stack.iter().position(|entry| entry == node).unwrap_or(0);
+                    let mut cycle = stack[start..].to_vec();
+                    cycle.push(node.to_owned());
+                    return Err(HierarchyError::CircularInterface(cycle));
+                }
+                Some(2) => return Ok(()),
+                _ => {}
+            }
+            marks.insert(node.to_owned(), 1);
+            stack.push(node.to_owned());
+            if let Some(class) = classes.get(node) {
+                for interface in &class.interface_descriptors {
+                    if classes.get(interface).is_some_and(RuntimeClass::is_interface) {
+                        visit_interface(interface, classes, marks, stack)?;
+                    }
+                }
+            }
+            stack.pop();
+            marks.insert(node.to_owned(), 2);
+            Ok(())
+        }
+
+        let mut marks = HashMap::new();
+        let mut stack = Vec::new();
+        for descriptor in self.classes.keys() {
+            if self.classes.get(descriptor).is_some_and(RuntimeClass::is_interface) {
+                visit_interface(descriptor, &self.classes, &mut marks, &mut stack)?;
+            }
+        }
+        Ok(())
     }
 
     fn bootstrap_standard_classes(&mut self) {
