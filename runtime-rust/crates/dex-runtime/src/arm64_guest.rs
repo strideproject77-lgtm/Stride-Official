@@ -904,6 +904,54 @@ where
             continue;
         }
 
+        // Unsigned-offset FP/SIMD LDR/STR (B/H/S/D/Q).
+        // V=1 selects the SIMD/FP register bank; opc=2/3 with size=0
+        // encodes the 128-bit Q transfer rather than a byte transfer.
+        if instruction & 0x3F00_0000 == 0x3D00_0000 {
+            let size_code = instruction >> 30;
+            let opc = (instruction >> 22) & 0x3;
+            let width = if size_code == 0 && opc >= 2 { 16usize } else { 1usize << size_code };
+            if opc >= 2 && width != 16 {
+                return Err(Arm64Error::UnsupportedInstruction(instruction));
+            }
+            let load = opc & 1 != 0;
+            let imm = ((instruction >> 10) & 0xFFF) as u64;
+            let offset = imm.checked_mul(width as u64).ok_or(Arm64Error::AddressOverflow)?;
+            let rn = (instruction >> 5) & 0x1F;
+            let rt = (instruction & 0x1F) as usize;
+            let base = read_reg(cpu, rn, true, true)?;
+            let address = base.checked_add(offset).ok_or(Arm64Error::AddressOverflow)?;
+            if load {
+                let low = match width {
+                    1 => memory.read_u8(address)? as u64,
+                    2 => memory.read_u16(address)? as u64,
+                    4 => memory.read_u32(address)? as u64,
+                    8 | 16 => memory.read_u64(address)?,
+                    _ => unreachable!(),
+                };
+                let high = if width == 16 {
+                    memory.read_u64(address.checked_add(8).ok_or(Arm64Error::AddressOverflow)?)? as u128
+                } else { 0 };
+                cpu.v[rt] = (high << 64) | low as u128;
+            } else {
+                let value = cpu.v[rt];
+                match width {
+                    1 => memory.write_u8(address, value as u8)?,
+                    2 => memory.write_u16(address, value as u16)?,
+                    4 => memory.write_u32(address, value as u32)?,
+                    8 | 16 => memory.write_u64(address, value as u64)?,
+                    _ => unreachable!(),
+                }
+                if width == 16 {
+                    memory.write_u64(
+                        address.checked_add(8).ok_or(Arm64Error::AddressOverflow)?,
+                        (value >> 64) as u64,
+                    )?;
+                }
+            }
+            continue;
+        }
+
         // Unsigned-offset LDR/STR (integer, 32/64-bit).
         if instruction & 0x3B00_0000 == 0x3900_0000 && instruction & 0x0400_0000 == 0 {
             let size_code = instruction >> 30;
@@ -952,8 +1000,11 @@ where
         // AArch64 exclusive loads/stores used by compiler-generated atomics.
         // Acquire/release variants share the same single-interpreter ordering
         // here; cross-guest-thread reservation arbitration remains a scheduler task.
-        let exclusive_class = instruction & 0x3F20_7C00;
-        if exclusive_class == 0x085F_7C00 {
+        // Include bit 22 in the class mask: it distinguishes exclusive loads
+        // (LDXR/LDAXR) from exclusive stores (STXR/STLXR). The previous mask
+        // discarded that bit and compared the load against an impossible value.
+        let exclusive_class = instruction & 0x3F60_7C00;
+        if exclusive_class == 0x0840_7C00 {
             let size_code = instruction >> 30;
             let width = 1usize << size_code;
             let rn = (instruction >> 5) & 0x1F;
