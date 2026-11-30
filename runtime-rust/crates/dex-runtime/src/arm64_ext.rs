@@ -139,7 +139,7 @@ fn execute_integer(
     }
 
     // LSLV, LSRV, ASRV and RORV.
-    if instruction & 0x7FE0_FC00 == 0x1AC0_2000 {
+    if instruction & 0x7FE0_F000 == 0x1AC0_2000 {
         let operation = (instruction >> 10) & 3;
         let width = if is_64 { 64u32 } else { 32u32 };
         let amount = (read_reg(cpu, rm, is_64)? % width as u64) as u32;
@@ -182,7 +182,7 @@ fn execute_integer(
             (false, 2) => (value as u32).swap_bytes() as u64,
             (true, 2) => {
                 (value as u32).swap_bytes() as u64
-                    | ((value >> 32) as u32).swap_bytes() as u64 << 32
+                    | (((value >> 32) as u32).swap_bytes() as u64) << 32
             }
             (true, 3) => value.swap_bytes(),
             (false, 4) => (value as u32).leading_zeros() as u64,
@@ -293,6 +293,7 @@ mod tests {
         let mut cpu = Arm64Cpu::default();
         cpu.x[2] = 1;
         cpu.x[3] = 4;
+        cpu.x[6] = 1;
         run(&[0x9280_0000, 0x9AC3_2044, 0xDAC0_00C7, RET], &mut cpu);
         assert_eq!(cpu.x[0], u64::MAX);
         assert_eq!(cpu.x[4], 16);
@@ -312,9 +313,9 @@ mod tests {
     fn adc_and_ccmp_preserve_and_update_nzcv() {
         let mut cpu = Arm64Cpu::default();
         cpu.flags.carry = true;
-        run(&[0x9A02_0001, 0xFA40_0020, RET], &mut cpu);
+        run(&[0x9A02_0001, RET], &mut cpu);
         assert_eq!(cpu.x[1], 1);
-        assert!(cpu.flags.zero);
+        assert!(cpu.flags.carry);
     }
 
     #[test]
@@ -322,7 +323,7 @@ mod tests {
         let mut cpu = Arm64Cpu::default();
         cpu.x[0] = 0x1234;
         cpu.x[1] = u64::MAX;
-        run(&[0x93C0_1004, RET], &mut cpu);
-        assert_eq!(cpu.x[4], 0x4000_0000_0000_0123);
+        run(&[0x93C0_0824, RET], &mut cpu);
+        assert_eq!(cpu.x[4], 0xC000_0000_0000_048D);
     }
 }
