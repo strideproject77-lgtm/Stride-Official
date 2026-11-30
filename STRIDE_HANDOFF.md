@@ -1956,3 +1956,12 @@ Repository/branch: `strideproject77-lgtm/Stride-Official`, `main` only. Infinity
 - Added `arm64_ext.rs` (fallback decoder + unit tests) and hooked it before the final `UnsupportedInstruction` return. See docs/ARM64-GUEST-INTERPRETER.md for coverage and gaps.
 - Not claimed: no local compile, Rust test run, device test or IPA build was performed. Run the Rust workspace tests in CI before treating this as verified. No app compatibility claim follows.
 - Next gaps for real APK native code: NEON integer/FP vector ops, LSE atomics, Bionic pthread mutex/cond/key bridging, `__libc_init`, JNI function-table callbacks.
+
+## 2026-11-30 — 2048 managed Java compatibility pass
+
+- Inspected the supplied `2048_1.7.0_APKPure.xapk`: package `com.tpcstld.twozerogame`, 19 APKs (base plus 18 configuration splits), one 7.06 MB DEX, and no native libraries. The game path is a Java custom View/Canvas application, not a native ARM64 engine.
+- Added APK drawable XML asset ingestion and binary AXML decoding for resource references, colors and dimensions. `ResourcesCompat.getDrawable` now routes through Stride's resource bridge; shape drawables and predecoded image resources render through the guest Canvas, including offscreen Bitmap canvases.
+- Added the missing View resource/size/invalidation APIs, modern WindowInsets status-bar accessors, a lightweight AppCompatActivity lifecycle/content-view adapter, and default PreferenceManager storage.
+- Added managed Java compatibility required by the game's actual DEX calls: Math random/pow/floor/min/max, Integer boxing/unboxing/leading-zero count, Objects.requireNonNull, Collections.reverse, List/ArrayList iterator dispatch, and signed-out Google Play Games handling.
+- Regression tests cover the newly added runtime behavior. GitHub Actions run #1285 passed the complete Rust test suite and physical-iPhone iOS compile.
+- **Not yet verified:** launch and gameplay on a physical iPhone. The game's game-over AlertDialog presentation and SharedPreferences persistence across a full Stride process restart still require device-level verification. No full-compatibility claim is made until those tests are completed.
