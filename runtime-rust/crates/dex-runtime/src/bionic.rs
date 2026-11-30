@@ -594,7 +594,11 @@ impl BionicEnvironment {
                     let leading = text.len() - trimmed.len();
                     let mut parsed = None;
                     let mut consumed = 0usize;
-                    for end in (1..=trimmed.len()).rev() {
+                    let mut boundaries: Vec<usize> = trimmed.char_indices()
+                        .map(|(index, character)| index + character.len_utf8())
+                        .collect();
+                    boundaries.sort_unstable_by(|left, right| right.cmp(left));
+                    for end in boundaries {
                         if let Ok(value) = trimmed[..end].parse::<f64>() {
                             parsed = Some(value);
                             consumed = end;
