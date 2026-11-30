@@ -997,3 +997,165 @@ mod tests {
         assert_eq!(cpu.x[4], 0xAABB);
         assert_eq!(cpu.x[3], DATA + 0x80);
     }
+    #[test]
+    fn acquire_release_loads_and_stores() {
+        let code = [0x88DF_FC20, 0x889F_FC22, RET]; // LDAR W0,[X1]; STLR W2,[X1]
+        let mut memory = machine(&code);
+        memory.write_u32(DATA, 7).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[1] = DATA;
+        cpu.x[2] = 9;
+        run(&mut cpu, &mut memory);
+        assert_eq!(cpu.x[0], 7);
+        assert_eq!(memory.read_u32(DATA).unwrap(), 9);
+    }
+
+    /// Regression: LDXR/LDAXR/LDAR used to decode as STXR, so every
+    /// compiler-generated atomic loop spun until the instruction budget ended.
+    #[test]
+    fn exclusive_increment_loop_completes() {
+        let code = [
+            0xC85F_7C22, // loop: LDXR X2,[X1]
+            0x9100_0442, //       ADD  X2,X2,#1
+            0xC803_7C22, //       STXR W3,X2,[X1]
+            0x35FF_FFA3, //       CBNZ W3,loop
+            RET,
+        ];
+        let mut memory = machine(&code);
+        memory.write_u64(DATA, 41).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[1] = DATA;
+        run(&mut cpu, &mut memory);
+        assert_eq!(memory.read_u64(DATA).unwrap(), 42);
+        assert_eq!(cpu.x[3], 0);
+    }
+
+    /// Regression: the FP/SIMD unsigned-offset decoder had an impossible mask,
+    /// a wrong Q store/load direction and an accidental 2 KiB offset cap.
+    #[test]
+    fn fp_unsigned_offset_loads_and_stores() {
+        let code = [
+            0x3D80_0420, // STR Q0,[X1,#16]
+            0x3DC0_0421, // LDR Q1,[X1,#16]
+            0xFD40_0422, // LDR D2,[X1,#8]
+            0x3D60_0023, // LDR B3,[X1,#2048]
+            RET,
+        ];
+        let mut memory = machine(&code);
+        memory.write_u64(DATA + 8, 0xCAFE).unwrap();
+        memory.write_u8(DATA + 2048, 0x7F).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[1] = DATA;
+        let quad = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00u128;
+        cpu.v[0] = quad;
+        run(&mut cpu, &mut memory);
+        assert_eq!(cpu.v[1], quad);
+        assert_eq!(cpu.v[2], 0xCAFE);
+        assert_eq!(cpu.v[3], 0x7F);
+    }
+
+    #[test]
+    fn fp_pair_save_and_restore() {
+        // STP D8,D9,[SP,#-32]!  then  LDP D10,D11,[SP],#32
+        let code = [fppair(1, 0, 3, 8, 9, 31, -4), fppair(1, 1, 1, 10, 11, 31, 4), RET];
+        let mut memory = machine(&code);
+        let mut cpu = Arm64Cpu::default();
+        cpu.sp = DATA + 0x100;
+        cpu.v[8] = 11;
+        cpu.v[9] = 22;
+        run(&mut cpu, &mut memory);
+        assert_eq!((cpu.v[10], cpu.v[11]), (11, 22));
+        assert_eq!(cpu.sp, DATA + 0x100);
+    }
+
+    #[test]
+    fn scalar_float_arithmetic() {
+        let code = [
+            0x1E22_2820, // FADD S0,S1,S2
+            0x1E65_0883, // FMUL D3,D4,D5
+            0x1E2E_1006, // FMOV S6,#1.0
+            0x1E61_C0E7, // FSQRT D7,D7
+            RET,
+        ];
+        let mut memory = machine(&code);
+        let mut cpu = Arm64Cpu::default();
+        cpu.v[1] = s(1.5);
+        cpu.v[2] = s(2.25);
+        cpu.v[4] = d(3.0);
+        cpu.v[5] = d(0.5);
+        cpu.v[7] = d(16.0);
+        run(&mut cpu, &mut memory);
+        assert_eq!(f32::from_bits(cpu.v[0] as u32), 3.75);
+        assert_eq!(f64::from_bits(cpu.v[3] as u64), 1.5);
+        assert_eq!(f32::from_bits(cpu.v[6] as u32), 1.0);
+        assert_eq!(f64::from_bits(cpu.v[7] as u64), 4.0);
+    }
+
+    #[test]
+    fn fused_multiply_add_and_int_to_float() {
+        let code = [
+            0x1F42_0C28, // FMADD D8,D1,D2,D3  = D3 + D1*D2
+            0x9E62_002A, // SCVTF D10,X1
+            RET,
+        ];
+        let mut memory = machine(&code);
+        let mut cpu = Arm64Cpu::default();
+        cpu.v[1] = d(2.0);
+        cpu.v[2] = d(3.0);
+        cpu.v[3] = d(1.0);
+        cpu.x[1] = (-3i64) as u64;
+        run(&mut cpu, &mut memory);
+        assert_eq!(f64::from_bits(cpu.v[8] as u64), 7.0);
+        assert_eq!(f64::from_bits(cpu.v[10] as u64), -3.0);
+    }
+
+    #[test]
+    fn fcvtzs_truncates_saturates_and_nan_is_zero() {
+        let code = [0x1E38_0020, RET]; // FCVTZS W0,S1
+        for (input, expected) in [(-2.7f32, -2i32), (f32::NAN, 0), (3.0e10, i32::MAX)] {
+            let mut memory = machine(&code);
+            let mut cpu = Arm64Cpu::default();
+            cpu.v[1] = s(input);
+            run(&mut cpu, &mut memory);
+            assert_eq!(cpu.x[0] as u32 as i32, expected);
+        }
+    }
+
+    #[test]
+    fn fcmp_sets_nzcv_for_less_equal_greater_and_unordered() {
+        let code = [0x1E21_2000, RET]; // FCMP S0,S1
+        for (a, b, n, z, c, v) in [
+            (1.0f32, 2.0f32, true, false, false, false),
+            (2.0, 2.0, false, true, true, false),
+            (3.0, 2.0, false, false, true, false),
+            (f32::NAN, 2.0, false, false, true, true),
+        ] {
+            let mut memory = machine(&code);
+            let mut cpu = Arm64Cpu::default();
+            cpu.v[0] = s(a);
+            cpu.v[1] = s(b);
+            run(&mut cpu, &mut memory);
+            assert_eq!(
+                (cpu.flags.negative, cpu.flags.zero, cpu.flags.carry, cpu.flags.overflow),
+                (n, z, c, v)
+            );
+        }
+    }
+
+    #[test]
+    fn fmov_immediate_expands_common_constants() {
+        assert_eq!(f32::from_bits(expand_fp_imm8(0x70, false) as u32), 1.0);
+        assert_eq!(f64::from_bits(expand_fp_imm8(0x70, true)), 1.0);
+        assert_eq!(f32::from_bits(expand_fp_imm8(0x00, false) as u32), 2.0);
+        assert_eq!(f32::from_bits(expand_fp_imm8(0xF0, false) as u32), -1.0);
+        assert_eq!(f64::from_bits(expand_fp_imm8(0x60, true)), 0.5);
+    }
+
+    #[test]
+    fn ties_to_even_rounding() {
+        assert_eq!(round_ties_even_f64(2.5), 2.0);
+        assert_eq!(round_ties_even_f64(3.5), 4.0);
+        assert_eq!(round_ties_even_f64(-2.5), -2.0);
+        assert_eq!(round_ties_even_f64(2.4), 2.0);
+    }
+}
