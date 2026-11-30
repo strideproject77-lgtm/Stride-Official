@@ -165,7 +165,18 @@ impl InputQueue {
     }
 
     pub fn enqueue_motion(&self, event: MotionEvent) {
+        const MAX_PENDING_MOTION_EVENTS: usize = 256;
         if let Ok(mut q) = self.motion_events.lock() {
+            if event.action == ACTION_MOVE {
+                if let Some(last) = q.back_mut() {
+                    if last.action == ACTION_MOVE { *last = event; return; }
+                }
+            }
+            if q.len() >= MAX_PENDING_MOTION_EVENTS {
+                if let Some(index) = q.iter().position(|queued| queued.action == ACTION_MOVE) {
+                    q.remove(index);
+                } else if event.action == ACTION_MOVE { return; }
+            }
             q.push_back(event);
         }
     }
@@ -282,5 +293,26 @@ mod tests {
         audio.stop();
         assert_eq!(audio.state, AudioTrackState::Stopped);
         assert!(audio.buffer.is_empty());
+    }
+
+    #[test]
+    fn motion_queue_coalesces_only_adjacent_move_events_and_preserves_edges() {
+        let queue = InputQueue::new();
+        let event = |action, x| MotionEvent {
+            action,
+            event_time_ms: 0,
+            host_enqueued_at: Instant::now(),
+            pointers: vec![PointerCoords { id: 0, x, y: 12.0, pressure: 1.0 }],
+        };
+        queue.enqueue_motion(event(ACTION_DOWN, 1.0));
+        queue.enqueue_motion(event(ACTION_MOVE, 2.0));
+        queue.enqueue_motion(event(ACTION_MOVE, 3.0));
+        queue.enqueue_motion(event(ACTION_UP, 4.0));
+        assert_eq!(queue.poll_motion().unwrap().action, ACTION_DOWN);
+        let move_event = queue.poll_motion().unwrap();
+        assert_eq!(move_event.action, ACTION_MOVE);
+        assert_eq!(move_event.pointers[0].x, 3.0);
+        assert_eq!(queue.poll_motion().unwrap().action, ACTION_UP);
+        assert!(queue.poll_motion().is_none());
     }
 }
