@@ -111,6 +111,22 @@ impl AppClassLoader {
             }
         };
 
+        // Audit the complete parsed inventory before staging any class or method.
+        if let Err(error) = stride_dex_inspector::inventory_audit::audit_inventory(&inventory) {
+            let detail = format!("DEX inventory audit failed: {:?}", error);
+            if let Some(diagnostics) = diagnostics {
+                diagnostics.record_detailed(
+                    DiagnosticSeverity::RuntimeError,
+                    "DexLoader",
+                    "DEX_INVENTORY_AUDIT_FAILED",
+                    "DEX metadata failed the inventory audit",
+                    Some(&detail),
+                    Some("Inspect class, method, field and type descriptors before retrying package loading"),
+                );
+            }
+            return Err(detail);
+        }
+
         // Reject duplicate class definitions before mutating the loader, avoiding partial overwrite.
         let mut seen_classes = HashSet::new();
         for class_def in &inventory.classes {
@@ -185,22 +201,36 @@ impl AppClassLoader {
                                 .collect();
                             let validation = validate_method_register_layout(
                                 item.registers_size, item.ins_size, m.access_flags, &m.prototype,
-                            ).map_err(|error| format!("register layout: {:?}", error))
-                            .and_then(|_| validate_register_operands(item.instructions, item.registers_size)
-                                .map_err(|error| format!("register operands: {:?}", error)))
-                            .and_then(|_| stride_dex_inspector::verifier::verify_method(
-                                &code_units,
-                                item.registers_size,
-                                item.ins_size,
-                                m.access_flags,
-                                &m.prototype,
-                                &handler_pcs,
-                            ).map_err(|error| format!("DEX method verification: {:?}", error)));
+                            )
+                            .map_err(|error| format!("register layout: {:?}", error))
+                            .and_then(|_| {
+                                validate_register_operands(item.instructions, item.registers_size)
+                                    .map_err(|error| format!("register operands: {:?}", error))
+                            })
+                            .and_then(|_| {
+                                stride_dex_inspector::verifier::verify_method(
+                                    &code_units,
+                                    item.registers_size,
+                                    item.ins_size,
+                                    m.access_flags,
+                                    &m.prototype,
+                                    &handler_pcs,
+                                )
+                                .map_err(|error| format!("DEX structural verification: {:?}", error))
+                            })
+                            .and_then(|_| {
+                                stride_dex_inspector::link_verifier::verify_method_links(
+                                    &code_units,
+                                    &inventory,
+                                )
+                                .map(|_| ())
+                                .map_err(|error| format!("DEX linkage verification: {:?}", error))
+                            });
                             if let Err(error) = validation {
                                 if let Some(diagnostics) = diagnostics {
                                     diagnostics.record_detailed(
-                                        DiagnosticSeverity::Warning, "DexLoader", "DEX_METHOD_REGISTER_LAYOUT_REJECTED",
-                                        "Method metadata was retained but its code has invalid register usage",
+                                        DiagnosticSeverity::Warning, "DexLoader", "DEX_METHOD_VERIFICATION_REJECTED",
+                                        "DEX method failed structural or linkage verification",
                                         Some(&format!(
                                             "{}->{}{} code_offset={} registers_size={} ins_size={} outs_size={} access_flags=0x{:04x} error={} {}",
                                             descriptor, m.name, m.prototype, m.code_offset,
