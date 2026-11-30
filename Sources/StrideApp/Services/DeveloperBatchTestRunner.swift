@@ -136,7 +136,7 @@ final class DeveloperBatchTestRunner: ObservableObject {
                     )
                 },
                 finishedCount: finishedCount,
-                overallLog: overallLog,
+                overallLog: overallLog
             )
             let data = try JSONEncoder().encode(snapshot)
             try data.write(to: latestSnapshotURL, options: .atomic)
