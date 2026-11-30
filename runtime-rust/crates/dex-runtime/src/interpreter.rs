@@ -1645,6 +1645,70 @@ impl<'a> ArtVm<'a> {
                     if native_handler.is_none() {
                         native_handler = self.jni.find_unique_framework_signature(target_name, target_proto).cloned();
                     }
+                    // Minimal managed java.lang.StringBuilder support. Keep the
+                    // mutable buffer on the guest object (not in host-global state),
+                    // so multiple builders and nested calls remain independent.
+                    if target_method.is_none()
+                        && target_class == "Ljava/lang/StringBuilder;"
+                    {
+                        match (target_name, target_proto) {
+                            ("<init>", "()V") => {
+                                if let Some(Value::Object(builder)) = args.first() {
+                                    if *builder != 0 {
+                                        let empty = self.heap.allocate_string("")
+                                            .map_err(|error| format!("StringBuilder allocation failed: {:?}", error))?;
+                                        self.heap.set_instance_field(*builder, "__stride_builder_value", Value::Object(empty))
+                                            .map_err(|error| format!("StringBuilder initialization failed: {:?}", error))?;
+                                    }
+                                }
+                                pending_result = None;
+                                pc += 3;
+                                continue;
+                            }
+                            ("append", "(J)Ljava/lang/StringBuilder;") => {
+                                let builder = args.first().and_then(Value::as_object)
+                                    .filter(|id| *id != 0)
+                                    .ok_or_else(|| format!("StringBuilder.append(long) receiver is null at PC {}", pc))?;
+                                let value = args.get(1).ok_or_else(|| format!(
+                                    "StringBuilder.append(long) missing wide argument at PC {}", pc
+                                ))?.as_long();
+                                let previous = match self.heap.get_instance_field(builder, "__stride_builder_value")
+                                    .map_err(|error| format!("StringBuilder buffer lookup failed: {:?}", error))? {
+                                    Value::Object(id) if id != 0 => self.heap.get_string(id)
+                                        .map_err(|error| format!("StringBuilder buffer is invalid: {:?}", error))?.to_owned(),
+                                    Value::Null | Value::Object(0) => String::new(),
+                                    other => return Err(format!("StringBuilder buffer has invalid value {:?} at PC {}", other, pc)),
+                                };
+                                let combined = format!("{}{}", previous, value);
+                                let string = self.heap.allocate_string(&combined)
+                                    .map_err(|error| format!("StringBuilder append allocation failed: {:?}", error))?;
+                                self.heap.set_instance_field(builder, "__stride_builder_value", Value::Object(string))
+                                    .map_err(|error| format!("StringBuilder buffer update failed: {:?}", error))?;
+                                pending_result = Some(Value::Object(builder));
+                                pc += 3;
+                                continue;
+                            }
+                            ("toString", "()Ljava/lang/String;") => {
+                                let builder = args.first().and_then(Value::as_object)
+                                    .filter(|id| *id != 0)
+                                    .ok_or_else(|| format!("StringBuilder.toString receiver is null at PC {}", pc))?;
+                                let value = match self.heap.get_instance_field(builder, "__stride_builder_value")
+                                    .map_err(|error| format!("StringBuilder buffer lookup failed: {:?}", error))? {
+                                    Value::Object(id) if id != 0 => self.heap.get_string(id)
+                                        .map_err(|error| format!("StringBuilder buffer is invalid: {:?}", error))?.to_owned(),
+                                    Value::Null | Value::Object(0) => String::new(),
+                                    other => return Err(format!("StringBuilder buffer has invalid value {:?} at PC {}", other, pc)),
+                                };
+                                let string = self.heap.allocate_string(&value)
+                                    .map_err(|error| format!("StringBuilder.toString allocation failed: {:?}", error))?;
+                                pending_result = Some(Value::Object(string));
+                                pc += 3;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+
                     // java.lang.String.valueOf(int) is a core Java library method,
                     // not an app DEX method. Keep the primitive conversion in the
                     // interpreter so callers such as custom View.onSizeChanged can
