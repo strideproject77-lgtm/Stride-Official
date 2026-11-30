@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Split a redacted aggregate CodeMagic log into GitHub-friendly chunks."""
+"""Split a redacted aggregate CodeMagic log into 5 MiB GitHub-friendly chunks."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ import hashlib
 import json
 from pathlib import Path
 
-DEFAULT_CHUNK_BYTES = 3 * 1024 * 1024
-MAX_CHUNK_BYTES = 4 * 1024 * 1024
+DEFAULT_CHUNK_BYTES = 5 * 1024 * 1024
+MAX_CHUNK_BYTES = 5 * 1024 * 1024
 
 
 def split_log(data: bytes, output_dir: Path, chunk_bytes: int = DEFAULT_CHUNK_BYTES) -> dict:
