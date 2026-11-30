@@ -1514,4 +1514,45 @@ mod tests {
         assert_eq!(cpu.x[0] as i64, -7);
         assert_eq!(cpu.x[3], 20);
     }
+    #[test]
+    fn ldxr_stxr_use_distinct_decode_classes_and_complete_reservation() {
+        let mut memory = GuestMemory::new(0x1000, 0x1000).unwrap();
+        memory.write_u32(0x1000, 0x885F_7C20).unwrap(); // LDXR W0, [X1]
+        memory.write_u32(0x1004, 0x5280_0543).unwrap(); // MOVZ W3, #42
+        memory.write_u32(0x1008, 0x8802_7C23).unwrap(); // STXR W2, W3, [X1]
+        memory.write_u32(0x100C, 0xD65F_03C0).unwrap(); // RET
+        memory.write_u32(0x1800, 7).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[1] = 0x1800;
+        let report = run_aarch64(&mut cpu, &mut memory, 0x1000, 16).unwrap();
+        assert_eq!(report.stop_reason, Arm64StopReason::Halted);
+        assert_eq!(cpu.x[0], 7);
+        assert_eq!(cpu.x[2], 0);
+        assert_eq!(memory.read_u32(0x1800).unwrap(), 42);
+        assert_eq!(cpu.exclusive_monitor, None);
+    }
+
+    #[test]
+    fn unsigned_offset_q_load_and_store_transfer_both_halves() {
+        let mut memory = GuestMemory::new(0x1000, 0x1000).unwrap();
+        memory.write_u32(0x1000, 0x3DC0_0420).unwrap(); // LDR Q0, [X1, #16]
+        memory.write_u32(0x1004, 0xD65F_03C0).unwrap();
+        memory.write_u64(0x1810, 0x0123_4567_89AB_CDEF).unwrap();
+        memory.write_u64(0x1818, 0xFEDC_BA98_7654_3210).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[1] = 0x1800;
+        run_aarch64(&mut cpu, &mut memory, 0x1000, 8).unwrap();
+        assert_eq!(cpu.v[0], ((0xFEDC_BA98_7654_3210u128) << 64) | 0x0123_4567_89AB_CDEFu128);
+
+        let mut store_memory = GuestMemory::new(0x1000, 0x1000).unwrap();
+        store_memory.write_u32(0x1000, 0x3D80_0420).unwrap(); // STR Q0, [X1, #16]
+        store_memory.write_u32(0x1004, 0xD65F_03C0).unwrap();
+        let mut store_cpu = Arm64Cpu::default();
+        store_cpu.x[1] = 0x1800;
+        store_cpu.v[0] = ((0xAABB_CCDD_EEFF_0011u128) << 64) | 0x2233_4455_6677_8899u128;
+        run_aarch64(&mut store_cpu, &mut store_memory, 0x1000, 8).unwrap();
+        assert_eq!(store_memory.read_u64(0x1810).unwrap(), 0x2233_4455_6677_8899);
+        assert_eq!(store_memory.read_u64(0x1818).unwrap(), 0xAABB_CCDD_EEFF_0011);
+    }
+
 }
