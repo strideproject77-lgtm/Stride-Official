@@ -2261,9 +2261,82 @@ impl AndroidRuntime {
         Ok(true)
     }
 
+    fn draw_resource_shape(
+        resources: &ResourceCatalog,
+        assets: &HashMap<String, Vec<u8>>,
+        resource_id: u32,
+        canvas: &mut Canvas<'_>,
+        left: i32, top: i32, right: i32, bottom: i32, alpha: i32,
+    ) -> Result<(), String> {
+        let path = resources.file(resource_id)
+            .ok_or_else(|| format!("Drawable resource 0x{resource_id:08x} has no file path"))?;
+        let bytes = assets.get(path)
+            .ok_or_else(|| format!("Drawable resource file {path} was not supplied by the APK archive"))?;
+        let root = stride_axml::parse_layout_tree(bytes)
+            .map_err(|error| format!("Drawable XML {path} could not be parsed: {error:?}"))?;
+        if root.name != "shape" {
+            return Err(format!("Drawable XML {path} uses unsupported root element {}", root.name));
+        }
+        let shape = root.attributes.get("shape").map(String::as_str).unwrap_or("rectangle");
+        let solid = root.children.iter().find(|node| node.name == "solid");
+        let color_text = solid.and_then(|node| node.attributes.get("color"))
+            .ok_or_else(|| format!("Shape drawable {path} has no solid color"))?;
+        let color = if let Some(reference) = color_text.strip_prefix("@0x") {
+            let id = u32::from_str_radix(reference, 16)
+                .map_err(|_| format!("Invalid color resource reference {color_text} in {path}"))?;
+            resources.color(id).ok_or_else(|| format!("Shape drawable {path} references missing color 0x{id:08x}"))?
+        } else if let Some(hex) = color_text.strip_prefix('#') {
+            u32::from_str_radix(hex, 16)
+                .map_err(|_| format!("Invalid inline shape color {color_text} in {path}"))?
+        } else if let Some(hex) = color_text.strip_prefix("0x") {
+            u32::from_str_radix(hex, 16)
+                .map_err(|_| format!("Invalid inline shape color {color_text} in {path}"))?
+        } else {
+            return Err(format!("Unsupported shape color value {color_text} in {path}"));
+        };
+        let source_alpha = (color >> 24) & 0xff;
+        let effective_alpha = source_alpha * (alpha.clamp(0, 255) as u32) / 255;
+        let mut paint = Paint::new();
+        paint.color = (color & 0x00ff_ffff) | (effective_alpha << 24);
+        let corners = root.children.iter().find(|node| node.name == "corners");
+        let radius_value = corners.and_then(|node| {
+            node.attributes.get("radius")
+                .or_else(|| node.attributes.get("topLeftRadius"))
+                .or_else(|| node.attributes.get("topRightRadius"))
+                .or_else(|| node.attributes.get("bottomLeftRadius"))
+                .or_else(|| node.attributes.get("bottomRightRadius"))
+        });
+        let radius = radius_value.map(|value| {
+            if let Some(raw) = value.strip_prefix("~0x") {
+                u32::from_str_radix(raw, 16).ok().map(|complex| {
+                    let mantissa = ((complex & 0xffff_ff00) as i32) >> 8;
+                    let radix = ((complex >> 4) & 0x3) as usize;
+                    let multipliers = [1.0 / 256.0, 1.0 / 32768.0, 1.0 / 8388608.0, 1.0 / 2147483648.0];
+                    (mantissa as f32 * multipliers[radix]).max(0.0)
+                }).unwrap_or(0.0)
+            } else {
+                value.trim_end_matches("dp").trim_end_matches("px").parse::<f32>().unwrap_or(0.0).max(0.0)
+            }
+        }).unwrap_or(0.0);
+        let bounds = RectF::new(left as f32, top as f32, right.max(left) as f32, bottom.max(top) as f32);
+        match shape {
+            "rectangle" if radius > 0.0 => canvas.draw_round_rect(bounds, radius, radius, &paint),
+            "rectangle" => canvas.draw_rect(bounds, &paint),
+            "oval" => canvas.draw_circle(
+                (bounds.left + bounds.right) * 0.5,
+                (bounds.top + bounds.bottom) * 0.5,
+                bounds.width().min(bounds.height()) * 0.5,
+                &paint,
+            ),
+            other => return Err(format!("Unsupported Android shape drawable type {other} in {path}")),
+        }
+        Ok(())
+    }
+
     fn replay_guest_canvas_commands(
         heap: &ManagedHeap,
         assets: &HashMap<String, Vec<u8>>,
+        resources: &ResourceCatalog,
         canvas_id: u32,
         surface: &mut Surface,
     ) -> Result<usize, String> {
@@ -2362,6 +2435,14 @@ impl AndroidRuntime {
                         alpha,
                     );
                 }
+                13 => {
+                    Self::draw_resource_shape(
+                        resources, assets, read("Arg0")?.as_int() as u32, &mut canvas,
+                        read("Arg1")?.as_int(), read("Arg2")?.as_int(),
+                        read("Arg3")?.as_int(), read("Arg4")?.as_int(),
+                        read("Arg5")?.as_int(),
+                    )?;
+                }
                 12 => {
                     let mut paint = Paint::new();
                     paint.color = color("Arg6")?;
@@ -2446,7 +2527,7 @@ impl AndroidRuntime {
             let mut surface = Surface::new(width as u32, height as u32);
             surface.pixels.copy_from_slice(&initial);
             let commands = Self::replay_guest_canvas_commands(
-                &self.heap, &self.environment.assets.assets, canvas_id, &mut surface,
+                &self.heap, &self.environment.assets.assets, &self.resources, canvas_id, &mut surface,
             )?;
             for (index, pixel) in surface.pixels.into_iter().enumerate() {
                 self.heap.set_array_element(pixels_id, index as i32, Value::Int(pixel as i32))
@@ -2572,7 +2653,7 @@ impl AndroidRuntime {
             self.flush_guest_bitmap_canvases()?;
             let command_count = crate::canvas_jni::recorded_command_count(&self.heap, canvas_id)?;
             Self::replay_guest_canvas_commands(
-                &self.heap, &self.environment.assets.assets, canvas_id, &mut self.surface,
+                &self.heap, &self.environment.assets.assets, &self.resources, canvas_id, &mut self.surface,
             )?;
             self.heap.set_instance_field(canvas_id, "mStrideCommandCount", Value::Int(0))
                 .map_err(|error| format!("Guest Canvas queue reset failed: {:?}", error))?;
