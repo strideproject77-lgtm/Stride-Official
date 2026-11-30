@@ -327,12 +327,18 @@ struct APKArchiveInspector: Sendable {
             "ic_launcher_background", "app_icon", "launcher_icon", "icon",
             "appicon", "game_icon", "gameicon", "application_icon", "logo"
         ]
-        return knownNames.contains(name)
+        let isNamedIcon = knownNames.contains(name)
             || name.hasPrefix("ic_launcher_")
             || name.contains("launcher")
             || name.hasSuffix("_icon")
             || name.hasPrefix("icon_")
             || name.hasPrefix("logo_")
+
+        // Some Unity/Android publishers use opaque resource names for their
+        // launcher artwork. If no conventional filename exists, retain raster
+        // assets from mipmap density folders as a lower-priority fallback.
+        let isMipmapRaster = lower.split(separator: "/").contains { $0.hasPrefix("mipmap-") }
+        return isNamedIcon || isMipmapRaster
     }
 
     static func iconScore(_ path: String) -> Int {
