@@ -39,6 +39,7 @@ pub mod audio;
 pub mod handler;
 pub mod native_activity;
 pub mod arm64_guest;
+pub mod arm64_ext;
 pub mod native_execution;
 pub mod native_process_linker;
 pub mod jit;
