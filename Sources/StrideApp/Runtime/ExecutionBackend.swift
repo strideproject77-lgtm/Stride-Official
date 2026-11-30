@@ -46,7 +46,7 @@ final class APKRuntimeSession: @unchecked Sendable {
         }
     }
 
-    func pumpGuestEvents(maxEvents: UInt32 = 8, instructionBudget: Int = 20_000) -> (status: Int32, delivered: UInt32, touchMilliseconds: Float?) {
+    func pumpGuestEvents(maxEvents: UInt32 = 32, instructionBudget: Int = 50_000) -> (status: Int32, delivered: UInt32, touchMilliseconds: Float?) {
         lock.lock()
         defer { lock.unlock() }
         guard let runtime else { return (1, 0, nil) }
