@@ -2548,7 +2548,7 @@ impl JniNativeRegistry {
         });
         self.register("Ljava/lang/Math;", "round", "(F)I", |_env, args| {
             let value = args.first().map(Value::as_float).unwrap_or(0.0);
-            Ok(Some(Value::Int(if value.is_nan() { 0 } else { value.floor().mul_add(1.0, 0.5) as i32 })))
+            Ok(Some(Value::Int(if value.is_nan() { 0 } else { (value + 0.5).floor() as i32 })))
         });
         self.register("Ljava/lang/Math;", "round", "(D)J", |_env, args| {
             let value = args.first().map(Value::as_double).unwrap_or(0.0);
