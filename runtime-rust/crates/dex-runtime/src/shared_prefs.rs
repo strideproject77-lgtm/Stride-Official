@@ -30,6 +30,20 @@ fn register(jni: &mut JniNativeRegistry, store: PreferenceStore) {
                 .entry(name).or_default();
             Ok(Some(Value::Object(prefs)))
         });
+    let default_store = store.clone();
+    jni.register("Landroid/preference/PreferenceManager;", "getDefaultSharedPreferences",
+        "(Landroid/content/Context;)Landroid/content/SharedPreferences;", move |env, args| {
+            let context = object(args, 0)?;
+            let prefs = env.heap.allocate_instance("Landroid/content/SharedPreferences;")
+                .map_err(|error| format!("Default SharedPreferences allocation failed: {error:?}"))?;
+            let name = env.heap.allocate_string("default")
+                .map_err(|error| format!("Default SharedPreferences name allocation failed: {error:?}"))?;
+            env.set_object_field(prefs, "mStrideName", Value::Object(name))?;
+            env.set_object_field(prefs, "mStrideContext", Value::Object(context))?;
+            default_store.lock().map_err(|_| "SharedPreferences store lock poisoned")?
+                .entry("default".to_owned()).or_default();
+            Ok(Some(Value::Object(prefs)))
+        });
     jni.register("Landroid/content/SharedPreferences;", "edit",
         "()Landroid/content/SharedPreferences$Editor;", |env, args| {
             let prefs = object(args, 0)?;
@@ -118,6 +132,24 @@ mod tests {
     use super::*;
     use crate::heap::ManagedHeap;
     use crate::jni::JniEnv;
+    #[test]
+    fn preference_manager_returns_persistent_default_preferences() {
+        let store = Arc::new(Mutex::new(HashMap::new()));
+        let mut registry = JniNativeRegistry::new();
+        register(&mut registry, store);
+        let mut heap = ManagedHeap::default();
+        let context = heap.allocate_instance("Lgame/MainActivity;").unwrap();
+        let get = registry.find("Landroid/preference/PreferenceManager;", "getDefaultSharedPreferences",
+            "(Landroid/content/Context;)Landroid/content/SharedPreferences;").unwrap().clone();
+        let prefs = get(&mut JniEnv::new(&mut heap), &[Value::Object(context)])
+            .unwrap().unwrap().as_object().unwrap();
+        let name = heap.get_instance_field(prefs, "mStrideName").unwrap().as_object().unwrap();
+        assert_eq!(heap.get_string(name).unwrap(), "default");
+        let edit = registry.find("Landroid/content/SharedPreferences;", "edit",
+            "()Landroid/content/SharedPreferences$Editor;").unwrap().clone();
+        assert!(edit(&mut JniEnv::new(&mut heap), &[Value::Object(prefs)]).unwrap().is_some());
+    }
+
     #[test]
     fn preference_values_round_trip_through_editor() {
         let store = Arc::new(Mutex::new(HashMap::new()));
