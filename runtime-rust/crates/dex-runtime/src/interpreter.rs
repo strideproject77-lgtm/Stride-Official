@@ -531,8 +531,41 @@ impl<'a> ArtVm<'a> {
         let mut steps = 0usize;
         let mut pending_result: Option<Value> = None;
         let mut pending_exception: Option<u32> = None;
+        let mut previous_pc: Option<usize> = None;
+        // Only count a loop as stuck when execution revisits the same backward-edge
+        // PC with an identical complete register snapshot. Counter-driven loops and
+        // ordinary game/update loops keep changing registers and are not interrupted.
+        let mut repeated_loop_states: HashMap<(usize, Vec<u32>), u16> = HashMap::new();
 
         while pc < code_units.len() && steps < step_limit {
+            if previous_pc.is_some_and(|previous| pc <= previous) {
+                let key = (pc, rf.raw_slice().to_vec());
+                if repeated_loop_states.len() >= 4096 && !repeated_loop_states.contains_key(&key) {
+                    repeated_loop_states.clear();
+                }
+                let visits = repeated_loop_states.entry(key).or_insert(0);
+                *visits = visits.saturating_add(1);
+                if *visits >= 64 {
+                    if let Some(diagnostics) = self.diagnostics {
+                        diagnostics.record_detailed(
+                            DiagnosticSeverity::RuntimeError,
+                            "ART",
+                            "CONFIRMED_STALLED_DEX_LOOP",
+                            "Stopped a confirmed non-progressing Dalvik loop",
+                            Some(&format!(
+                                "{}->{}{} repeatedly revisited PC {} with an identical register state ({} back-edge visits)",
+                                method_class, method_name, method_proto, pc, *visits
+                            )),
+                            Some("The interpreter stopped only after the same backward-edge PC and every register value repeated 64 times"),
+                        );
+                    }
+                    return Ok(InterpreterReport {
+                        stop_reason: ExecutionStopReason::StepLimitExceeded,
+                        steps_executed: steps,
+                    });
+                }
+            }
+            previous_pc = Some(pc);
             // Restore the active caller's DEX tables after nested calls. A method
             // index such as method@0007 or field@0007 has meaning only in its
             // defining DEX; using classes.dex tables for classes2.dex corrupts dispatch.
