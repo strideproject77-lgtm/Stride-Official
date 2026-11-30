@@ -16,6 +16,7 @@ fn register(jni: &mut JniNativeRegistry) {
             let bitmap_index = if args.len() >= 3 { 2 } else { 1 };
             let bitmap = args.get(bitmap_index).and_then(Value::as_object)
                 .ok_or("BitmapDrawable constructor received a null Bitmap")?;
+            env.set_object_field(drawable, "mStrideResourceId", Value::Int(0))?;
             env.set_object_field(drawable, "mStrideBitmap", Value::Object(bitmap))?;
             env.set_object_field(drawable, "mStrideAlpha", Value::Int(255))?;
             env.set_object_field(drawable, "mStrideLeft", Value::Int(0))?;
@@ -45,20 +46,30 @@ fn register(jni: &mut JniNativeRegistry) {
         jni.register(class, "draw", "(Landroid/graphics/Canvas;)V", |env, args| {
             let drawable = receiver(args)?;
             let canvas = args.get(1).and_then(Value::as_object).ok_or("Drawable.draw Canvas is null")?;
-            let bitmap = env.get_object_field(drawable, "mStrideBitmap")?.as_object()
-                .ok_or("BitmapDrawable has no Bitmap")?;
             let left = env.get_object_field(drawable, "mStrideLeft")?.as_int();
             let top = env.get_object_field(drawable, "mStrideTop")?.as_int();
             let right = env.get_object_field(drawable, "mStrideRight")?.as_int();
             let bottom = env.get_object_field(drawable, "mStrideBottom")?.as_int();
             let alpha = env.get_object_field(drawable, "mStrideAlpha")?.as_int().clamp(0, 255);
-            let width = env.get_object_field(bitmap, "mStrideWidth")?.as_int();
-            let height = env.get_object_field(bitmap, "mStrideHeight")?.as_int();
-            let right = if right > left { right } else { left.saturating_add(width) };
-            let bottom = if bottom > top { bottom } else { top.saturating_add(height) };
-            crate::canvas_jni::record_bitmap_draw_bounds(
-                env, canvas, bitmap, left, top, right, bottom, alpha,
-            )?;
+            if let Some(bitmap) = env.get_object_field(drawable, "mStrideBitmap")
+                .ok().and_then(Value::as_object) {
+                let width = env.get_object_field(bitmap, "mStrideWidth")?.as_int();
+                let height = env.get_object_field(bitmap, "mStrideHeight")?.as_int();
+                let right = if right > left { right } else { left.saturating_add(width) };
+                let bottom = if bottom > top { bottom } else { top.saturating_add(height) };
+                crate::canvas_jni::record_bitmap_draw_bounds(
+                    env, canvas, bitmap, left, top, right, bottom, alpha,
+                )?;
+            } else {
+                let resource_id = env.get_object_field(drawable, "mStrideResourceId")
+                    .map(|value| value.as_int() as u32).unwrap_or(0);
+                if resource_id == 0 {
+                    return Err("Drawable has neither a Bitmap nor a package resource".into());
+                }
+                crate::canvas_jni::record_resource_draw(
+                    env, canvas, resource_id, left, top, right, bottom, alpha,
+                )?;
+            }
             Ok(None)
         });
     }
