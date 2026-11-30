@@ -88,6 +88,12 @@ final class APKInspectionTests: XCTestCase {
         XCTAssertEqual(report.iconData, gameIcon, "The game icon should be selected instead of a notification glyph.")
     }
 
+    func testUnnamedMipmapRasterIsAcceptedAsLauncherIconFallback() {
+        XCTAssertTrue(APKArchiveInspector.isLauncherIconCandidate("res/mipmap-xxxhdpi/launcher_artwork.webp"))
+        XCTAssertFalse(APKArchiveInspector.isLauncherIconCandidate("res/drawable-xxxhdpi/background_texture.png"))
+        XCTAssertFalse(APKArchiveInspector.isLauncherIconCandidate("res/mipmap-xxxhdpi/notification_status.png"))
+    }
+
     func testTwentyFortyEightDeclaredLauncherLogoOutranksAdaptiveForeground() {
         let declaredIcon = "res/drawable-xxxhdpi/logo_2048.png"
         let adaptiveForeground = "res/mipmap-xxxhdpi/icon_foreground.png"
