@@ -394,7 +394,7 @@ mod tests {
             superclass_index: None, interface_descriptors: Vec::new(),
             static_field_count: 0, instance_field_count: 1, direct_method_count: 0,
             virtual_method_count: 0,
-            fields: vec![FieldDefinition { field_index: 0, name: "count".into(), field_type: "I".into(), access_flags: 0, is_static: false }],
+            fields: vec![FieldDefinition { field_index: 0, name: "count".into(), field_type: "I".into(), access_flags: 0, is_static: false, initial_int_value: None }],
             methods: Vec::new(),
         });
         let code = [0x1060u16, 0, 0x000e];

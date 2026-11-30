@@ -166,7 +166,10 @@ impl AppClassLoader {
 
             for field in &class_def.fields {
                 if field.is_static {
-                    static_fields.insert(field.name.clone(), Value::Int(0));
+                    static_fields.insert(
+                        field.name.clone(),
+                        Value::Int(field.initial_int_value.unwrap_or(0)),
+                    );
                 } else {
                     instance_field_names.push(field.name.clone());
                 }

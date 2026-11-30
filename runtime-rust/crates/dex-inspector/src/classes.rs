@@ -46,6 +46,9 @@ pub struct FieldDefinition {
     pub field_type: String,
     pub access_flags: u32,
     pub is_static: bool,
+    /// Integer value from the class_def_item static_values encoded array.
+    /// Android R resource fields use this to carry their actual resource IDs.
+    pub initial_int_value: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +128,81 @@ fn uleb(b: &[u8], p: &mut usize) -> Result<u32, ClassReadError> {
         if byte & 0x80 == 0 { return Ok(value); }
     }
     Err(ClassReadError::InvalidUleb128)
+}
+
+fn encoded_value_int(b: &[u8], p: &mut usize, depth: usize) -> Result<Option<i32>, ClassReadError> {
+    if depth > 32 { return Err(ClassReadError::InvalidClassData); }
+    let header = *b.get(*p).ok_or(ClassReadError::InvalidClassData)?;
+    *p += 1;
+    let value_type = header & 0x1f;
+    let value_arg = usize::from(header >> 5);
+    match value_type {
+        0x00 | 0x02 | 0x03 | 0x04 => {
+            let byte_count = value_arg + 1;
+            let maximum = match value_type { 0x00 => 1, 0x02 | 0x03 => 2, _ => 4 };
+            if byte_count > maximum { return Err(ClassReadError::InvalidClassData); }
+            let end = (*p).checked_add(byte_count).filter(|end| *end <= b.len())
+                .ok_or(ClassReadError::InvalidClassData)?;
+            let mut raw = 0u32;
+            for (shift, byte) in b[*p..end].iter().enumerate() {
+                raw |= u32::from(*byte) << (shift * 8);
+            }
+            *p = end;
+            let value = match value_type {
+                0x00 => i32::from(raw as u8 as i8),
+                0x02 => i32::from(raw as u16 as i16),
+                0x03 => i32::from(raw as u16),
+                _ => {
+                    let shift = 32 - byte_count * 8;
+                    ((raw << shift) as i32) >> shift
+                }
+            };
+            Ok(Some(value))
+        }
+        0x1f => {
+            if value_arg > 1 { return Err(ClassReadError::InvalidClassData); }
+            Ok(Some(value_arg as i32))
+        }
+        0x1e => {
+            if value_arg != 0 { return Err(ClassReadError::InvalidClassData); }
+            Ok(None)
+        }
+        0x1c => {
+            if value_arg != 0 { return Err(ClassReadError::InvalidClassData); }
+            let count = usize::try_from(uleb(b, p)?).map_err(|_| ClassReadError::InvalidClassData)?;
+            if count > 1_000_000 { return Err(ClassReadError::InvalidClassData); }
+            for _ in 0..count { let _ = encoded_value_int(b, p, depth + 1)?; }
+            Ok(None)
+        }
+        0x1d => {
+            if value_arg != 0 { return Err(ClassReadError::InvalidClassData); }
+            let _annotation_type = uleb(b, p)?;
+            let count = usize::try_from(uleb(b, p)?).map_err(|_| ClassReadError::InvalidClassData)?;
+            if count > 1_000_000 { return Err(ClassReadError::InvalidClassData); }
+            for _ in 0..count {
+                let _name_index = uleb(b, p)?;
+                let _ = encoded_value_int(b, p, depth + 1)?;
+            }
+            Ok(None)
+        }
+        _ => {
+            let byte_count = value_arg + 1;
+            if byte_count > 8 { return Err(ClassReadError::InvalidClassData); }
+            *p = (*p).checked_add(byte_count).filter(|end| *end <= b.len())
+                .ok_or(ClassReadError::InvalidClassData)?;
+            Ok(None)
+        }
+    }
+}
+
+fn encoded_array_int_values(b: &[u8], offset: u32) -> Result<Vec<Option<i32>>, ClassReadError> {
+    let mut p = usize::try_from(offset).map_err(|_| ClassReadError::InvalidClassData)?;
+    if p < HEADER || p >= b.len() { return Err(ClassReadError::InvalidClassData); }
+    let count = usize::try_from(uleb(b, &mut p)?).map_err(|_| ClassReadError::InvalidClassData)?;
+    if count > 1_000_000 { return Err(ClassReadError::InvalidClassData); }
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count { values.push(encoded_value_int(b, &mut p, 0)?); }
+    Ok(values)
 }
 
 fn delta_index(previous: u32, delta: u32, count: u32) -> Result<u32, ClassReadError> {
@@ -313,6 +391,7 @@ fn class_data(
                 field_type: type_descriptor(b, strings, types, string_count, type_count, type_index)?,
                 access_flags: flags,
                 is_static,
+                initial_int_value: None,
             });
         }
     }
@@ -471,6 +550,7 @@ fn inspect_classes_internal(bytes: &[u8], validate_code_items: bool) -> Result<C
         let super_id = u32le(b, at + 8)?;
         let interfaces_off = u32le(b, at + 12)?;
         let data_off = u32le(b, at + 24)?;
+        let static_values_off = u32le(b, at + 28)?;
         if id >= type_count || (super_id != NO_INDEX && super_id >= type_count) {
             return Err(ClassReadError::InvalidIndex);
         }
@@ -493,6 +573,17 @@ fn inspect_classes_internal(bytes: &[u8], validate_code_items: bool) -> Result<C
                 other => other,
             })?
         };
+        if static_values_off != 0 {
+            let values = encoded_array_int_values(b, static_values_off)?;
+            if values.len() > class.static_field_count as usize {
+                return Err(ClassReadError::InvalidClassData);
+            }
+            for (field, value) in class.fields.iter_mut()
+                .filter(|field| field.is_static)
+                .zip(values.into_iter()) {
+                field.initial_int_value = value;
+            }
+        }
         class.descriptor = type_descriptor(b, &string_ids, &types, string_count, type_count, id)?;
         class.access_flags = flags;
         class.superclass_index = (super_id != NO_INDEX).then_some(super_id);
@@ -637,6 +728,19 @@ mod tests {
             dex_string(&bytes, &(string_table_start..string_table_start + 4), 1, 0).unwrap(),
             "\u{fffd}"
         );
+    }
+
+    #[test]
+    fn decodes_integer_values_from_static_encoded_arrays() {
+        let mut bytes = vec![0u8; HEADER];
+        bytes.extend_from_slice(&[
+            3,
+            0x04, 0xff,
+            0x64, 0x00, 0x00, 0x01, 0x00,
+            0x3f,
+        ]);
+        let values = encoded_array_int_values(&bytes, HEADER as u32).unwrap();
+        assert_eq!(values, vec![Some(-1), Some(65_536), Some(1)]);
     }
 
     #[test]

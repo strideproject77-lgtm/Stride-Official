@@ -165,7 +165,7 @@ mod tests {
         let mut parent = RuntimeClass::new("Lsample/Parent;", Some("Ljava/lang/Object;"));
         parent.fields.insert("score".into(), FieldDefinition {
             field_index: 0, name: "score".into(), field_type: "I".into(),
-            access_flags: ACC_PUBLIC, is_static: false,
+            access_flags: ACC_PUBLIC, is_static: false, initial_int_value: None,
         });
         h.register_class(parent);
         h.register_class(RuntimeClass::new("Lsample/Child;", Some("Lsample/Parent;")));
