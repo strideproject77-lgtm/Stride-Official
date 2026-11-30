@@ -1676,7 +1676,7 @@ impl<'a> ArtVm<'a> {
                                     .map_err(|error| format!("StringBuilder buffer lookup failed: {:?}", error))? {
                                     Value::Object(id) if id != 0 => self.heap.get_string(id)
                                         .map_err(|error| format!("StringBuilder buffer is invalid: {:?}", error))?.to_owned(),
-                                    Value::Null | Value::Object(0) => String::new(),
+                                    Value::Null | Value::Object(0) | Value::Int(0) => String::new(),
                                     other => return Err(format!("StringBuilder buffer has invalid value {:?} at PC {}", other, pc)),
                                 };
                                 let combined = format!("{}{}", previous, value);
@@ -1696,7 +1696,7 @@ impl<'a> ArtVm<'a> {
                                     .map_err(|error| format!("StringBuilder buffer lookup failed: {:?}", error))? {
                                     Value::Object(id) if id != 0 => self.heap.get_string(id)
                                         .map_err(|error| format!("StringBuilder buffer is invalid: {:?}", error))?.to_owned(),
-                                    Value::Null | Value::Object(0) => String::new(),
+                                    Value::Null | Value::Object(0) | Value::Int(0) => String::new(),
                                     other => return Err(format!("StringBuilder buffer has invalid value {:?} at PC {}", other, pc)),
                                 };
                                 let string = self.heap.allocate_string(&value)
