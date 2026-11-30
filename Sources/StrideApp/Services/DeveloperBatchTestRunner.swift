@@ -388,7 +388,7 @@ final class DeveloperBatchTestRunner: ObservableObject {
             return
         }
         guard GitHubTestLogPublisher.loadToken() != nil else {
-            publishStatus = "Add a GitHub token below to enable automatic upload"
+            publishStatus = "Add a GitHub token below to enable manual upload"
             return
         }
         isPublishing = true
