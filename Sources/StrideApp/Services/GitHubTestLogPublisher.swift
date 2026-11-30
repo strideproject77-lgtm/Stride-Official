@@ -75,11 +75,11 @@ enum GitHubTestLogPublisher {
         SecItemDelete(query as CFDictionary)
     }
 
-    /// Creates one Git commit containing only the latest full report, numbered parts and metadata.
-    /// Previous report files under developer-tests/ are deleted in the same commit.
-    static func publish(fullReport: String, parts: [String], startedAt: Date, finishedAt: Date) async throws -> (commit: String, url: URL) {
+    /// Splits the single in-app log into UTF-8-safe 5 MiB chunks only on demand.
+    /// The local master log remains one file; only chunks and metadata are committed.
+    static func publish(fullReport: String, startedAt: Date, finishedAt: Date) async throws -> (commit: String, url: URL, chunkCount: Int) {
         guard let token = loadToken() else { throw PublishError.tokenMissing }
-        guard !parts.isEmpty else { throw PublishError.api("No numbered report parts were generated.") }
+        let chunks = splitUTF8(fullReport, maximumBytes: 5 * 1024 * 1024)
 
         let headSHA = try await ensureBranch(token: token)
         let headCommit = try await request("GET", path: "/repos/\(repository)/git/commits/\(headSHA)", token: token)
@@ -99,16 +99,17 @@ enum GitHubTestLogPublisher {
             "run_id": runID,
             "started_at": ISO8601DateFormatter().string(from: startedAt),
             "finished_at": ISO8601DateFormatter().string(from: finishedAt),
-            "part_count": parts.count,
-            "full_report": "full-report.txt",
+            "part_count": chunks.count,
+            "maximum_part_bytes": 5 * 1024 * 1024,
+            "full_report": "Reconstruct by concatenating files in parts/ in numeric order",
             "parts_directory": "parts",
             "publisher": "Stride iOS Developer Mode",
             "retention": "latest-run-only"
         ]
         let metadataData = try JSONSerialization.data(withJSONObject: metadata, options: [.prettyPrinted, .sortedKeys])
-        var files: [(String, Data)] = [("full-report.txt", Data(fullReport.utf8)), ("metadata.json", metadataData)]
-        for (index, part) in parts.enumerated() {
-            files.append(("parts/part-\(String(format: "%03d", index + 1)).txt", Data(part.utf8)))
+        var files: [(String, Data)] = [("metadata.json", metadataData)]
+        for (index, chunk) in chunks.enumerated() {
+            files.append(("parts/part-\(String(format: "%03d", index + 1)).txt", chunk))
         }
 
         // Delete every previous report file so obsolete part numbers cannot remain.
@@ -158,7 +159,27 @@ enum GitHubTestLogPublisher {
         ])
 
         let commitURL = URL(string: "https://github.com/\(repository)/commit/\(commitSHA)")!
-        return (commitSHA, commitURL)
+        return (commitSHA, commitURL, chunks.count)
+    }
+
+    /// Splits on Unicode scalar boundaries so every uploaded text chunk remains valid UTF-8.
+    /// The byte cap is enforced on encoded data, not character count.
+    private static func splitUTF8(_ text: String, maximumBytes: Int) -> [Data] {
+        let limit = max(1, maximumBytes)
+        var chunks: [Data] = []
+        var current = Data()
+        for scalar in text.unicodeScalars {
+            let encoded = Data(String(scalar).utf8)
+            if !current.isEmpty && current.count + encoded.count > limit {
+                chunks.append(current)
+                current = Data()
+            }
+            current.append(encoded)
+        }
+        if !current.isEmpty || chunks.isEmpty {
+            chunks.append(current)
+        }
+        return chunks
     }
 
     private static func ensureBranch(token: String) async throws -> String {
