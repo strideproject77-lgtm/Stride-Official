@@ -71,6 +71,13 @@ fn register(jni: &mut JniNativeRegistry, catalog: SharedResourceCatalog) {
                 .filter(|id| *id != 0).ok_or("ResourcesCompat.getDrawable received null Resources")?;
             let _ = resources;
             let resource_id = args.get(1).map(Value::as_int).unwrap_or(0) as u32;
+            // A zero resource ID is used by Android UI code as an absent/optional
+            // drawable sentinel. Keep it nullable instead of turning an optional
+            // visual into an uncaught Activity.onCreate failure. Non-zero unresolved
+            // IDs remain hard errors so real resource-table defects stay visible.
+            if resource_id == 0 {
+                return Ok(Some(Value::Null));
+            }
             let path = drawable_catalog.lock().map_err(|_| "Resource catalog lock poisoned")?
                 .file(resource_id).map(str::to_owned)
                 .ok_or_else(|| format!("Drawable resource 0x{resource_id:08x} has no file entry"))?;
