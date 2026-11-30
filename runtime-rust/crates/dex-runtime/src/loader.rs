@@ -176,11 +176,26 @@ impl AppClassLoader {
                 let code = if m.code_offset != 0 {
                     match read_code_item(dex_bytes, m.code_offset) {
                         Ok(item) => {
+                            let code_units: Vec<u16> = item.instructions.chunks_exact(2)
+                                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                                .collect();
+                            let handler_pcs: Vec<usize> = item.try_blocks.iter()
+                                .flat_map(|block| block.handlers.iter())
+                                .map(|handler| handler.target_pc)
+                                .collect();
                             let validation = validate_method_register_layout(
                                 item.registers_size, item.ins_size, m.access_flags, &m.prototype,
                             ).map_err(|error| format!("register layout: {:?}", error))
                             .and_then(|_| validate_register_operands(item.instructions, item.registers_size)
-                                .map_err(|error| format!("register operands: {:?}", error)));
+                                .map_err(|error| format!("register operands: {:?}", error)))
+                            .and_then(|_| stride_dex_inspector::verifier::verify_method(
+                                &code_units,
+                                item.registers_size,
+                                item.ins_size,
+                                m.access_flags,
+                                &m.prototype,
+                                &handler_pcs,
+                            ).map_err(|error| format!("DEX method verification: {:?}", error)));
                             if let Err(error) = validation {
                                 if let Some(diagnostics) = diagnostics {
                                     diagnostics.record_detailed(
@@ -199,10 +214,7 @@ impl AppClassLoader {
                                 }
                                 None
                             } else {
-                                let mut units = Vec::with_capacity(item.instructions.len() / 2);
-                                for chunk in item.instructions.chunks_exact(2) {
-                                    units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-                                }
+                                let units = code_units;
                                 let mut try_blocks = Vec::with_capacity(item.try_blocks.len());
                                 for raw_block in &item.try_blocks {
                                     let mut handlers = Vec::with_capacity(raw_block.handlers.len());

@@ -2,6 +2,7 @@
 //! Dalvik interpreter and deliberately does not claim bytecode execution.
 
 pub mod classes;
+pub mod verifier;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodeItemError {
     Truncated, InvalidOffset, InstructionDataOutOfBounds, InvalidTryPadding,
