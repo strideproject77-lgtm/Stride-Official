@@ -14,6 +14,8 @@ struct DeveloperTestingView: View {
     @State private var githubTokenInput = ""
     @State private var hasGitHubToken = false
     @State private var githubTokenMessage: String?
+    @State private var showingLogShare = false
+    @State private var logURLToShare: URL?
 
     var body: some View {
         NavigationView {
@@ -129,7 +131,7 @@ struct DeveloperTestingView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("AUTOMATIC GITHUB LOG UPLOAD")
+                        Text("GITHUB LOG UPLOAD")
                             .font(.system(size: 9, weight: .heavy)).tracking(1.2).foregroundStyle(accent)
                         Text("Each test run saves one complete log file only. Nothing is split during testing; when you tap Upload to GitHub, Stride creates 5 MiB chunks temporarily and uploads them together. Only the latest run remains in the logs branch.")
                             .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
@@ -204,7 +206,10 @@ struct DeveloperTestingView: View {
                                 .font(.system(size: 9, weight: .heavy)).tracking(1.2).foregroundStyle(accent)
                             Text("One full log is saved for this test run. Import or share this file directly; GitHub chunking happens only after you tap Upload to GitHub.")
                                 .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
-                            ShareLink(item: url) {
+                            Button {
+                                logURLToShare = url
+                                showingLogShare = true
+                            } label: {
                                 Label("Share / Import single log", systemImage: "doc.text")
                                     .font(.system(size: 11, weight: .bold))
                                     .foregroundStyle(.white)
@@ -232,6 +237,11 @@ struct DeveloperTestingView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showingLogShare) {
+            if let url = logURLToShare {
+                DeveloperLogShareSheet(activityItems: [url])
+            }
+        }
         .onAppear {
             hasGitHubToken = GitHubTestLogPublisher.loadToken() != nil
             runner.restoreIfAvailable(packages: packages)
@@ -260,3 +270,14 @@ struct DeveloperTestingView: View {
 }
 
 #endif
+
+
+private struct DeveloperLogShareSheet: UIViewControllerRepresentable {
+    let activityItems: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
