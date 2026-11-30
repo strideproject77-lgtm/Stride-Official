@@ -131,7 +131,7 @@ struct DeveloperTestingView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("AUTOMATIC GITHUB LOG UPLOAD")
                             .font(.system(size: 9, weight: .heavy)).tracking(1.2).foregroundStyle(accent)
-                        Text("After each Developer Mode run, Stride replaces the previous report with the latest full report, numbered parts and metadata in one commit. Only the latest run remains in the branch's current files.")
+                        Text("Each test run saves one complete log file only. Nothing is split during testing; when you tap Upload to GitHub, Stride creates 5 MiB chunks temporarily and uploads them together. Only the latest run remains in the logs branch.")
                             .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
                         Text("Repository: strideproject77-lgtm/Stride-Official")
                             .font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(muted)
@@ -183,8 +183,8 @@ struct DeveloperTestingView: View {
                                 .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 0)
-                            if !runner.isRunning && !runner.isPublishing && !runner.reportParts.isEmpty && hasGitHubToken {
-                                Button("Retry upload") { runner.retryPublish() }
+                            if !runner.isRunning && !runner.isPublishing && runner.fullReportURL != nil && hasGitHubToken {
+                                Button("Upload to GitHub") { runner.retryPublish() }
                                     .font(.system(size: 10, weight: .bold))
                                     .foregroundStyle(accent)
                             }
@@ -198,34 +198,23 @@ struct DeveloperTestingView: View {
                     .padding(13)
                     .background(panel.opacity(0.7), in: RoundedRectangle(cornerRadius: 16))
 
-                    if !runner.reportParts.isEmpty {
+                    if let url = runner.fullReportURL {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("COMBINED COPYABLE LOG")
+                            Text("SINGLE COMPLETE TEST LOG")
                                 .font(.system(size: 9, weight: .heavy)).tracking(1.2).foregroundStyle(accent)
-                            Text("One master report contains a separate section for every APK. It is split into \(runner.reportParts.count) prompt-friendly parts.")
+                            Text("One full log is saved for this test run. Import or share this file directly; GitHub chunking happens only after you tap Upload to GitHub.")
                                 .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
-                            ForEach(Array(runner.reportParts.enumerated()), id: \.offset) { index, part in
-                                Button {
-                                    runner.copyPart(at: index)
-                                } label: {
-                                    HStack {
-                                        Image(systemName: "doc.on.doc").foregroundStyle(accent)
-                                        Text("Copy Part \(index + 1) of \(runner.reportParts.count)")
-                                            .font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
-                                        Spacer()
-                                        Text("\(part.count) chars")
-                                            .font(.system(size: 9, weight: .medium, design: .monospaced)).foregroundStyle(muted)
-                                    }
+                            ShareLink(item: url) {
+                                Label("Share / Import single log", systemImage: "doc.text")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(12)
                                     .background(panel, in: RoundedRectangle(cornerRadius: 11))
-                                }
-                                .buttonStyle(.plain)
                             }
-                            if let url = runner.fullReportURL {
-                                Text("Full report saved in Stride's Documents: \(url.lastPathComponent)")
-                                    .font(.system(size: 9, weight: .medium)).foregroundStyle(muted)
-                                    .textSelection(.enabled)
-                            }
+                            Text("Saved file: \(url.lastPathComponent)")
+                                .font(.system(size: 9, weight: .medium)).foregroundStyle(muted)
+                                .textSelection(.enabled)
                         }
                         .padding(13)
                         .background(panel.opacity(0.7), in: RoundedRectangle(cornerRadius: 16))
