@@ -339,9 +339,7 @@ impl ClassHierarchy {
             stack.push(node.to_owned());
             if let Some(class) = classes.get(node) {
                 for interface in &class.interface_descriptors {
-                    if classes.get(interface).is_some_and(RuntimeClass::is_interface) {
-                        visit_interface(interface, classes, marks, stack)?;
-                    }
+                    visit_interface(interface, classes, marks, stack)?;
                 }
             }
             stack.pop();
@@ -352,9 +350,7 @@ impl ClassHierarchy {
         let mut marks = HashMap::new();
         let mut stack = Vec::new();
         for descriptor in self.classes.keys() {
-            if self.classes.get(descriptor).is_some_and(RuntimeClass::is_interface) {
-                visit_interface(descriptor, &self.classes, &mut marks, &mut stack)?;
-            }
+            visit_interface(descriptor, &self.classes, &mut marks, &mut stack)?;
         }
         Ok(())
     }
