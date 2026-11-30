@@ -487,26 +487,25 @@ pub unsafe extern "C" fn stride_runtime_gl_swap_buffers(runtime: *mut AndroidRun
     status
 }
 
-/// Returns the rolling FPS measured only from successful guest OpenGL buffer swaps.
+/// Returns rolling FPS from successful guest presentations: OpenGL swaps or managed Canvas frames.
 /// A negative value means fewer than two guest frames have been observed.
 #[no_mangle]
 pub unsafe extern "C" fn stride_runtime_guest_fps(runtime: *const AndroidRuntime) -> f32 {
     if runtime.is_null() { return -1.0; }
     let rt = unsafe { &*runtime };
-    if rt.guest_frame_count < 2 {
-        -1.0
-    } else if rt.last_guest_swap_at.is_some_and(|last| last.elapsed().as_secs_f64() > 1.0) {
-        0.0
-    } else {
-        rt.telemetry.current_fps()
-    }
+    let total_frames = rt.guest_frame_count.saturating_add(rt.managed_frame_count);
+    if total_frames < 2 { return -1.0; }
+    let gl_recent = rt.last_guest_swap_at.is_some_and(|last| last.elapsed().as_secs_f64() <= 1.0);
+    let canvas_recent = rt.last_managed_frame_at.is_some_and(|last| last.elapsed().as_secs_f64() <= 1.0);
+    if !gl_recent && !canvas_recent { 0.0 } else { rt.telemetry.current_fps() }
 }
 
-/// Returns the number of successful guest OpenGL buffer swaps in this runtime session.
+/// Returns successful guest presentations across OpenGL and managed Canvas renderers.
 #[no_mangle]
 pub unsafe extern "C" fn stride_runtime_guest_frame_count(runtime: *const AndroidRuntime) -> u64 {
     if runtime.is_null() { return 0; }
-    unsafe { (&*runtime).guest_frame_count }
+    let rt = unsafe { &*runtime };
+    rt.guest_frame_count.saturating_add(rt.managed_frame_count)
 }
 
 /// Sets the OpenGL ES viewport.
@@ -584,7 +583,16 @@ pub unsafe extern "C" fn stride_runtime_diagnostics_export(
 #[no_mangle]
 pub unsafe extern "C" fn stride_runtime_destroy(runtime: *mut AndroidRuntime) {
     if !runtime.is_null() {
-        drop(unsafe { Box::from_raw(runtime) });
+        let runtime = unsafe { Box::from_raw(runtime) };
+        if let Err(error) = runtime.flush_shared_preferences() {
+            runtime.diagnostics.record(
+                stride_dex_runtime::DiagnosticSeverity::Warning,
+                "Storage",
+                "SHARED_PREFERENCES_FINAL_FLUSH_FAILED",
+                Some(&error),
+            );
+        }
+        drop(runtime);
     }
 }
 
