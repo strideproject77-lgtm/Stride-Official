@@ -56,6 +56,13 @@ fn register(jni: &mut JniNativeRegistry, catalog: SharedResourceCatalog) {
                     .map_err(|error| format!("Resource string allocation failed: {error:?}"))?;
                 Ok(Some(Value::Object(string)))
             } else {
+                // Android APIs use resource ID 0 as the absent/optional color
+                // sentinel. It is not a real entry in resources.arsc; return
+                // the platform-compatible default value instead of failing
+                // Activity.onCreate while resolving an optional color.
+                if id == 0 {
+                    return Ok(Some(Value::Int(0)));
+                }
                 let color = guard.color(id).ok_or_else(|| format!("Missing Android color resource 0x{id:08x}"))?;
                 Ok(Some(Value::Int(color as i32)))
             }
@@ -146,7 +153,27 @@ mod tests {
         let resources = get(&mut JniEnv::new(&mut heap), &[Value::Object(context)])
             .unwrap().unwrap().as_object().unwrap();
         let get_color = registry.find("Landroid/content/res/Resources;", "getColor", "(I)I").unwrap().clone();
+        assert_eq!(
+            get_color(&mut JniEnv::new(&mut heap), &[Value::Object(resources), Value::Int(0)])
+                .unwrap(),
+            Some(Value::Int(0)),
+            "resource ID zero is an absent-color sentinel"
+        );
         assert!(get_color(&mut JniEnv::new(&mut heap), &[Value::Object(resources), Value::Int(123)]).is_err());
+
+        let get_color_with_theme = registry.find(
+            "Landroid/content/res/Resources;",
+            "getColor",
+            "(ILandroid/content/res/Resources$Theme;)I"
+        ).unwrap().clone();
+        assert_eq!(
+            get_color_with_theme(
+                &mut JniEnv::new(&mut heap),
+                &[Value::Object(resources), Value::Int(0), Value::Null]
+            ).unwrap(),
+            Some(Value::Int(0)),
+            "the themed overload must treat resource ID zero identically"
+        );
         catalog = ResourceCatalog::default();
         let _ = catalog;
     }
