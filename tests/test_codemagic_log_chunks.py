@@ -40,7 +40,18 @@ class CodeMagicLogChunkTests(unittest.TestCase):
             self.assertEqual(metadata["part_count"], 1)
             self.assertEqual(metadata["log_parts"][0]["bytes"], 0)
 
-    def test_chunk_size_cannot_exceed_four_mib(self):
+    def test_default_chunk_size_is_exactly_five_mib(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            chunk_size = 5 * 1024 * 1024
+            data = b"x" * (chunk_size * 2 + 17)
+            metadata = split_log(data, root)
+            self.assertEqual(metadata["max_part_bytes"], chunk_size)
+            self.assertEqual(metadata["part_count"], 3)
+            self.assertEqual([part["bytes"] for part in metadata["log_parts"]], [chunk_size, chunk_size, 17])
+            self.assertTrue(all(part["bytes"] <= chunk_size for part in metadata["log_parts"]))
+
+    def test_chunk_size_cannot_exceed_five_mib(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):
                 split_log(b"x", Path(directory), MAX_CHUNK_BYTES + 1)
