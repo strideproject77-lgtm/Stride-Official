@@ -2264,10 +2264,18 @@ impl AndroidRuntime {
     fn draw_resource_shape(
         resources: &ResourceCatalog,
         assets: &HashMap<String, Vec<u8>>,
+        images: &HashMap<u32, (u32, u32, Vec<u32>)>,
         resource_id: u32,
         canvas: &mut Canvas<'_>,
         left: i32, top: i32, right: i32, bottom: i32, alpha: i32,
     ) -> Result<(), String> {
+        if let Some((width, height, pixels)) = images.get(&resource_id) {
+            canvas.draw_image_argb_scaled_alpha(
+                pixels, *width, *height, left, top, right.max(left), bottom.max(top),
+                alpha.clamp(0, 255) as u8,
+            );
+            return Ok(());
+        }
         let path = resources.file(resource_id)
             .ok_or_else(|| format!("Drawable resource 0x{resource_id:08x} has no file path"))?;
         let bytes = assets.get(path)
@@ -2340,6 +2348,7 @@ impl AndroidRuntime {
     fn replay_guest_canvas_commands(
         heap: &ManagedHeap,
         assets: &HashMap<String, Vec<u8>>,
+        images: &HashMap<u32, (u32, u32, Vec<u32>)>,
         resources: &ResourceCatalog,
         canvas_id: u32,
         surface: &mut Surface,
@@ -2441,7 +2450,7 @@ impl AndroidRuntime {
                 }
                 13 => {
                     Self::draw_resource_shape(
-                        resources, assets, read("Arg0")?.as_int() as u32, &mut canvas,
+                        resources, assets, images, read("Arg0")?.as_int() as u32, &mut canvas,
                         read("Arg1")?.as_int(), read("Arg2")?.as_int(),
                         read("Arg3")?.as_int(), read("Arg4")?.as_int(),
                         read("Arg5")?.as_int(),
@@ -2531,7 +2540,7 @@ impl AndroidRuntime {
             let mut surface = Surface::new(width as u32, height as u32);
             surface.pixels.copy_from_slice(&initial);
             let commands = Self::replay_guest_canvas_commands(
-                &self.heap, &self.environment.assets.assets, &self.resources, canvas_id, &mut surface,
+                &self.heap, &self.environment.assets.assets, &self.image_assets, &self.resources, canvas_id, &mut surface,
             )?;
             for (index, pixel) in surface.pixels.into_iter().enumerate() {
                 self.heap.set_array_element(pixels_id, index as i32, Value::Int(pixel as i32))
@@ -2657,7 +2666,7 @@ impl AndroidRuntime {
             self.flush_guest_bitmap_canvases()?;
             let command_count = crate::canvas_jni::recorded_command_count(&self.heap, canvas_id)?;
             Self::replay_guest_canvas_commands(
-                &self.heap, &self.environment.assets.assets, &self.resources, canvas_id, &mut self.surface,
+                &self.heap, &self.environment.assets.assets, &self.image_assets, &self.resources, canvas_id, &mut self.surface,
             )?;
             self.heap.set_instance_field(canvas_id, "mStrideCommandCount", Value::Int(0))
                 .map_err(|error| format!("Guest Canvas queue reset failed: {:?}", error))?;
