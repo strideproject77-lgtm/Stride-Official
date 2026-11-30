@@ -16,10 +16,16 @@ fn next_java_math_random() -> f64 {
     let mut state = MATH_RANDOM_STATE.load(Ordering::Relaxed);
     loop {
         if state == 0 {
-            state = SystemTime::now().duration_since(UNIX_EPOCH)
+            let seed = SystemTime::now().duration_since(UNIX_EPOCH)
                 .map(|duration| duration.as_nanos() as u64)
                 .unwrap_or(0x9e37_79b9_7f4a_7c15)
                 .max(1);
+            state = match MATH_RANDOM_STATE.compare_exchange(
+                0, seed, Ordering::Relaxed, Ordering::Relaxed,
+            ) {
+                Ok(_) => seed,
+                Err(actual) => actual,
+            };
         }
         let mut next = state;
         next ^= next << 13;
