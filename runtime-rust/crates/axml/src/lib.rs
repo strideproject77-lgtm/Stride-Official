@@ -319,7 +319,17 @@ fn typed_attr(bytes: &[u8], offset: usize, pool: &StringPool) -> Result<Option<S
     match data_type {
         0x01 | 0x02 => Ok(Some(format!("@0x{data:08x}"))),
         0x03 => string_at(pool, data),
-        0x05 => Ok(Some(format!("~0x{data:08x}"))),
+        0x05 => {
+            let mantissa = (data & 0xffff_ff00) as i32;
+            let radix = ((data >> 4) & 0x3) as usize;
+            let multipliers = [1.0 / 256.0, 1.0 / 32768.0, 1.0 / 8388608.0, 1.0 / 2147483648.0];
+            let value = mantissa as f32 * multipliers[radix];
+            let unit = match data & 0xf {
+                0 => "px", 1 => "dp", 2 => "sp", 3 => "pt", 4 => "in", 5 => "mm",
+                _ => return Ok(None),
+            };
+            Ok(Some(format!("{value}{unit}")))
+        },
         0x10 => Ok(Some(data.to_string())),
         0x11 => Ok(Some(format!("0x{data:08x}"))),
         0x12 => Ok(Some((data != 0).to_string())),
@@ -882,6 +892,6 @@ mod typed_drawable_attribute_tests {
     fn preserves_android_dimension_complex_values_for_drawable_radii() {
         let pool = StringPool { strings: Vec::new() };
         let dimension = encoded_attribute(0x05, 0x0000_0501);
-        assert_eq!(typed_attr(&dimension, 0, &pool).unwrap().as_deref(), Some("~0x00000501"));
+        assert_eq!(typed_attr(&dimension, 0, &pool).unwrap().as_deref(), Some("5dp"));
     }
 }
