@@ -1950,10 +1950,9 @@ Repository/branch: `strideproject77-lgtm/Stride-Official`, `main` only. Infinity
 - The current shared-process JNI table is still a limited compatibility boundary, Bionic pthread entry points remain unsupported, and Android `__libc_init` / target process-entry ABI remain outstanding as recorded above.
 - The next workflow run is explicitly requested to package an unsigned IPA only after its Rust tests and iOS compile validation pass. No signing or installation is performed.
 
+## 2026-11-30 — ARM64 decoder fixes and extended instruction coverage (source-only)
 
-## 2026-11-30 — ARM64 interpreter coverage batch
-
-- Replaced the minimal ARM64 fallback with the supplied expanded decoder and unit-test suite.
-- Corrected exclusive load/store class decoding and added unsigned-offset FP/SIMD B/H/S/D/Q transfers, including 128-bit Q loads/stores.
-- Added regression tests for LDXR/STXR and Q-register transfer offsets.
-- CI validation is running for this main-branch update; no device compatibility claim is made until test/build results are reviewed.
+- Fixed two decoder bugs in `arm64_guest.rs` found by static review: exclusive load decode (LDXR/LDAXR/LDAR were routed to the STXR branch) and the dead/incorrect FP/SIMD unsigned-offset LDR/STR decoder.
+- Added `arm64_ext.rs` (fallback decoder + unit tests) and hooked it before the final `UnsupportedInstruction` return. See docs/ARM64-GUEST-INTERPRETER.md for coverage and gaps.
+- Not claimed: no local compile, Rust test run, device test or IPA build was performed. Run the Rust workspace tests in CI before treating this as verified. No app compatibility claim follows.
+- Next gaps for real APK native code: NEON integer/FP vector ops, LSE atomics, Bionic pthread mutex/cond/key bridging, `__libc_init`, JNI function-table callbacks.
