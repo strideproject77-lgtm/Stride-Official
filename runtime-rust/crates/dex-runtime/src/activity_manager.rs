@@ -130,6 +130,33 @@ impl ActivityManager {
         let obj_ref = vm.heap.allocate_instance(&class_name)
             .map_err(|error| format!("Activity instance allocation failed for {}: {:?}", class_name, error))?;
 
+
+
+        // 1. Pause and stop existing top activity if present
+        if let Some(task) = self.tasks.get_mut(self.current_task_index) {
+            if let Some(top) = task.top_mut() {
+                if top.state == ActivityLifecycleState::Resumed {
+                    top.state = ActivityLifecycleState::Paused;
+                    Self::dispatch_method(&top.class_name, "onPause", "()V", top.heap_object_ref, class_loader, vm)?;
+                    top.state = ActivityLifecycleState::Stopped;
+                    Self::dispatch_method(&top.class_name, "onStop", "()V", top.heap_object_ref, class_loader, vm)?;
+                }
+            }
+        }
+
+        // 2. Construct the new Activity record only after allocation succeeds.
+        let mut record = ActivityRecord {
+            record_id,
+            class_name: class_name.clone(),
+            intent,
+            state: ActivityLifecycleState::Created,
+            saved_instance_state: None,
+            heap_object_ref: Some(obj_ref),
+        };
+
+        // Run Java constructors first: Activity's constructor may initialize mIntent.
+        // Attach the real launch Intent afterwards, before any lifecycle callback.
+        Self::dispatch_constructor(&class_name, obj_ref, class_loader, vm)?;
         // Android attaches the launch Intent before Activity.onCreate is dispatched.
         // Keep a managed Intent object on the Activity so Activity.getIntent() can
         // return the same launch data to guest code during every lifecycle callback.
@@ -157,28 +184,6 @@ impl ActivityManager {
             .map_err(|error| format!("Activity Intent flags store failed: {:?}", error))?;
         vm.heap.set_instance_field(obj_ref, "mIntent", Value::Object(guest_intent))
             .map_err(|error| format!("Activity launch Intent attachment failed: {:?}", error))?;
-
-        // 1. Pause and stop existing top activity if present
-        if let Some(task) = self.tasks.get_mut(self.current_task_index) {
-            if let Some(top) = task.top_mut() {
-                if top.state == ActivityLifecycleState::Resumed {
-                    top.state = ActivityLifecycleState::Paused;
-                    Self::dispatch_method(&top.class_name, "onPause", "()V", top.heap_object_ref, class_loader, vm)?;
-                    top.state = ActivityLifecycleState::Stopped;
-                    Self::dispatch_method(&top.class_name, "onStop", "()V", top.heap_object_ref, class_loader, vm)?;
-                }
-            }
-        }
-
-        // 2. Construct the new Activity record only after allocation succeeds.
-        let mut record = ActivityRecord {
-            record_id,
-            class_name: class_name.clone(),
-            intent,
-            state: ActivityLifecycleState::Created,
-            saved_instance_state: None,
-            heap_object_ref: Some(obj_ref),
-        };
 
         // 3. Dispatch onCreate -> onStart -> onResume
         Self::dispatch_constructor(&class_name, obj_ref, class_loader, vm)?;
