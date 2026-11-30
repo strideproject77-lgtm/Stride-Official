@@ -255,7 +255,7 @@ struct StrideAppLibraryScreen: View {
                     ForEach(category.apps) { item in
                         Button { onSelect(item) } label: {
                             VStack(spacing: 7) {
-                                StrideAppLibraryIcon(data: item.iconData, accent: accent, size: 58)
+                                StrideLauncherIcon(data: item.iconData, accent: accent, size: 58)
                                 Text(item.displayName)
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(.primary)
@@ -305,7 +305,7 @@ struct StrideAppLibraryScreen: View {
                     ForEach(matchingApps) { item in
                         Button { onSelect(item) } label: {
                             HStack(spacing: 12) {
-                                StrideAppLibraryIcon(data: item.iconData, accent: accent, size: 39)
+                                StrideLauncherIcon(data: item.iconData, accent: accent, size: 39)
                                 Text(item.displayName)
                                     .font(.system(size: 14, weight: .medium))
                                     .foregroundStyle(.white)
