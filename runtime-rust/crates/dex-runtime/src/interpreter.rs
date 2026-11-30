@@ -3321,11 +3321,12 @@ mod tests {
         vm.attach_method_resolver(&references, &lookup);
         let report = vm.execute_method(1, &[Value::Object(source)], 32)
             .expect("array clone should execute");
-        let Value::Object(clone) = match report.stop_reason {
-            ExecutionStopReason::ReturnedValue(value) => value,
+        let clone = match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(id)) => id,
+            ExecutionStopReason::ReturnedValue(other) => {
+                panic!("array clone should return an object, got {:?}", other)
+            }
             other => panic!("expected cloned array result, got {:?}", other),
-        } else {
-            panic!("array clone should return an object");
         };
         assert_ne!(clone, source, "clone must allocate an independent array");
         assert_eq!(vm.heap.get(clone).unwrap().class_descriptor(), "[I");
