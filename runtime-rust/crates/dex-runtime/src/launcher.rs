@@ -2740,12 +2740,14 @@ impl AndroidRuntime {
             )?;
             self.heap.set_instance_field(canvas_id, "mStrideCommandCount", Value::Int(0))
                 .map_err(|error| format!("Guest Canvas queue reset failed: {:?}", error))?;
-            self.diagnostics.record_detailed(
-                DiagnosticSeverity::Info, "Graphics", "GUEST_CUSTOM_VIEW_ONDRAW_EXECUTED",
-                "App-owned custom View.onDraw(Canvas) executed and its drawing commands were replayed",
-                Some(&format!("class={} instructions={} commands={}", class_descriptor, report.steps_executed, command_count)),
-                None,
-            );
+            if self.managed_frame_count == 0 {
+                self.diagnostics.record_detailed(
+                    DiagnosticSeverity::Info, "Graphics", "GUEST_CUSTOM_VIEW_ONDRAW_EXECUTED",
+                    "App-owned custom View.onDraw(Canvas) executed and its drawing commands were replayed",
+                    Some(&format!("class={} instructions={} commands={}", class_descriptor, report.steps_executed, command_count)),
+                    None,
+                );
+            }
             rendered_any = true;
         }
         if rendered_any {
