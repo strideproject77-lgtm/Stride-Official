@@ -1,44 +1,54 @@
-//! Extended AArch64 instruction fallback for the bounded guest interpreter.
+//! Extended AArch64 instruction coverage for the guest interpreter.
 //!
-//! The primary interpreter always runs first. This module only handles encodings
-//! it does not recognize; unsupported encodings continue to fail closed.
-//! It is not a complete ARMv8-A emulator.
+//! `arm64_guest::run_aarch64_with_trap_handler` calls [`execute_extended`] only
+//! after every instruction class it already implements failed to match, so this
+//! module can never change the behaviour of an instruction that already worked.
+//!
+//! Added here (clang/NDK output uses all of these constantly):
+//! - HINT space (NOP/YIELD/PACIASP/AUTIASP/BTI...), DMB/DSB/ISB, CLREX
+//! - TBZ/TBNZ, MOVN, LSLV/LSRV/ASRV/RORV, RBIT/REV/REV16/REV32/CLZ/CLS
+//! - ADC/SBC (+flags), CCMP/CCMN, EXTR, ADD/SUB extended register
+//! - LDAR/STLR (+B/H), single-register pre/post-index and signed loads,
+//!   register-offset addressing (GPR and FP/SIMD), FP/SIMD LDP/STP/LDNP/STNP
+//! - Scalar FP (S/D): FADD/FSUB/FMUL/FDIV/FMAX/FMIN/FMAXNM/FMINNM/FNMUL,
+//!   FMADD/FMSUB/FNMADD/FNMSUB, FABS/FNEG/FSQRT/FRINT*, FCVT S<->D, FCMP/FCMPE,
+//!   FCSEL, FMOV immediate, SCVTF/UCVTF, FCVT{N,P,M,Z,A}{S,U}
+//!
+//! Still NOT implemented (fails closed with `UnsupportedInstruction`):
+//! NEON vector arithmetic/permutes/DUP/INS/MOVI, LSE atomics (LDADD/SWP/CAS),
+//! half-precision FP, crypto/CRC, PAC-authenticated returns.
 
 use crate::arm64_guest::{Arm64Cpu, Arm64Error, Arm64Flags, GuestMemory};
 
-fn sign_extend(value: u64, bits: u32) -> i64 {
-    ((value << (64 - bits)) as i64) >> (64 - bits)
-}
+type R<T> = Result<T, Arm64Error>;
 
-fn read_reg(cpu: &Arm64Cpu, index: u32, is_64: bool) -> Result<u64, Arm64Error> {
-    let value = if index < 31 { cpu.x[index as usize] } else { 0 };
+fn rd_reg(cpu: &Arm64Cpu, index: u32, is_64: bool, sp_allowed: bool) -> R<u64> {
+    let value = match index {
+        0..=30 => cpu.x[index as usize],
+        31 if sp_allowed => cpu.sp,
+        31 => 0,
+        _ => return Err(Arm64Error::InvalidRegister),
+    };
     Ok(if is_64 { value } else { value as u32 as u64 })
 }
 
-fn write_reg(cpu: &mut Arm64Cpu, index: u32, value: u64, is_64: bool) {
-    if index < 31 {
-        cpu.x[index as usize] = if is_64 { value } else { value as u32 as u64 };
+fn wr_reg(cpu: &mut Arm64Cpu, index: u32, value: u64, is_64: bool, sp_allowed: bool) -> R<()> {
+    let value = if is_64 { value } else { value as u32 as u64 };
+    match index {
+        0..=30 => cpu.x[index as usize] = value,
+        31 if sp_allowed => cpu.sp = value,
+        31 => {}
+        _ => return Err(Arm64Error::InvalidRegister),
     }
+    Ok(())
 }
 
-fn add_with_carry(a: u64, b: u64, carry_in: bool, is_64: bool) -> (u64, Arm64Flags) {
-    let width = if is_64 { 64u32 } else { 32u32 };
-    let mask = if is_64 { u64::MAX } else { u32::MAX as u64 };
-    let a = a & mask;
-    let b = b & mask;
-    let sum = a as u128 + b as u128 + u128::from(carry_in);
-    let result = sum as u64 & mask;
-    let sign = 1u64 << (width - 1);
-    (result, Arm64Flags {
-        negative: result & sign != 0,
-        zero: result == 0,
-        carry: ((sum >> width) & 1) != 0,
-        overflow: (!(a ^ b) & (a ^ result) & sign) != 0,
-    })
+fn sext(value: u64, bits: u32) -> i64 {
+    ((value << (64 - bits)) as i64) >> (64 - bits)
 }
 
-fn condition_holds(flags: Arm64Flags, cond: u32) -> bool {
-    match cond & 0xF {
+fn cond_holds(flags: Arm64Flags, cond: u32) -> bool {
+    match cond {
         0 => flags.zero,
         1 => !flags.zero,
         2 => flags.carry,
@@ -53,43 +63,103 @@ fn condition_holds(flags: Arm64Flags, cond: u32) -> bool {
         11 => flags.negative != flags.overflow,
         12 => !flags.zero && flags.negative == flags.overflow,
         13 => flags.zero || flags.negative != flags.overflow,
-        14 => true,
-        // NV is not a normal conditional-execution condition. Do not silently
-        // treat it as AL for this fallback.
+        14 | 15 => true,
         _ => false,
     }
 }
 
-pub(super) fn execute_extended(
+/// AArch64 AddWithCarry(): returns the result and the resulting NZCV flags.
+fn add_with_carry(a: u64, b: u64, carry_in: bool, is_64: bool) -> (u64, Arm64Flags) {
+    let bits: u32 = if is_64 { 64 } else { 32 };
+    let mask: u64 = if is_64 { u64::MAX } else { u32::MAX as u64 };
+    let a = a & mask;
+    let b = b & mask;
+    let sum = a as u128 + b as u128 + carry_in as u128;
+    let result = (sum as u64) & mask;
+    let sign = 1u64 << (bits - 1);
+    let flags = Arm64Flags {
+        negative: result & sign != 0,
+        zero: result == 0,
+        carry: (sum >> bits) & 1 != 0,
+        overflow: (!(a ^ b) & (a ^ result)) & sign != 0,
+    };
+    (result, flags)
+}
+
+fn mem_read(memory: &GuestMemory, address: u64, width: usize) -> R<u64> {
+    match width {
+        1 => Ok(memory.read_u8(address)? as u64),
+        2 => Ok(memory.read_u16(address)? as u64),
+        4 => Ok(memory.read_u32(address)? as u64),
+        8 => memory.read_u64(address),
+        _ => Err(Arm64Error::InvalidRegister),
+    }
+}
+
+fn mem_write(memory: &mut GuestMemory, address: u64, width: usize, value: u64) -> R<()> {
+    match width {
+        1 => memory.write_u8(address, value as u8),
+        2 => memory.write_u16(address, value as u16),
+        4 => memory.write_u32(address, value as u32),
+        8 => memory.write_u64(address, value),
+        _ => Err(Arm64Error::InvalidRegister),
+    }
+}
+
+fn vec_read(memory: &GuestMemory, address: u64, width: usize) -> R<u128> {
+    if width == 16 {
+        let lo = memory.read_u64(address)? as u128;
+        let high_address = address.checked_add(8).ok_or(Arm64Error::AddressOverflow)?;
+        let hi = memory.read_u64(high_address)? as u128;
+        Ok((hi << 64) | lo)
+    } else {
+        Ok(mem_read(memory, address, width)? as u128)
+    }
+}
+
+fn vec_write(memory: &mut GuestMemory, address: u64, width: usize, value: u128) -> R<()> {
+    if width == 16 {
+        memory.write_u64(address, value as u64)?;
+        let high_address = address.checked_add(8).ok_or(Arm64Error::AddressOverflow)?;
+        memory.write_u64(high_address, (value >> 64) as u64)
+    } else {
+        mem_write(memory, address, width, value as u64)
+    }
+}
+
+/// Try to execute one instruction the base interpreter did not recognise.
+/// `cpu.pc` already points at the next instruction; `current_pc` is this one.
+/// Returns `Ok(true)` when handled and `Ok(false)` when still unsupported.
+pub fn execute_extended(
     instruction: u32,
     current_pc: u64,
     cpu: &mut Arm64Cpu,
-    _memory: &mut GuestMemory,
-) -> Result<bool, Arm64Error> {
-    if execute_hint(instruction, cpu) {
+    memory: &mut GuestMemory,
+) -> R<bool> {
+    if system_hint(instruction, cpu) {
         return Ok(true);
     }
-    if execute_test_branch(instruction, current_pc, cpu)? {
+    if test_branch(instruction, current_pc, cpu)? {
         return Ok(true);
     }
-    if execute_integer(instruction, cpu)? {
+    if integer_alu(instruction, cpu)? {
         return Ok(true);
     }
-    Ok(false)
+    if load_store(instruction, cpu, memory)? {
+        return Ok(true);
+    }
+    fp_scalar(instruction, cpu)
 }
 
-fn execute_hint(instruction: u32, cpu: &mut Arm64Cpu) -> bool {
-    // Architectural HINT space: NOP/YIELD/WFE/WFI/SEV/SEVL, BTI and PAC
-    // hint encodings. PAC authentication is not implemented by this CPU model;
-    // callers must not interpret this as authenticated-pointer support.
+fn system_hint(instruction: u32, cpu: &mut Arm64Cpu) -> bool {
+    // HINT space: NOP, YIELD, WFE, SEV, PACIASP, AUTIASP, BTI, ... Treated as
+    // NOPs; PAC sign/authenticate pairs cancel out because neither is applied.
     if instruction & 0xFFFF_F01F == 0xD503_201F {
         return true;
     }
-    // DSB, DMB, ISB. This interpreter is currently single-threaded, so these
-    // preserve sequential execution but do not provide cross-thread atomics.
+    // Barriers and CLREX (op2: 010 CLREX, 100 DSB, 101 DMB, 110 ISB).
     if instruction & 0xFFFF_F01F == 0xD503_301F {
-        // CLREX shares the barrier encoding family with option bits 11:8 = 0xF.
-        if (instruction >> 8) & 0xF == 0xF {
+        if (instruction >> 5) & 0x7 == 2 {
             cpu.exclusive_monitor = None;
         }
         return true;
@@ -97,115 +167,103 @@ fn execute_hint(instruction: u32, cpu: &mut Arm64Cpu) -> bool {
     false
 }
 
-fn execute_test_branch(
-    instruction: u32,
-    current_pc: u64,
-    cpu: &mut Arm64Cpu,
-) -> Result<bool, Arm64Error> {
-    if instruction & 0x7E00_0000 != 0x3600_0000 {
-        return Ok(false);
+fn test_branch(instruction: u32, current_pc: u64, cpu: &mut Arm64Cpu) -> R<bool> {
+    // TBZ / TBNZ.
+    if instruction & 0x7E00_0000 == 0x3600_0000 {
+        let bit = ((instruction >> 31) << 5) | ((instruction >> 19) & 0x1F);
+        let branch_if_set = instruction & 0x0100_0000 != 0;
+        let delta = sext(((instruction >> 5) & 0x3FFF) as u64, 14) << 2;
+        let value = rd_reg(cpu, instruction & 0x1F, true, false)?;
+        let is_set = (value >> bit) & 1 != 0;
+        if is_set == branch_if_set {
+            cpu.pc = current_pc
+                .checked_add_signed(delta)
+                .ok_or(Arm64Error::AddressOverflow)?;
+        }
+        return Ok(true);
     }
-    let bit = ((instruction >> 26) & 0x20) | ((instruction >> 19) & 0x1F);
-    let is_64 = bit >= 32;
-    let rt = instruction & 0x1F;
-    let value = read_reg(cpu, rt, is_64)?;
-    let nonzero = instruction & 0x0100_0000 != 0;
-    let bit_set = ((value >> bit) & 1) != 0;
-    if bit_set == nonzero {
-        let delta = sign_extend(((instruction >> 5) & 0x3FFF) as u64, 14) << 2;
-        cpu.pc = current_pc.checked_add_signed(delta).ok_or(Arm64Error::AddressOverflow)?;
-    }
-    Ok(true)
+    Ok(false)
 }
 
-fn execute_integer(
-    instruction: u32,
-    cpu: &mut Arm64Cpu,
-) -> Result<bool, Arm64Error> {
+fn integer_alu(instruction: u32, cpu: &mut Arm64Cpu) -> R<bool> {
     let is_64 = instruction >> 31 != 0;
     let rm = (instruction >> 16) & 0x1F;
     let rn = (instruction >> 5) & 0x1F;
     let rd = instruction & 0x1F;
 
-    // MOVN (move wide with NOT).
+    // MOVN.
     if instruction & 0x7F80_0000 == 0x1280_0000 {
-        let hw = (instruction >> 21) & 3;
+        let hw = (instruction >> 21) & 0x3;
         if !is_64 && hw > 1 {
             return Ok(false);
         }
-        let immediate = ((instruction >> 5) & 0xFFFF) as u64;
-        write_reg(cpu, rd, !(immediate << (hw * 16)), is_64);
+        let imm = ((instruction >> 5) & 0xFFFF) as u64;
+        wr_reg(cpu, rd, !(imm << (hw * 16)), is_64, false)?;
         return Ok(true);
     }
 
-    // LSLV, LSRV, ASRV and RORV.
+    // LSLV / LSRV / ASRV / RORV.
     if instruction & 0x7FE0_F000 == 0x1AC0_2000 {
-        let operation = (instruction >> 10) & 3;
-        let width = if is_64 { 64u32 } else { 32u32 };
-        let amount = (read_reg(cpu, rm, is_64)? % width as u64) as u32;
-        let value = read_reg(cpu, rn, is_64)?;
+        let op = (instruction >> 10) & 0x3;
+        let value = rd_reg(cpu, rn, is_64, false)?;
+        let bits: u64 = if is_64 { 64 } else { 32 };
+        let amount = (rd_reg(cpu, rm, is_64, false)? % bits) as u32;
         let result = if is_64 {
-            match operation {
-                0 => value.wrapping_shl(amount),
-                1 => value.wrapping_shr(amount),
+            match op {
+                0 => value << amount,
+                1 => value >> amount,
                 2 => ((value as i64) >> amount) as u64,
                 _ => value.rotate_right(amount),
             }
         } else {
-            let value = value as u32;
-            (match operation {
-                0 => value.wrapping_shl(amount),
-                1 => value.wrapping_shr(amount),
-                2 => ((value as i32) >> amount) as u32,
-                _ => value.rotate_right(amount),
+            let v = value as u32;
+            (match op {
+                0 => v << amount,
+                1 => v >> amount,
+                2 => ((v as i32) >> amount) as u32,
+                _ => v.rotate_right(amount),
             }) as u64
         };
-        write_reg(cpu, rd, result, is_64);
+        wr_reg(cpu, rd, result, is_64, false)?;
         return Ok(true);
     }
 
-    // RBIT, REV16, REV32, REV, CLZ and CLS.
-    if instruction & 0x7FFF_0000 == 0x5AC0_0000 {
+    // Data-processing (1 source): RBIT, REV16, REV/REV32, CLZ, CLS.
+    if instruction & 0x7FFF_F000 == 0x5AC0_0000 {
         let opcode = (instruction >> 10) & 0x3F;
-        let value = read_reg(cpu, rn, is_64)?;
-        let result = match (is_64, opcode) {
-            (false, 0) => (value as u32).reverse_bits() as u64,
-            (true, 0) => value.reverse_bits(),
+        let v = rd_reg(cpu, rn, is_64, false)?;
+        let result: u64 = match (is_64, opcode) {
+            (true, 0) => v.reverse_bits(),
+            (false, 0) => (v as u32).reverse_bits() as u64,
+            (true, 1) => ((v & 0x00FF_00FF_00FF_00FF) << 8) | ((v >> 8) & 0x00FF_00FF_00FF_00FF),
             (false, 1) => {
-                let v = value as u32;
-                (((v & 0x00FF_00FF) << 8) | ((v >> 8) & 0x00FF_00FF)) as u64
+                let w = v as u32;
+                (((w & 0x00FF_00FF) << 8) | ((w >> 8) & 0x00FF_00FF)) as u64
             }
-            (true, 1) => {
-                (value & 0x00FF_00FF_00FF_00FF) << 8
-                    | ((value >> 8) & 0x00FF_00FF_00FF_00FF)
-            }
-            (false, 2) => (value as u32).swap_bytes() as u64,
+            (false, 2) => (v as u32).swap_bytes() as u64,
             (true, 2) => {
-                (value as u32).swap_bytes() as u64
-                    | (((value >> 32) as u32).swap_bytes() as u64) << 32
+                ((v as u32).swap_bytes() as u64) | (((v >> 32) as u32).swap_bytes() as u64) << 32
             }
-            (true, 3) => value.swap_bytes(),
-            (false, 4) => (value as u32).leading_zeros() as u64,
-            (true, 4) => value.leading_zeros() as u64,
+            (true, 3) => v.swap_bytes(),
+            (true, 4) => v.leading_zeros() as u64,
+            (false, 4) => (v as u32).leading_zeros() as u64,
+            (true, 5) => (v ^ (((v as i64) >> 63) as u64)).leading_zeros() as u64 - 1,
             (false, 5) => {
-                let v = value as u32;
-                (v ^ ((v as i32 >> 31) as u32)).leading_zeros().saturating_sub(1) as u64
-            }
-            (true, 5) => {
-                (value ^ ((value as i64 >> 63) as u64)).leading_zeros().saturating_sub(1) as u64
+                let w = v as u32;
+                (w ^ (((w as i32) >> 31) as u32)).leading_zeros() as u64 - 1
             }
             _ => return Ok(false),
         };
-        write_reg(cpu, rd, result, is_64);
+        wr_reg(cpu, rd, result, is_64, false)?;
         return Ok(true);
     }
 
-    // ADC/ADCS/SBC/SBCS.
+    // ADC / ADCS / SBC / SBCS.
     if instruction & 0x1FE0_FC00 == 0x1A00_0000 {
         let subtract = instruction & 0x4000_0000 != 0;
         let set_flags = instruction & 0x2000_0000 != 0;
-        let a = read_reg(cpu, rn, is_64)?;
-        let b = read_reg(cpu, rm, is_64)?;
+        let a = rd_reg(cpu, rn, is_64, false)?;
+        let b = rd_reg(cpu, rm, is_64, false)?;
         let (result, flags) = if subtract {
             add_with_carry(a, !b, cpu.flags.carry, is_64)
         } else {
@@ -214,44 +272,21 @@ fn execute_integer(
         if set_flags {
             cpu.flags = flags;
         }
-        write_reg(cpu, rd, result, is_64);
+        wr_reg(cpu, rd, result, is_64, false)?;
         return Ok(true);
     }
 
-    // EXTR (including the ROR immediate alias).
-    if instruction & 0x7FA0_0000 == 0x1380_0000 {
-        let n = instruction & 0x0040_0000 != 0;
-        if n != is_64 {
-            return Ok(false);
-        }
-        let lsb = (instruction >> 10) & 0x3F;
-        if !is_64 && lsb >= 32 {
-            return Ok(false);
-        }
-        let high = read_reg(cpu, rn, is_64)?;
-        let low = read_reg(cpu, rm, is_64)?;
-        let result = if lsb == 0 {
-            low
-        } else if is_64 {
-            (low >> lsb) | (high << (64 - lsb))
-        } else {
-            (((low as u32) >> lsb) | ((high as u32) << (32 - lsb))) as u64
-        };
-        write_reg(cpu, rd, result, is_64);
-        return Ok(true);
-    }
-
-    // Conditional compare, register and immediate forms.
+    // CCMP / CCMN (register and immediate).
     if instruction & 0x3FE0_0410 == 0x3A40_0000 {
         let subtract = instruction & 0x4000_0000 != 0;
-        let immediate = instruction & 0x0800 != 0;
+        let immediate_form = instruction & 0x0800 != 0;
         let cond = (instruction >> 12) & 0xF;
-        if condition_holds(cpu.flags, cond) {
-            let a = read_reg(cpu, rn, is_64)?;
-            let b = if immediate {
+        if cond_holds(cpu.flags, cond) {
+            let a = rd_reg(cpu, rn, is_64, false)?;
+            let b = if immediate_form {
                 ((instruction >> 16) & 0x1F) as u64
             } else {
-                read_reg(cpu, rm, is_64)?
+                rd_reg(cpu, rm, is_64, false)?
             };
             let (_, flags) = if subtract {
                 add_with_carry(a, !b, true, is_64)
@@ -271,59 +306,694 @@ fn execute_integer(
         return Ok(true);
     }
 
+    // EXTR (ROR immediate is the Rn == Rm alias).
+    if instruction & 0x7FA0_0000 == 0x1380_0000 {
+        if (instruction & 0x0040_0000 != 0) != is_64 {
+            return Ok(false);
+        }
+        let lsb = (instruction >> 10) & 0x3F;
+        if !is_64 && lsb >= 32 {
+            return Ok(false);
+        }
+        let hi = rd_reg(cpu, rn, is_64, false)?;
+        let lo = rd_reg(cpu, rm, is_64, false)?;
+        let result = if lsb == 0 {
+            lo
+        } else if is_64 {
+            (lo >> lsb) | (hi << (64 - lsb))
+        } else {
+            (((lo as u32) >> lsb) | ((hi as u32) << (32 - lsb))) as u64
+        };
+        wr_reg(cpu, rd, result, is_64, false)?;
+        return Ok(true);
+    }
+
+    // ADD / SUB (extended register), including flag-setting forms.
+    if instruction & 0x1FE0_0000 == 0x0B20_0000 {
+        let subtract = instruction & 0x4000_0000 != 0;
+        let set_flags = instruction & 0x2000_0000 != 0;
+        let option = (instruction >> 13) & 0x7;
+        let shift = (instruction >> 10) & 0x7;
+        if shift > 4 {
+            return Ok(false);
+        }
+        let m = rd_reg(cpu, rm, true, false)?;
+        let extended = match option {
+            0 => m & 0xFF,
+            1 => m & 0xFFFF,
+            2 => m & 0xFFFF_FFFF,
+            3 => m,
+            4 => (m as u8 as i8 as i64) as u64,
+            5 => (m as u16 as i16 as i64) as u64,
+            6 => (m as u32 as i32 as i64) as u64,
+            _ => m,
+        };
+        let rhs = extended << shift;
+        let a = rd_reg(cpu, rn, is_64, true)?;
+        let (result, flags) = if subtract {
+            add_with_carry(a, !rhs, true, is_64)
+        } else {
+            add_with_carry(a, rhs, false, is_64)
+        };
+        if set_flags {
+            cpu.flags = flags;
+        }
+        wr_reg(cpu, rd, result, is_64, !set_flags)?;
+        return Ok(true);
+    }
+
     Ok(false)
 }
 
+#[derive(Clone, Copy)]
+struct Access {
+    width: usize,
+    vector: bool,
+    load: bool,
+    signed: bool,
+    dest64: bool,
+    prefetch: bool,
+}
+
+/// Decode size/opc/V of a single-register load/store into a transfer shape.
+fn decode_single(instruction: u32) -> Option<Access> {
+    let size = instruction >> 30;
+    let opc = (instruction >> 22) & 0x3;
+    if instruction & 0x0400_0000 != 0 {
+        let (width, load) = match (size, opc) {
+            (0, 0) => (1usize, false),
+            (0, 1) => (1, true),
+            (1, 0) => (2, false),
+            (1, 1) => (2, true),
+            (2, 0) => (4, false),
+            (2, 1) => (4, true),
+            (3, 0) => (8, false),
+            (3, 1) => (8, true),
+            (0, 2) => (16, false),
+            (0, 3) => (16, true),
+            _ => return None,
+        };
+        return Some(Access { width, vector: true, load, signed: false, dest64: false, prefetch: false });
+    }
+    let width = 1usize << size;
+    match opc {
+        0 => Some(Access { width, vector: false, load: false, signed: false, dest64: size == 3, prefetch: false }),
+        1 => Some(Access { width, vector: false, load: true, signed: false, dest64: size == 3, prefetch: false }),
+        2 => {
+            if size == 3 {
+                Some(Access { width, vector: false, load: true, signed: false, dest64: true, prefetch: true })
+            } else {
+                Some(Access { width, vector: false, load: true, signed: true, dest64: true, prefetch: false })
+            }
+        }
+        _ => {
+            if size >= 2 {
+                None
+            } else {
+                Some(Access { width, vector: false, load: true, signed: true, dest64: false, prefetch: false })
+            }
+        }
+    }
+}
+
+fn transfer(access: Access, rt: u32, address: u64, cpu: &mut Arm64Cpu, memory: &mut GuestMemory) -> R<()> {
+    if access.prefetch {
+        return Ok(());
+    }
+    if access.vector {
+        let r = rt as usize;
+        if access.load {
+            cpu.v[r] = vec_read(memory, address, access.width)?;
+        } else {
+            let value = cpu.v[r];
+            vec_write(memory, address, access.width, value)?;
+        }
+        return Ok(());
+    }
+    if access.load {
+        let raw = mem_read(memory, address, access.width)?;
+        let value = if access.signed {
+            match access.width {
+                1 => raw as u8 as i8 as i64 as u64,
+                2 => raw as u16 as i16 as i64 as u64,
+                _ => raw as u32 as i32 as i64 as u64,
+            }
+        } else {
+            raw
+        };
+        wr_reg(cpu, rt, value, access.dest64, false)
+    } else {
+        let value = rd_reg(cpu, rt, access.dest64, false)?;
+        mem_write(memory, address, access.width, value)
+    }
+}
+
+fn load_store(instruction: u32, cpu: &mut Arm64Cpu, memory: &mut GuestMemory) -> R<bool> {
+    let rn = (instruction >> 5) & 0x1F;
+    let rt = instruction & 0x1F;
+
+    // LDAR / STLR (and B/H forms). No exclusive monitor involvement.
+    if instruction & 0x3FBF_FC00 == 0x089F_FC00 {
+        let width = 1usize << (instruction >> 30);
+        let load = instruction & 0x0040_0000 != 0;
+        let address = rd_reg(cpu, rn, true, true)?;
+        if load {
+            let value = mem_read(memory, address, width)?;
+            wr_reg(cpu, rt, value, width == 8, false)?;
+        } else {
+            let value = rd_reg(cpu, rt, width == 8, false)?;
+            mem_write(memory, address, width, value)?;
+        }
+        return Ok(true);
+    }
+
+    // Single register: unscaled (signed/FP forms), post-index and pre-index.
+    if instruction & 0x3B20_0000 == 0x3800_0000 {
+        let mode = (instruction >> 10) & 0x3;
+        if mode == 2 {
+            return Ok(false);
+        }
+        let access = match decode_single(instruction) {
+            Some(a) => a,
+            None => return Ok(false),
+        };
+        let imm = sext(((instruction >> 12) & 0x1FF) as u64, 9);
+        let base = rd_reg(cpu, rn, true, true)?;
+        let updated = base.checked_add_signed(imm).ok_or(Arm64Error::AddressOverflow)?;
+        let address = if mode == 1 { base } else { updated };
+        transfer(access, rt, address, cpu, memory)?;
+        if mode != 0 {
+            wr_reg(cpu, rn, updated, true, true)?;
+        }
+        return Ok(true);
+    }
+
+    // Single register: register offset (UXTW / LSL / SXTW / SXTX).
+    if instruction & 0x3B20_0C00 == 0x3820_0800 {
+        let access = match decode_single(instruction) {
+            Some(a) => a,
+            None => return Ok(false),
+        };
+        let option = (instruction >> 13) & 0x7;
+        let scaled = instruction & 0x1000 != 0;
+        let rm = (instruction >> 16) & 0x1F;
+        let offset = match option {
+            2 => rd_reg(cpu, rm, false, false)?,
+            3 | 7 => rd_reg(cpu, rm, true, false)?,
+            6 => rd_reg(cpu, rm, false, false)? as u32 as i32 as i64 as u64,
+            _ => return Ok(false),
+        };
+        let shift = if scaled { access.width.trailing_zeros() } else { 0 };
+        let base = rd_reg(cpu, rn, true, true)?;
+        let address = base.wrapping_add(offset << shift);
+        transfer(access, rt, address, cpu, memory)?;
+        return Ok(true);
+    }
+
+    // FP/SIMD load/store pair: LDP/STP/LDNP/STNP of S, D and Q registers.
+    if instruction & 0x3E00_0000 == 0x2C00_0000 {
+        let width = match instruction >> 30 {
+            0 => 4usize,
+            1 => 8,
+            2 => 16,
+            _ => return Ok(false),
+        };
+        let mode = (instruction >> 23) & 0x3; // 0 no-allocate, 1 post, 2 offset, 3 pre
+        let load = instruction & 0x0040_0000 != 0;
+        let imm = sext(((instruction >> 15) & 0x7F) as u64, 7) * width as i64;
+        let rt2 = ((instruction >> 10) & 0x1F) as usize;
+        let first = rt as usize;
+        let base = rd_reg(cpu, rn, true, true)?;
+        let updated = base.checked_add_signed(imm).ok_or(Arm64Error::AddressOverflow)?;
+        let address = if mode == 1 { base } else { updated };
+        let second_address = address.checked_add(width as u64).ok_or(Arm64Error::AddressOverflow)?;
+        if load {
+            cpu.v[first] = vec_read(memory, address, width)?;
+            cpu.v[rt2] = vec_read(memory, second_address, width)?;
+        } else {
+            let a = cpu.v[first];
+            let b = cpu.v[rt2];
+            vec_write(memory, address, width, a)?;
+            vec_write(memory, second_address, width, b)?;
+        }
+        if mode == 1 || mode == 3 {
+            wr_reg(cpu, rn, updated, true, true)?;
+        }
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+macro_rules! float_ops {
+    ($binary:ident, $round:ident, $t:ty) => {
+        fn $binary(opcode: u32, a: $t, b: $t) -> Option<$t> {
+            let max = |a: $t, b: $t| -> $t {
+                if a.is_nan() || b.is_nan() {
+                    <$t>::NAN
+                } else if a > b {
+                    a
+                } else if b > a {
+                    b
+                } else if a.is_sign_negative() {
+                    b
+                } else {
+                    a
+                }
+            };
+            let min = |a: $t, b: $t| -> $t {
+                if a.is_nan() || b.is_nan() {
+                    <$t>::NAN
+                } else if a < b {
+                    a
+                } else if b < a {
+                    b
+                } else if a.is_sign_negative() {
+                    a
+                } else {
+                    b
+                }
+            };
+            Some(match opcode {
+                0 => a * b,
+                1 => a / b,
+                2 => a + b,
+                3 => a - b,
+                4 => max(a, b),
+                5 => min(a, b),
+                6 => {
+                    if a.is_nan() && !b.is_nan() {
+                        b
+                    } else if b.is_nan() && !a.is_nan() {
+                        a
+                    } else {
+                        max(a, b)
+                    }
+                }
+                7 => {
+                    if a.is_nan() && !b.is_nan() {
+                        b
+                    } else if b.is_nan() && !a.is_nan() {
+                        a
+                    } else {
+                        min(a, b)
+                    }
+                }
+                8 => -(a * b),
+                _ => return None,
+            })
+        }
+
+        fn $round(opcode: u32, x: $t) -> Option<$t> {
+            Some(match opcode {
+                // FRINTN, FRINTX and FRINTI (default rounding mode: ties-to-even).
+                8 | 14 | 15 => {
+                    let frac = x - x.trunc();
+                    if frac.abs() == 0.5 {
+                        2.0 * (x / 2.0).round()
+                    } else {
+                        x.round()
+                    }
+                }
+                9 => x.ceil(),
+                10 => x.floor(),
+                11 => x.trunc(),
+                12 => x.round(),
+                _ => return None,
+            })
+        }
+    };
+}
+
+float_ops!(fp_binary_f32, fp_round_f32, f32);
+float_ops!(fp_binary_f64, fp_round_f64, f64);
+
+fn round_ties_even_f64(x: f64) -> f64 {
+    let frac = x - x.trunc();
+    if frac.abs() == 0.5 {
+        2.0 * (x / 2.0).round()
+    } else {
+        x.round()
+    }
+}
+
+fn expand_fp_imm8(imm8: u32, double: bool) -> u64 {
+    let sign = ((imm8 >> 7) & 1) as u64;
+    let b6 = ((imm8 >> 6) & 1) as u64;
+    let low = ((imm8 >> 4) & 0x3) as u64;
+    let frac = (imm8 & 0xF) as u64;
+    if double {
+        let exp = ((1 - b6) << 10) | ((b6 * 0xFF) << 2) | low;
+        (sign << 63) | (exp << 52) | (frac << 48)
+    } else {
+        let exp = ((1 - b6) << 7) | ((b6 * 0x1F) << 2) | low;
+        (sign << 31) | (exp << 23) | (frac << 19)
+    }
+}
+
+fn s_of(cpu: &Arm64Cpu, r: usize) -> f32 {
+    f32::from_bits(cpu.v[r] as u32)
+}
+
+fn d_of(cpu: &Arm64Cpu, r: usize) -> f64 {
+    f64::from_bits(cpu.v[r] as u64)
+}
+
+fn fp_scalar(instruction: u32, cpu: &mut Arm64Cpu) -> R<bool> {
+    let ftype = (instruction >> 22) & 0x3;
+    let rd_index = instruction & 0x1F;
+    let rd = rd_index as usize;
+    let rn_index = (instruction >> 5) & 0x1F;
+    let rn = rn_index as usize;
+    let rm = ((instruction >> 16) & 0x1F) as usize;
+
+    // FP data-processing (2 source).
+    if instruction & 0xFF20_0C00 == 0x1E20_0800 {
+        let opcode = (instruction >> 12) & 0xF;
+        match ftype {
+            0 => match fp_binary_f32(opcode, s_of(cpu, rn), s_of(cpu, rm)) {
+                Some(r) => cpu.v[rd] = r.to_bits() as u128,
+                None => return Ok(false),
+            },
+            1 => match fp_binary_f64(opcode, d_of(cpu, rn), d_of(cpu, rm)) {
+                Some(r) => cpu.v[rd] = r.to_bits() as u128,
+                None => return Ok(false),
+            },
+            _ => return Ok(false),
+        }
+        return Ok(true);
+    }
+
+    // FP data-processing (1 source): FMOV, FABS, FNEG, FSQRT, FCVT, FRINT*.
+    if instruction & 0xFF20_7C00 == 0x1E20_4000 {
+        let opcode = (instruction >> 15) & 0x3F;
+        let bits = cpu.v[rn];
+        match (ftype, opcode) {
+            (0, 0) => cpu.v[rd] = bits & 0xFFFF_FFFF,
+            (1, 0) => cpu.v[rd] = bits & 0xFFFF_FFFF_FFFF_FFFF,
+            (0, 1) => cpu.v[rd] = (bits as u32 & 0x7FFF_FFFF) as u128,
+            (1, 1) => cpu.v[rd] = (bits as u64 & 0x7FFF_FFFF_FFFF_FFFF) as u128,
+            (0, 2) => cpu.v[rd] = ((bits as u32) ^ 0x8000_0000) as u128,
+            (1, 2) => cpu.v[rd] = ((bits as u64) ^ 0x8000_0000_0000_0000) as u128,
+            (0, 3) => cpu.v[rd] = s_of(cpu, rn).sqrt().to_bits() as u128,
+            (1, 3) => cpu.v[rd] = d_of(cpu, rn).sqrt().to_bits() as u128,
+            (0, 5) => cpu.v[rd] = (s_of(cpu, rn) as f64).to_bits() as u128,
+            (1, 4) => cpu.v[rd] = (d_of(cpu, rn) as f32).to_bits() as u128,
+            (0, 8..=15) => match fp_round_f32(opcode, s_of(cpu, rn)) {
+                Some(r) => cpu.v[rd] = r.to_bits() as u128,
+                None => return Ok(false),
+            },
+            (1, 8..=15) => match fp_round_f64(opcode, d_of(cpu, rn)) {
+                Some(r) => cpu.v[rd] = r.to_bits() as u128,
+                None => return Ok(false),
+            },
+            _ => return Ok(false),
+        }
+        return Ok(true);
+    }
+
+    // FCMP / FCMPE (register or compare-with-zero).
+    if instruction & 0xFF20_FC07 == 0x1E20_2000 {
+        let with_zero = instruction & 0x08 != 0;
+        let (a, b) = match ftype {
+            0 => (
+                s_of(cpu, rn) as f64,
+                if with_zero { 0.0 } else { s_of(cpu, rm) as f64 },
+            ),
+            1 => (d_of(cpu, rn), if with_zero { 0.0 } else { d_of(cpu, rm) }),
+            _ => return Ok(false),
+        };
+        cpu.flags = if a.is_nan() || b.is_nan() {
+            Arm64Flags { negative: false, zero: false, carry: true, overflow: true }
+        } else if a == b {
+            Arm64Flags { negative: false, zero: true, carry: true, overflow: false }
+        } else if a < b {
+            Arm64Flags { negative: true, zero: false, carry: false, overflow: false }
+        } else {
+            Arm64Flags { negative: false, zero: false, carry: true, overflow: false }
+        };
+        return Ok(true);
+    }
+
+    // FCSEL.
+    if instruction & 0xFF20_0C00 == 0x1E20_0C00 {
+        let cond = (instruction >> 12) & 0xF;
+        let source = if cond_holds(cpu.flags, cond) { rn } else { rm };
+        match ftype {
+            0 => cpu.v[rd] = cpu.v[source] & 0xFFFF_FFFF,
+            1 => cpu.v[rd] = cpu.v[source] & 0xFFFF_FFFF_FFFF_FFFF,
+            _ => return Ok(false),
+        }
+        return Ok(true);
+    }
+
+    // FMOV (scalar immediate).
+    if instruction & 0xFF20_1FE0 == 0x1E20_1000 {
+        let imm8 = (instruction >> 13) & 0xFF;
+        match ftype {
+            0 => cpu.v[rd] = expand_fp_imm8(imm8, false) as u128,
+            1 => cpu.v[rd] = expand_fp_imm8(imm8, true) as u128,
+            _ => return Ok(false),
+        }
+        return Ok(true);
+    }
+
+    // Conversions between floating point and integer (not the FMOV forms).
+    if instruction & 0x7F20_FC00 == 0x1E20_0000 {
+        let sf = instruction >> 31 != 0;
+        let rmode = (instruction >> 19) & 0x3;
+        let opcode = (instruction >> 16) & 0x7;
+        match (rmode, opcode) {
+            (0, 2) | (0, 3) => {
+                // SCVTF / UCVTF.
+                let raw = rd_reg(cpu, rn_index, sf, false)?;
+                let signed = opcode == 2;
+                match ftype {
+                    0 => {
+                        let v: f32 = if signed {
+                            if sf { raw as i64 as f32 } else { raw as u32 as i32 as f32 }
+                        } else if sf {
+                            raw as f32
+                        } else {
+                            raw as u32 as f32
+                        };
+                        cpu.v[rd] = v.to_bits() as u128;
+                    }
+                    1 => {
+                        let v: f64 = if signed {
+                            if sf { raw as i64 as f64 } else { raw as u32 as i32 as f64 }
+                        } else if sf {
+                            raw as f64
+                        } else {
+                            raw as u32 as f64
+                        };
+                        cpu.v[rd] = v.to_bits() as u128;
+                    }
+                    _ => return Ok(false),
+                }
+                return Ok(true);
+            }
+            (_, 0) | (_, 1) | (0, 4) | (0, 5) => {
+                // FCVT{N,P,M,Z,A}{S,U}: round, then saturating convert (NaN -> 0).
+                let x: f64 = match ftype {
+                    0 => s_of(cpu, rn) as f64,
+                    1 => d_of(cpu, rn),
+                    _ => return Ok(false),
+                };
+                let rounded = match (rmode, opcode) {
+                    (0, 0) | (0, 1) => round_ties_even_f64(x),
+                    (1, _) => x.ceil(),
+                    (2, _) => x.floor(),
+                    (3, _) => x.trunc(),
+                    _ => x.round(),
+                };
+                let signed = opcode == 0 || opcode == 4;
+                let value: u64 = if signed {
+                    if sf { rounded as i64 as u64 } else { rounded as i32 as u32 as u64 }
+                } else if sf {
+                    rounded as u64
+                } else {
+                    rounded as u32 as u64
+                };
+                wr_reg(cpu, rd_index, value, sf, false)?;
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        }
+    }
+
+    // FMADD / FMSUB / FNMADD / FNMSUB (fused multiply-add).
+    if instruction & 0xFF00_0000 == 0x1F00_0000 {
+        let o1 = instruction & 0x0020_0000 != 0;
+        let o0 = instruction & 0x0000_8000 != 0;
+        let negate_product = o1 != o0;
+        let negate_addend = o1;
+        let ra = ((instruction >> 10) & 0x1F) as usize;
+        match ftype {
+            0 => {
+                let n = s_of(cpu, rn);
+                let m = s_of(cpu, rm);
+                let a = s_of(cpu, ra);
+                let n = if negate_product { -n } else { n };
+                let a = if negate_addend { -a } else { a };
+                cpu.v[rd] = n.mul_add(m, a).to_bits() as u128;
+            }
+            1 => {
+                let n = d_of(cpu, rn);
+                let m = d_of(cpu, rm);
+                let a = d_of(cpu, ra);
+                let n = if negate_product { -n } else { n };
+                let a = if negate_addend { -a } else { a };
+                cpu.v[rd] = n.mul_add(m, a).to_bits() as u128;
+            }
+            _ => return Ok(false),
+        }
+        return Ok(true);
+    }
+
+    Ok(false)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::arm64_guest::{run_aarch64, Arm64StopReason};
 
     const RET: u32 = 0xD65F_03C0;
+    const DATA: u64 = 0x1100;
 
-    fn run(code: &[u32], cpu: &mut Arm64Cpu) {
-        let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
-        let mut memory = GuestMemory::from_bytes(0x1000, bytes).unwrap();
-        let report = run_aarch64(cpu, &mut memory, 0x1000, 128).unwrap();
+    /// 4 KiB guest image at 0x1000: code at the start, scratch data from 0x1100.
+    fn machine(code: &[u32]) -> GuestMemory {
+        let mut bytes = vec![0u8; 0x1000];
+        for (i, word) in code.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        GuestMemory::from_bytes(0x1000, bytes).unwrap()
+    }
+
+    fn run(cpu: &mut Arm64Cpu, memory: &mut GuestMemory) {
+        let report = run_aarch64(cpu, memory, 0x1000, 500).expect("program should execute");
         assert_eq!(report.stop_reason, Arm64StopReason::Halted);
     }
 
+    fn s(value: f32) -> u128 {
+        value.to_bits() as u128
+    }
+
+    fn d(value: f64) -> u128 {
+        value.to_bits() as u128
+    }
+
+    fn fppair(opc: u32, load: u32, mode: u32, rt: u32, rt2: u32, rn: u32, imm7: i32) -> u32 {
+        (opc << 30)
+            | 0x2C00_0000
+            | (mode << 23)
+            | (load << 22)
+            | (((imm7 as u32) & 0x7F) << 15)
+            | (rt2 << 10)
+            | (rn << 5)
+            | rt
+    }
+
     #[test]
-    fn movn_variable_shift_and_bit_reverse_execute() {
+    fn hints_barriers_and_pac_are_nops() {
+        // PACIASP, BTI c, DMB ISH, AUTIASP, RET
+        let code = [0xD503_233F, 0xD503_245F, 0xD503_3BBF, 0xD503_23BF, RET];
+        let mut memory = machine(&code);
         let mut cpu = Arm64Cpu::default();
-        cpu.x[2] = 1;
-        cpu.x[3] = 4;
-        cpu.x[6] = 1;
-        run(&[0x9280_0000, 0x9AC3_2044, 0xDAC0_00C7, RET], &mut cpu);
+        run(&mut cpu, &mut memory);
+    }
+
+    #[test]
+    fn tbz_and_tbnz_branch_on_bit_value() {
+        let code = [
+            0xD280_0200, // MOVZ X0,#0x10
+            0x3720_0040, // TBNZ X0,#4,+8 (taken)
+            0xD280_0021, // MOVZ X1,#1 (skipped)
+            0x3618_0040, // TBZ  X0,#3,+8 (taken)
+            0xD280_0042, // MOVZ X2,#2 (skipped)
+            0xD280_0063, // MOVZ X3,#3
+            RET,
+        ];
+        let mut memory = machine(&code);
+        let mut cpu = Arm64Cpu::default();
+        run(&mut cpu, &mut memory);
+        assert_eq!((cpu.x[1], cpu.x[2], cpu.x[3]), (0, 0, 3));
+    }
+
+    #[test]
+    fn movn_variable_shifts_and_clz() {
+        let code = [
+            0x9280_0000, // MOVN X0,#0
+            0x1280_0201, // MOVN W1,#0x10
+            0xD280_0022, // MOVZ X2,#1
+            0xD280_0083, // MOVZ X3,#4
+            0x9AC3_2044, // LSLV X4,X2,X3
+            0x9AC3_2485, // LSRV X5,X4,X3
+            0xD280_2006, // MOVZ X6,#0x100
+            0xDAC0_10C7, // CLZ  X7,X6
+            RET,
+        ];
+        let mut memory = machine(&code);
+        let mut cpu = Arm64Cpu::default();
+        run(&mut cpu, &mut memory);
         assert_eq!(cpu.x[0], u64::MAX);
+        assert_eq!(cpu.x[1], 0xFFFF_FFEF);
         assert_eq!(cpu.x[4], 16);
-        assert_eq!(cpu.x[7], 1u64 << 63);
+        assert_eq!(cpu.x[5], 1);
+        assert_eq!(cpu.x[7], 55);
     }
 
     #[test]
-    fn tbz_branches_on_selected_bit() {
+    fn rev_swaps_bytes() {
+        let code = [0x5AC0_0802, RET]; // REV W2,W0
+        let mut memory = machine(&code);
         let mut cpu = Arm64Cpu::default();
-        cpu.x[0] = 1;
-        run(&[0x3600_0040, 0xD280_0021, RET, 0xD280_0042, RET], &mut cpu);
-        assert_eq!(cpu.x[1], 1);
+        cpu.x[0] = 0x1122_3344;
+        run(&mut cpu, &mut memory);
+        assert_eq!(cpu.x[2], 0x4433_2211);
+    }
+
+    #[test]
+    fn adc_ccmp_extr_and_extended_add() {
+        let code = [
+            0x9280_0001, // MOVN X1,#0 (all ones)
+            0xD280_0020, // MOVZ X0,#1
+            0xAB01_0002, // ADDS X2,X0,X1   -> 0 with carry and zero set
+            0x9A1F_03E3, // ADC  X3,XZR,XZR -> carry (1)
+            0xFA40_1804, // CCMP X0,#0,#4,NE (NE is false -> NZCV = 0100)
+            0x93C0_1004, // EXTR X4,X0,X0,#4 (ROR #4)
+            0x8B26_4825, // ADD  X5,X1,W6,UXTW #2
+            RET,
+        ];
+        let mut memory = machine(&code);
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[6] = 0xFFFF_FFFF_0000_0003; // UXTW keeps only the low 32 bits
+        run(&mut cpu, &mut memory);
         assert_eq!(cpu.x[2], 0);
+        assert_eq!(cpu.x[3], 1);
+        assert!(cpu.flags.zero && !cpu.flags.carry && !cpu.flags.negative && !cpu.flags.overflow);
+        assert_eq!(cpu.x[4], 0x1000_0000_0000_0000);
+        assert_eq!(cpu.x[5], u64::MAX.wrapping_add(12));
     }
 
     #[test]
-    fn adc_and_ccmp_preserve_and_update_nzcv() {
+    fn register_offset_and_indexed_loads_and_stores() {
+        let code = [
+            0xF862_7820, // LDR X0,[X1,X2,LSL #3]
+            0xF800_8467, // STR X7,[X3],#8   (post-index)
+            0xF85F_8C64, // LDR X4,[X3,#-8]! (pre-index)
+            RET,
+        ];
+        let mut memory = machine(&code);
+        memory.write_u64(DATA + 16, 0x1234).unwrap();
         let mut cpu = Arm64Cpu::default();
-        cpu.flags.carry = true;
-        run(&[0x9A02_0001, RET], &mut cpu);
-        assert_eq!(cpu.x[1], 1);
-        assert!(cpu.flags.carry);
+        cpu.x[1] = DATA;
+        cpu.x[2] = 2;
+        cpu.x[3] = DATA + 0x80;
+        cpu.x[7] = 0xAABB;
+        run(&mut cpu, &mut memory);
+        assert_eq!(cpu.x[0], 0x1234);
+        assert_eq!(memory.read_u64(DATA + 0x80).unwrap(), 0xAABB);
+        assert_eq!(cpu.x[4], 0xAABB);
+        assert_eq!(cpu.x[3], DATA + 0x80);
     }
-
-    #[test]
-    fn extr_concatenates_register_pair() {
-        let mut cpu = Arm64Cpu::default();
-        cpu.x[0] = 0x1234;
-        cpu.x[1] = u64::MAX;
-        run(&[0x93C0_0824, RET], &mut cpu);
-        assert_eq!(cpu.x[4], 0xC000_0000_0000_048D);
-    }
-}
