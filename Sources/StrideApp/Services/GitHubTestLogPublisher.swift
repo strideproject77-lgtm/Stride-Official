@@ -13,6 +13,7 @@ enum GitHubTestLogPublisher {
 
     enum PublishError: LocalizedError {
         case tokenMissing
+        case emptyReport
         case invalidResponse
         case api(String)
         case missingValue(String)
