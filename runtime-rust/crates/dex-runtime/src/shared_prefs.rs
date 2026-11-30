@@ -376,6 +376,14 @@ mod tests {
             .unwrap().unwrap().as_object().unwrap();
         assert_eq!(heap.get_string(value).unwrap(), "2048");
         assert!(dir.join("scores.tsv").exists());
+        let restored: PreferenceStore = Arc::new(Mutex::new(HashMap::new()));
+        assert_eq!(load_preferences_dir(&restored, &dir).unwrap(), 1);
+        let restored_values = restored.lock().unwrap();
+        assert!(matches!(restored_values.get("scores").and_then(|values| values.get("best")),
+            Some(PreferenceValue::Primitive(Value::Int(2048)))));
+        assert!(matches!(restored_values.get("scores").and_then(|values| values.get("label")),
+            Some(PreferenceValue::String(value)) if value == "2048"));
+        drop(restored_values);
         let _ = std::fs::remove_dir_all(dir);
     }
     #[test]
