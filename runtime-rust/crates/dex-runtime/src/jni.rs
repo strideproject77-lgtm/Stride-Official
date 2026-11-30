@@ -2505,6 +2505,48 @@ impl JniNativeRegistry {
             Ok(Some(Value::Int(if index == 0 { 0 } else { -1 })))
         });
 
+        // java.lang.Integer boxing/unboxing and bit-count helpers used by
+        // 2048's traversal lists and tile-value text layout.
+        self.register("Ljava/lang/Integer;", "valueOf", "(I)Ljava/lang/Integer;", |env, args| {
+            let value = args.first().map(Value::as_int).unwrap_or(0);
+            let boxed = env.heap.allocate_instance("Ljava/lang/Integer;")
+                .map_err(|error| format!("Integer.valueOf allocation failed: {:?}", error))?;
+            env.set_object_field(boxed, "value", Value::Int(value))?;
+            Ok(Some(Value::Object(boxed)))
+        });
+        self.register("Ljava/lang/Integer;", "intValue", "()I", |env, args| {
+            let boxed = args.first().and_then(Value::as_object)
+                .filter(|id| *id != 0).ok_or("Integer.intValue receiver is null")?;
+            Ok(Some(env.get_object_field(boxed, "value")?))
+        });
+        self.register("Ljava/lang/Integer;", "numberOfLeadingZeros", "(I)I", |_env, args| {
+            let value = args.first().map(Value::as_int).unwrap_or(0) as u32;
+            Ok(Some(Value::Int(value.leading_zeros() as i32)))
+        });
+        self.register("Ljava/lang/Objects;", "requireNonNull",
+            "(Ljava/lang/Object;)Ljava/lang/Object;", |_env, args| {
+                match args.first().copied() {
+                    Some(Value::Object(id)) if id != 0 => Ok(Some(Value::Object(id))),
+                    Some(Value::Null) | Some(Value::Object(0)) | None =>
+                        Err("NullPointerException: required object was null".into()),
+                    Some(other) => Ok(Some(other)),
+                }
+            });
+        self.register("Ljava/lang/Objects;", "requireNonNull",
+            "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;", |env, args| {
+                match args.first().copied() {
+                    Some(Value::Object(id)) if id != 0 => Ok(Some(Value::Object(id))),
+                    Some(Value::Null) | Some(Value::Object(0)) | None => {
+                        let message = args.get(1).and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .and_then(|id| env.get_string_utf(id).ok().map(str::to_owned))
+                            .unwrap_or_else(|| "required object was null".to_owned());
+                        Err(format!("NullPointerException: {message}"))
+                    }
+                    Some(other) => Ok(Some(other)),
+                }
+            });
+
         // java.lang.Math standard operations
         self.register("Ljava/lang/Math;", "abs", "(I)I", |_env, args| {
             let v = args.first().map(|v| v.as_int()).unwrap_or(0);
@@ -2600,6 +2642,23 @@ impl JniNativeRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_boxing_bit_count_and_objects_require_non_null_work_for_2048() {
+        let registry = JniNativeRegistry::new();
+        let mut heap = ManagedHeap::default();
+        let mut env = JniEnv::new(&mut heap);
+        let value_of = registry.find("Ljava/lang/Integer;", "valueOf", "(I)Ljava/lang/Integer;").unwrap().clone();
+        let boxed = value_of(&mut env, &[Value::Int(2048)]).unwrap().unwrap().as_object().unwrap();
+        let int_value = registry.find("Ljava/lang/Integer;", "intValue", "()I").unwrap().clone();
+        assert_eq!(int_value(&mut env, &[Value::Object(boxed)]).unwrap(), Some(Value::Int(2048)));
+        let leading = registry.find("Ljava/lang/Integer;", "numberOfLeadingZeros", "(I)I").unwrap().clone();
+        assert_eq!(leading(&mut env, &[Value::Int(1)]).unwrap(), Some(Value::Int(31)));
+        assert_eq!(leading(&mut env, &[Value::Int(0)]).unwrap(), Some(Value::Int(32)));
+        let require = registry.find("Ljava/lang/Objects;", "requireNonNull", "(Ljava/lang/Object;)Ljava/lang/Object;").unwrap().clone();
+        assert_eq!(require(&mut env, &[Value::Object(boxed)]).unwrap(), Some(Value::Object(boxed)));
+        assert!(require(&mut env, &[Value::Null]).is_err());
+    }
 
     #[test]
     fn math_intrinsics_cover_game_random_layout_and_animation_operations() {
