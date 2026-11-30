@@ -583,7 +583,15 @@ pub unsafe extern "C" fn stride_runtime_diagnostics_export(
 #[no_mangle]
 pub unsafe extern "C" fn stride_runtime_destroy(runtime: *mut AndroidRuntime) {
     if !runtime.is_null() {
-        let runtime = unsafe { Box::from_raw(runtime) };
+        let mut runtime = unsafe { Box::from_raw(runtime) };
+        if let Err(error) = runtime.dispatch_teardown_lifecycle() {
+            runtime.diagnostics.record(
+                stride_dex_runtime::DiagnosticSeverity::Warning,
+                "Lifecycle",
+                "TEARDOWN_ONPAUSE_FAILED",
+                Some(&error),
+            );
+        }
         if let Err(error) = runtime.flush_shared_preferences() {
             runtime.diagnostics.record(
                 stride_dex_runtime::DiagnosticSeverity::Warning,

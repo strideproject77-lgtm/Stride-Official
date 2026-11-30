@@ -1725,7 +1725,12 @@ private struct APKDetailSheet: View {
                                         }
                                     } else {
                                         appendSessionLog("[ERROR] Guest input pump failed with status \(pump.status)")
-                                        frameScheduler?.stop()
+                                        // Status 2 is a recoverable guest callback/interpreter
+                                        // error. Keep the host loop alive; null-runtime and
+                                        // panic statuses remain terminal.
+                                        if pump.status != 2 {
+                                            frameScheduler?.stop()
+                                        }
                                     }
                                 }
                                 frameScheduler = scheduler

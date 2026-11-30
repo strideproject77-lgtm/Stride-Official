@@ -94,6 +94,8 @@ pub struct AndroidRuntime {
     pub display_metrics: DisplayMetrics,
     pub active_activity_obj: Option<u32>,
     pub active_activity_class: Option<String>,
+    /// Prevents duplicate guest onPause delivery during runtime teardown.
+    pub teardown_lifecycle_dispatched: bool,
     /// Ensures the first managed-view render emits one non-sensitive text-pipeline summary.
     pub initial_render_summary_recorded: bool,
     /// Last laid-out managed View bounds, in guest-surface pixels, used for hit testing.
@@ -780,6 +782,69 @@ impl AndroidRuntime {
         Ok(loaded)
     }
 
+    /// Delivers guest Activity.onPause before final preference flush.
+    /// Games commonly save their board state from onPause().
+    pub fn dispatch_teardown_lifecycle(&mut self) -> Result<bool, String> {
+        if self.teardown_lifecycle_dispatched {
+            return Ok(false);
+        }
+        self.teardown_lifecycle_dispatched = true;
+        let (Some(activity), Some(class_descriptor)) = (
+            self.active_activity_obj, self.active_activity_class.clone(),
+        ) else {
+            return Ok(false);
+        };
+        let Some(method_id) = self.class_loader.find_method(
+            &class_descriptor, "onPause", "()V",
+        ) else {
+            self.environment.transition_activity(&class_descriptor, ActivityLifecycleState::Paused);
+            return Ok(false);
+        };
+        let method_map = self.class_loader.export_method_codes();
+        let metadata = self.class_loader.dex_inventories.first().cloned();
+        let strings = metadata.as_ref()
+            .map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
+        let mut vm = ArtVm::new(
+            &mut self.heap, &mut self.hierarchy, &mut self.monitors,
+            &mut self.jni, &method_map, strings,
+        );
+        vm.attach_diagnostics(&self.diagnostics);
+        vm.attach_static_fields(&mut self.static_fields);
+        vm.attach_multi_dex_metadata(
+            &self.class_loader.dex_inventories, &self.class_loader.method_dex_indices,
+        );
+        if let Some(inventory) = metadata.as_ref() {
+            vm.attach_dex_metadata(&inventory.type_descriptors, &inventory.field_references);
+            vm.attach_method_resolver(&inventory.method_references, &self.class_loader.method_lookup);
+        }
+        let report = vm.execute_method(method_id, &[Value::Object(activity)], 250_000)
+            .map_err(|error| format!("Guest Activity.onPause interpreter error: {}", error))?;
+        drop(vm);
+        match report.stop_reason {
+            ExecutionStopReason::UncaughtException(exception) => {
+                return Err(format!(
+                    "Guest Activity.onPause threw {}: {:?}",
+                    exception.class_descriptor, exception.message,
+                ));
+            }
+            ExecutionStopReason::StepLimitExceeded => {
+                return Err("Guest Activity.onPause exceeded its instruction budget".to_owned());
+            }
+            _ => {}
+        }
+        self.environment.transition_activity(&class_descriptor, ActivityLifecycleState::Paused);
+        self.active_touch_view = None;
+        self.pressed_view = None;
+        self.focused_edit_text = None;
+        self.diagnostics.record_detailed(
+            DiagnosticSeverity::Info, "Lifecycle", "TEARDOWN_ONPAUSE_EXECUTED",
+            "Guest Activity.onPause completed before runtime teardown",
+            Some(&format!("activity={} instructions={} stop={:?}", class_descriptor, report.steps_executed, report.stop_reason)),
+            None,
+        );
+        Ok(true)
+    }
+
     /// Flushes the current package's in-memory preferences before runtime teardown.
     pub fn flush_shared_preferences(&self) -> Result<usize, String> {
         let names: Vec<String> = self.shared_preferences_store.lock()
@@ -839,6 +904,7 @@ impl AndroidRuntime {
             display_metrics: DisplayMetrics::default(),
             active_activity_obj: None,
             active_activity_class: None,
+            teardown_lifecycle_dispatched: false,
             initial_render_summary_recorded: false,
             rendered_view_bounds: Vec::new(),
             window_insets_dispatched: HashSet::new(),
@@ -2642,6 +2708,9 @@ impl AndroidRuntime {
             let Some(method_id) = self.class_loader.find_method(
                 &class_descriptor, "onDraw", "(Landroid/graphics/Canvas;)V"
             ) else { continue };
+            // Match hit-testing to the full guest Surface that this managed Canvas
+            // renderer supplies to custom Views, including initially zero-sized bounds.
+            self.align_custom_view_touch_bounds(view_id);
             // Deliver the first real size callback before drawing. This is where
             // custom Views commonly allocate their offscreen Bitmap/Canvas buffers.
             let width = self.surface.width as i32;
@@ -2772,6 +2841,17 @@ impl AndroidRuntime {
         Ok(())
     }
 
+    fn align_custom_view_touch_bounds(&mut self, view_id: u32) {
+        let surface_bounds = RectF::new(
+            0.0, 0.0, self.surface.width as f32, self.surface.height as f32,
+        );
+        if let Some((_, bounds)) = self.rendered_view_bounds.iter_mut()
+            .find(|(candidate, _)| *candidate == view_id)
+        {
+            *bounds = surface_bounds;
+        }
+    }
+
     fn hit_test_edit_text(&self, x: f32, y: f32) -> Option<u32> {
         self.rendered_view_bounds.iter().rev().find_map(|(view_id, bounds)| {
             let inside = x >= bounds.left && x <= bounds.right
@@ -2897,14 +2977,16 @@ impl AndroidRuntime {
 
     fn dispatch_view_touch(&mut self, view_id: u32, action: i32, x: f32, y: f32, step_budget: usize) -> Result<bool, String> {
         let listener_id = self.heap.get_instance_field(view_id, "mOnTouchListener")
-            .map_err(|error| format!("View touch listener lookup failed: {:?}", error))?
-            .as_object().filter(|id| *id != 0);
+            .ok().and_then(|value| value.as_object()).filter(|id| *id != 0);
         let Some(listener_id) = listener_id else { return Ok(false) };
         let listener_class = self.heap.get(listener_id)
             .map_err(|error| format!("Touch listener object lookup failed: {:?}", error))?
             .class_descriptor().to_owned();
         let method_id = self.class_loader.find_method_in_hierarchy(&listener_class, "onTouch", "(Landroid/view/View;Landroid/view/MotionEvent;)Z");
         let Some(method_id) = method_id else { return Ok(false) };
+        let view_class = self.heap.get(view_id)
+            .map(|object| object.class_descriptor().to_owned())
+            .unwrap_or_else(|_| "<unknown>".to_owned());
         let (local_x, local_y) = self.rendered_view_bounds.iter()
             .find(|(candidate, _)| *candidate == view_id)
             .map(|(_, bounds)| (x - bounds.left, y - bounds.top))
@@ -2928,6 +3010,16 @@ impl AndroidRuntime {
         let args = [Value::Object(listener_id), Value::Object(view_id), Value::Object(event_id)];
         let report = vm.execute_method(method_id, &args, step_budget.max(1))
             .map_err(|error| format!("View touch listener interpreter error: {}", error))?;
+        drop(vm);
+        self.diagnostics.record_detailed(
+            DiagnosticSeverity::Info, "Input", "VIEW_TOUCH_CALLBACK_EXECUTED",
+            "Guest View.OnTouchListener callback executed",
+            Some(&format!(
+                "view={} listener={} action={} x={:.1} y={:.1} steps={} stop={:?}",
+                view_class, listener_class, action, local_x, local_y, report.steps_executed, report.stop_reason
+            )),
+            None,
+        );
         match report.stop_reason {
             ExecutionStopReason::ReturnedValue(value) => Ok(value.as_int() != 0),
             ExecutionStopReason::UncaughtException(exception) => Err(format!("View touch listener threw {}: {:?}", exception.class_descriptor, exception.message)),
@@ -3647,6 +3739,20 @@ mod managed_view_input_tests {
         assert!(runtime.active_activity_class.is_none());
         assert!(runtime.pressed_view.is_none());
         assert!(runtime.focused_edit_text.is_none());
+    }
+
+    #[test]
+    fn custom_canvas_view_touch_bounds_match_guest_surface() {
+        let mut runtime = AndroidRuntime::new("com.stride.test");
+        let view = runtime.heap.allocate_instance("Lgame/BoardView;").unwrap();
+        let listener = runtime.heap.allocate_instance("Lgame/InputListener;").unwrap();
+        runtime.heap.set_instance_field(view, "mEnabled", Value::Int(1)).unwrap();
+        runtime.heap.set_instance_field(view, "mOnTouchListener", Value::Object(listener)).unwrap();
+        runtime.rendered_view_bounds = vec![(view, RectF::new(0.0, 0.0, 0.0, 0.0))];
+
+        runtime.align_custom_view_touch_bounds(view);
+
+        assert_eq!(runtime.hit_test_clickable_view(540.0, 960.0), Some(view));
     }
 
     #[test]
