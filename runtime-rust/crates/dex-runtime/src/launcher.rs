@@ -1364,12 +1364,26 @@ impl AndroidRuntime {
                 return Err(error);
             }
         };
+        self.seed_loaded_static_fields();
         self.class_loader.link_hierarchy(&mut self.hierarchy);
         self.diagnostics.record(
             DiagnosticSeverity::Info, "DexLoader",
             &format!("DEX load completed ({} classes)", count), None,
         );
         Ok(count)
+    }
+
+    /// Copies DEX-encoded static constants into the interpreter's shared sget/sput store.
+    /// This happens at load time because the current interpreter's sget fast path does
+    /// not itself run class initialization before reading a static field.
+    fn seed_loaded_static_fields(&mut self) {
+        for class in self.class_loader.classes.values() {
+            for (name, value) in &class.static_fields {
+                self.static_fields
+                    .entry((class.descriptor.clone(), name.clone()))
+                    .or_insert(*value);
+            }
+        }
     }
 
     /// Loads and links an ELF shared library (.so) into the native environment.
@@ -3488,6 +3502,32 @@ mod framework_bridge_tests {
 #[cfg(test)]
 mod managed_view_input_tests {
     use super::*;
+
+    #[test]
+    fn dex_resource_static_values_are_seeded_before_any_sget() {
+        let descriptor = "Ltest/R$string;";
+        let mut runtime = AndroidRuntime::new("com.test");
+        runtime.class_loader.classes.insert(descriptor.into(), crate::loader::LoadedClass {
+            descriptor: descriptor.into(),
+            super_descriptor: None,
+            interface_descriptors: Vec::new(),
+            access_flags: 0x0011,
+            init_state: crate::loader::ClassInitState::NotInitialized,
+            static_fields: std::collections::HashMap::from([
+                ("instructions".into(), crate::types::Value::Int(0x7f0e001c)),
+            ]),
+            instance_field_names: Vec::new(),
+            direct_methods: Vec::new(),
+            virtual_methods: Vec::new(),
+        });
+
+        runtime.seed_loaded_static_fields();
+
+        assert_eq!(
+            runtime.static_fields.get(&(descriptor.into(), "instructions".into())),
+            Some(&crate::types::Value::Int(0x7f0e001c)),
+        );
+    }
 
     #[test]
     fn android_screen_orientation_constants_map_to_correct_display_axes() {
