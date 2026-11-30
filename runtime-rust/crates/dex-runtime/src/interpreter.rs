@@ -3300,7 +3300,7 @@ mod tests {
                 name: "copy".into(),
                 prototype: "([I)Ljava/lang/Object;".into(),
                 // invoke-virtual {v1}, [I.clone(); move-result-object v0; return-object v0.
-                code_units: vec![0x106e, 0x0000, 0x1000, 0x000c, 0x0011],
+                code_units: vec![0x106e, 0x0000, 0x0001, 0x000c, 0x0011],
                 registers_size: 2,
                 ins_size: 1,
                 try_blocks: vec![],
