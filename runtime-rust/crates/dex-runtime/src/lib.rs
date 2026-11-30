@@ -758,11 +758,11 @@ mod tests {    use super::*;
                 fields: vec![
                     FieldDefinition {
                         field_index: 0, name: "score".into(), field_type: "I".into(),
-                        access_flags: 0x0008, is_static: true,
+                        access_flags: 0x0008, is_static: true, initial_int_value: None,
                     },
                     FieldDefinition {
                         field_index: 1, name: "lives".into(), field_type: "I".into(),
-                        access_flags: 0x0002, is_static: false,
+                        access_flags: 0x0002, is_static: false, initial_int_value: None,
                     },
                 ],
                 methods: vec![MethodDefinition {
