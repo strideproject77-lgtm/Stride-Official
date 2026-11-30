@@ -12,6 +12,7 @@ pub mod linkage_access;
 pub mod sync;
 pub mod exceptions;
 pub mod jni;
+pub mod native_symbols;
 pub mod framework;
 pub mod interpreter;
 pub mod loader;
@@ -55,6 +56,7 @@ pub use hierarchy::{ClassHierarchy, RuntimeClass};
 pub use sync::{MonitorTable, SyncError};
 pub use exceptions::{TryBlock, CatchHandler, ThrownException, RuntimeStackTrace, StackFrameInfo};
 pub use jni::{JniNativeRegistry, JniEnv, JniReferenceTable, JniAbiFunctionTable, NativeMethodKey, jni_abi_slots, java_vm_abi_slots, JNI_NATIVE_INTERFACE_MIN_SLOTS, JAVA_VM_INVOCATION_INTERFACE_MIN_SLOTS};
+pub use native_symbols::{jni_short_symbol, jni_long_symbol, method_parameter_descriptor};
 pub use framework::{
     AndroidEnvironment, SharedPreferences, ActivityLifecycleState, Bundle, Intent,
     PackageInfo, PackageManagerError, ActivityInfo, ServiceInfo, AssetManager, Resources,
