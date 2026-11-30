@@ -1562,6 +1562,7 @@ private struct APKDetailSheet: View {
             }
         }
         .ignoresSafeArea()
+        .statusBarHidden(true)
         .overlay(alignment: .bottom) {
             if showingGuestKeyboard {
                 HStack(spacing: 8) {
