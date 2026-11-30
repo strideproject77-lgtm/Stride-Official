@@ -346,22 +346,23 @@ struct APKArchiveInspector: Sendable {
         let name = URL(fileURLWithPath: lower).deletingPathExtension().lastPathComponent
         let nameScore: Int
         if name == "logo_2048" {
-            // The upstream tpcstld 2048 manifest explicitly declares
-            // @drawable/logo_2048 as its launcher icon. Its separate
-            // mipmap/icon_foreground asset is only the adaptive foreground.
-            nameScore = 700
+            // The 2048 package declares @drawable/logo_2048 as its launcher icon.
+            nameScore = 760
         } else {
             switch name {
-        case "ic_launcher": nameScore = 600
-        case "ic_launcher_round": nameScore = 560
-        case "ic_launcher_foreground": nameScore = 540
-        case "ic_launcher_background": nameScore = 530
-        case "app_icon", "appicon", "application_icon": nameScore = 500
-        case "launcher_icon": nameScore = 480
-        case "game_icon", "gameicon": nameScore = 460
-        case "icon": nameScore = 440
-        case "logo": nameScore = 400
-        default: nameScore = 320
+            case "ic_launcher": nameScore = 700
+            case "ic_launcher_round": nameScore = 680
+            case "app_icon", "appicon", "application_icon": nameScore = 650
+            case "launcher_icon": nameScore = 630
+            case "game_icon", "gameicon": nameScore = 610
+            case "icon": nameScore = 580
+            case "logo": nameScore = 560
+            // Adaptive layers are not complete launcher artwork on their own.
+            // Prefer a complete mipmap raster with an opaque publisher filename
+            // when the APK does not contain both layers to composite.
+            case "ic_launcher_foreground": nameScore = 180
+            case "ic_launcher_background": nameScore = 160
+            default: nameScore = 320
             }
         }
         let densityScore: Int
