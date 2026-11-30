@@ -1690,6 +1690,10 @@ private struct APKDetailSheet: View {
                                 }
                                 appendSessionLog("[SESSION] APK screenOrientation=\(res.screenOrientation) recorded; iOS auto-rotation remains enabled")
                                 lastRunLabel = "Runtime retained · \(Date().formatted(date: .abbreviated, time: .shortened))"
+                                // The initial framebuffer has already been copied above.
+                                // Keep the large pixel copy at 30 Hz while preserving immediate
+                                // refresh after delivered input.
+                                var lastCopiedGuestFrameCount = res.session.guestFrameStats().count
                                 let scheduler = GuestFrameScheduler { _ in
                                     guestDiagnosticPollTicks += 1
                                     if guestDiagnosticPollTicks >= 120 {
@@ -1706,7 +1710,10 @@ private struct APKDetailSheet: View {
                                             appendSessionLog("[INPUT] Delivered \(pump.delivered) Android touch event(s) to the guest Activity")
                                             captureRuntimeDiagnosticDelta(res.session)
                                         }
-                                        if let frame = res.session.copyFramebuffer() {
+                                        let shouldCopyFramebuffer = pump.delivered > 0 ||
+                                            (guestFrames.count > lastCopiedGuestFrameCount && guestFrames.count.isMultiple(of: 2))
+                                        if shouldCopyFramebuffer, let frame = res.session.copyFramebuffer() {
+                                            lastCopiedGuestFrameCount = guestFrames.count
                                             guestFramebufferData = frame.data
                                             guestFramebufferWidth = frame.width
                                             guestFramebufferHeight = frame.height
