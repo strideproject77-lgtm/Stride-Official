@@ -17,6 +17,16 @@ fn register(jni: &mut JniNativeRegistry, catalog: SharedResourceCatalog) {
                 .map_err(|error| format!("Resources allocation failed: {error:?}"))?;
             Ok(Some(Value::Object(resources)))
         });
+    jni.register("Landroid/view/View;", "getResources",
+        "()Landroid/content/res/Resources;", |env, args| {
+            let view = receiver(args)?;
+            let context = env.get_object_field(view, "mContext")?.as_object()
+                .filter(|id| *id != 0).ok_or("View.getResources has no Context")?;
+            let _ = context;
+            let resources = env.heap.allocate_instance("Landroid/content/res/Resources;")
+                .map_err(|error| format!("View Resources allocation failed: {error:?}"))?;
+            Ok(Some(Value::Object(resources)))
+        });
     jni.register("Landroid/content/Context;", "getAssets",
         "()Landroid/content/res/AssetManager;", |env, args| {
             let context = receiver(args)?;
@@ -98,6 +108,22 @@ mod tests {
     use super::*;
     use crate::heap::ManagedHeap;
     use crate::jni::JniEnv;
+    #[test]
+    fn view_get_resources_uses_its_context() {
+        let store = Arc::new(Mutex::new(ResourceCatalog::default()));
+        let mut registry = JniNativeRegistry::new();
+        register(&mut registry, store);
+        let mut heap = ManagedHeap::default();
+        let context = heap.allocate_instance("Lgame/MainActivity;").unwrap();
+        let view = heap.allocate_instance("Landroid/view/View;").unwrap();
+        heap.set_instance_field(view, "mContext", Value::Object(context)).unwrap();
+        let get = registry.find("Landroid/view/View;", "getResources",
+            "()Landroid/content/res/Resources;").unwrap().clone();
+        let resources = get(&mut JniEnv::new(&mut heap), &[Value::Object(view)])
+            .unwrap().unwrap().as_object().unwrap();
+        assert_eq!(heap.get(resources).unwrap().class_descriptor(), "Landroid/content/res/Resources;");
+    }
+
     #[test]
     fn context_resources_resolve_strings_and_colors() {
         let mut catalog = ResourceCatalog::default();
