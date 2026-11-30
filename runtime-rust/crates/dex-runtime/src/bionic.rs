@@ -575,6 +575,78 @@ impl BionicEnvironment {
                 .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
         }
 
+        if matches!(name.as_str(), "strtod" | "__system_property_get") {
+            let integer = |index: usize| -> Result<u64, String> {
+                match raw_arguments.get(index) {
+                    Some(Arm64AbiValue::Integer(value)) => Ok(*value),
+                    _ => Err(format!("{} received an invalid pointer argument {}", name, index)),
+                }
+            };
+            let result = match name.as_str() {
+                "strtod" => {
+                    let input = integer(0)?;
+                    if input == 0 { return Err("strtod received a null input string".into()); }
+                    let bytes = guest_memory.read_c_string(input, 1024 * 1024)
+                        .map_err(|error| format!("strtod input read failed: {:?}", error))?;
+                    let text = std::str::from_utf8(&bytes)
+                        .map_err(|_| "strtod input is not valid UTF-8")?;
+                    let trimmed = text.trim_start();
+                    let leading = text.len() - trimmed.len();
+                    let mut parsed = None;
+                    let mut consumed = 0usize;
+                    for end in (1..=trimmed.len()).rev() {
+                        if let Ok(value) = trimmed[..end].parse::<f64>() {
+                            parsed = Some(value);
+                            consumed = end;
+                            break;
+                        }
+                    }
+                    let value = parsed.unwrap_or(0.0);
+                    let end_pointer = if parsed.is_some() { input.checked_add((leading + consumed) as u64).ok_or("strtod end pointer overflow")? } else { input };
+                    let end_slot = integer(1)?;
+                    if end_slot != 0 {
+                        guest_memory.write_u64(end_slot, end_pointer)
+                            .map_err(|error| format!("strtod end pointer write failed: {:?}", error))?;
+                    }
+                    return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Float64(value))
+                        .map_err(|error| format!("strtod return marshalling failed: {:?}", error));
+                }
+                "__system_property_get" => {
+                    let key_address = integer(0)?;
+                    let value_address = integer(1)?;
+                    if key_address == 0 || value_address == 0 {
+                        return Err("__system_property_get received a null pointer".into());
+                    }
+                    let key_bytes = guest_memory.read_c_string(key_address, 256)
+                        .map_err(|error| format!("system property key read failed: {:?}", error))?;
+                    let key = std::str::from_utf8(&key_bytes)
+                        .map_err(|_| "system property key is not valid UTF-8")?;
+                    let value = match key {
+                        "ro.build.version.sdk" => "35",
+                        "ro.build.version.release" => "15",
+                        "ro.product.cpu.abi" => "arm64-v8a",
+                        "ro.product.cpu.abilist" => "arm64-v8a",
+                        "ro.build.characteristics" => "phone",
+                        "ro.hardware" => "stride",
+                        _ => "",
+                    };
+                    let bytes = value.as_bytes();
+                    for (offset, byte) in bytes.iter().copied().enumerate() {
+                        let address = value_address.checked_add(offset as u64).ok_or("system property output overflow")?;
+                        guest_memory.write_u8(address, byte)
+                            .map_err(|error| format!("system property output write failed: {:?}", error))?;
+                    }
+                    let terminator = value_address.checked_add(bytes.len() as u64).ok_or("system property terminator overflow")?;
+                    guest_memory.write_u8(terminator, 0)
+                        .map_err(|error| format!("system property terminator write failed: {:?}", error))?;
+                    bytes.len() as u64
+                }
+                _ => unreachable!(),
+            };
+            return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(result))
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
         if matches!(name.as_str(), "strnlen" | "strcpy" | "strncpy" | "strcat" | "strcmp" | "strncmp" | "strchr" | "strrchr" | "strstr") {
             let integer = |index: usize| -> Result<u64, String> {
                 match raw_arguments.get(index) {
@@ -1198,6 +1270,13 @@ impl BionicEnvironment {
         self.register_guest_memory_abi("time",
             &[Arm64AbiType::Pointer], Arm64AbiType::I64)
             .expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("strtod",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer], Arm64AbiType::F64)
+            .expect("static Bionic ABI table fits");
+        self.register_guest_memory_abi("__system_property_get",
+            &[Arm64AbiType::Pointer, Arm64AbiType::Pointer], Arm64AbiType::I32)
+            .expect("static Bionic ABI table fits");
+
         self.register_guest_memory_abi("__cxa_atexit",
             &[Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::Pointer],
             Arm64AbiType::I32).expect("static Bionic ABI table fits");
