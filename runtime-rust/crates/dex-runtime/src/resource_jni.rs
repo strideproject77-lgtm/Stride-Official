@@ -50,7 +50,17 @@ fn register(jni: &mut JniNativeRegistry, catalog: SharedResourceCatalog) {
             let id = args.get(1).map(Value::as_int).unwrap_or(0) as u32;
             let guard = catalog.lock().map_err(|_| "Resource catalog lock poisoned")?;
             if returns_text {
-                let text = guard.string(id).ok_or_else(|| format!("Missing Android string resource 0x{id:08x}"))?.to_owned();
+                // A zero string ID is an absent/optional resource sentinel in
+                // some guest UI paths. Preserve the launch/render pipeline by
+                // returning an empty Java string for that sentinel; non-zero
+                // unresolved IDs remain explicit errors.
+                let text = if id == 0 {
+                    String::new()
+                } else {
+                    guard.string(id)
+                        .ok_or_else(|| format!("Missing Android string resource 0x{id:08x}"))?
+                        .to_owned()
+                };
                 drop(guard);
                 let string = env.heap.allocate_string(&text)
                     .map_err(|error| format!("Resource string allocation failed: {error:?}"))?;
@@ -106,8 +116,12 @@ fn register(jni: &mut JniNativeRegistry, catalog: SharedResourceCatalog) {
     jni.register("Landroid/content/Context;", "getString", "(I)Ljava/lang/String;", move |env, args| {
         let _context = receiver(args)?;
         let id = args.get(1).map(Value::as_int).unwrap_or(0) as u32;
-        let text = catalog_for_context.lock().map_err(|_| "Resource catalog lock poisoned")?
-            .string(id).ok_or_else(|| format!("Missing Android string resource 0x{id:08x}"))?.to_owned();
+        let text = if id == 0 {
+            String::new()
+        } else {
+            catalog_for_context.lock().map_err(|_| "Resource catalog lock poisoned")?
+                .string(id).ok_or_else(|| format!("Missing Android string resource 0x{id:08x}"))?.to_owned()
+        };
         let string = env.heap.allocate_string(&text)
             .map_err(|error| format!("Resource string allocation failed: {error:?}"))?;
         Ok(Some(Value::Object(string)))
@@ -122,6 +136,29 @@ mod tests {
     use super::*;
     use crate::heap::ManagedHeap;
     use crate::jni::JniEnv;
+    #[test]
+    fn zero_string_resource_is_treated_as_absent_optional_text() {
+        let store = Arc::new(Mutex::new(ResourceCatalog::default()));
+        let mut registry = JniNativeRegistry::new();
+        register(&mut registry, store);
+        let mut heap = ManagedHeap::default();
+        let resources = heap.allocate_instance("Landroid/content/res/Resources;").unwrap();
+        let context = heap.allocate_instance("Ltest/Activity;").unwrap();
+
+        for (class, method, prototype, receiver) in [
+            ("Landroid/content/res/Resources;", "getString", "(I)Ljava/lang/String;", resources),
+            ("Landroid/content/res/Resources;", "getText", "(I)Ljava/lang/CharSequence;", resources),
+            ("Landroid/content/Context;", "getString", "(I)Ljava/lang/String;", context),
+        ] {
+            let call = registry.find(class, method, prototype).unwrap().clone();
+            let result = call(
+                &mut JniEnv::new(&mut heap),
+                &[Value::Object(receiver), Value::Int(0)],
+            ).unwrap().unwrap().as_object().unwrap();
+            assert_eq!(heap.get_string(result).unwrap(), "");
+        }
+    }
+
     #[test]
     fn view_get_resources_uses_its_context() {
         let store = Arc::new(Mutex::new(ResourceCatalog::default()));
