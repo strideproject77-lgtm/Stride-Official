@@ -1949,3 +1949,11 @@ Repository/branch: `strideproject77-lgtm/Stride-Official`, `main` only. Infinity
 - This is CI compile/test evidence only. It does not establish on-device Android APK compatibility.
 - The current shared-process JNI table is still a limited compatibility boundary, Bionic pthread entry points remain unsupported, and Android `__libc_init` / target process-entry ABI remain outstanding as recorded above.
 - The next workflow run is explicitly requested to package an unsigned IPA only after its Rust tests and iOS compile validation pass. No signing or installation is performed.
+
+
+## 2026-11-30 — ARM64 interpreter coverage batch
+
+- Replaced the minimal ARM64 fallback with the supplied expanded decoder and unit-test suite.
+- Corrected exclusive load/store class decoding and added unsigned-offset FP/SIMD B/H/S/D/Q transfers, including 128-bit Q loads/stores.
+- Added regression tests for LDXR/STXR and Q-register transfer offsets.
+- CI validation is running for this main-branch update; no device compatibility claim is made until test/build results are reviewed.
