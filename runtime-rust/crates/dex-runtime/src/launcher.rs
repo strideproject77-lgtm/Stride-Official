@@ -901,6 +901,13 @@ impl AndroidRuntime {
         jni.register("Landroid/os/Looper;",  "quit",            "()V", ok_unit);
 
         // --- Google Play Services stubs ---
+        // 2048's optional cloud-snapshot adapter checks for a signed-in Play
+        // Games account before creating a SnapshotsClient. Stride has no Play
+        // Games account session, so return the documented signed-out state.
+        jni.register("Lcom/google/android/gms/auth/api/signin/GoogleSignIn;",
+            "getLastSignedInAccount",
+            "(Landroid/content/Context;)Lcom/google/android/gms/auth/api/signin/GoogleSignInAccount;",
+            |_env, _args| Ok(Some(Value::Null)));
         jni.register("Lcom/google/android/gms/common/GoogleApiAvailability;",
             "isGooglePlayServicesAvailable", "(Landroid/content/Context;)I", ok_zero);
         jni.register("Lcom/google/android/gms/ads/MobileAds;", "initialize",
