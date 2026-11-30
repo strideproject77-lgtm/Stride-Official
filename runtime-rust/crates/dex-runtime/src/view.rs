@@ -339,6 +339,24 @@ fn register_view_framework(jni: &mut JniNativeRegistry) {
             .iter().any(|field| env.get_object_field(insets, field).map(|value| value.as_int() != 0).unwrap_or(false));
         Ok(Some(Value::Int(i32::from(any))))
     });
+    jni.register("Landroid/view/WindowInsets$Type;", "statusBars", "()I", |_env, _args| {
+        Ok(Some(Value::Int(1)))
+    });
+    jni.register("Landroid/view/WindowInsets;", "getInsets", "(I)Landroid/graphics/Insets;", |env, args| {
+        let insets = receiver(args)?;
+        let result = env.heap.allocate_instance("Landroid/graphics/Insets;")
+            .map_err(|error| format!("Insets allocation failed: {:?}", error))?;
+        for (source, target) in [
+            ("mStrideSystemInsetLeft", "left"),
+            ("mStrideSystemInsetTop", "top"),
+            ("mStrideSystemInsetRight", "right"),
+            ("mStrideSystemInsetBottom", "bottom"),
+        ] {
+            let value = env.get_object_field(insets, source).unwrap_or(Value::Int(0));
+            env.set_object_field(result, target, value)?;
+        }
+        Ok(Some(Value::Object(result)))
+    });
     jni.register("Landroid/view/WindowInsets;", "isConsumed", "()Z", |env, args| {
         let insets = receiver(args)?;
         Ok(Some(env.get_object_field(insets, "mStrideConsumed")?))
@@ -653,6 +671,21 @@ mod tests {
             "()I", &[Value::Object(view)]).unwrap(), Some(Value::Int(0xff12ab34u32 as i32)));
         assert_eq!(invoke(&jni, &mut heap, "Landroid/widget/TextView;", "getTextSize",
             "()F", &[Value::Object(view)]).unwrap(), Some(Value::Float(22.0)));
+    }
+
+    #[test]
+    fn modern_window_insets_status_bar_api_returns_compat_insets() {
+        let mut jni = JniNativeRegistry::new();
+        register_core_view_methods(&mut jni);
+        let mut heap = ManagedHeap::default();
+        let insets = heap.allocate_instance("Landroid/view/WindowInsets;").unwrap();
+        heap.set_instance_field(insets, "mStrideSystemInsetTop", Value::Int(24)).unwrap();
+        let status_bars = jni.find("Landroid/view/WindowInsets$Type;", "statusBars", "()I").unwrap().clone();
+        assert_eq!(status_bars(&mut JniEnv::new(&mut heap), &[]).unwrap(), Some(Value::Int(1)));
+        let get_insets = jni.find("Landroid/view/WindowInsets;", "getInsets", "(I)Landroid/graphics/Insets;").unwrap().clone();
+        let result = get_insets(&mut JniEnv::new(&mut heap), &[Value::Object(insets), Value::Int(1)])
+            .unwrap().unwrap().as_object().unwrap();
+        assert_eq!(heap.get_instance_field(result, "top").unwrap(), Value::Int(24));
     }
 
     #[test]
