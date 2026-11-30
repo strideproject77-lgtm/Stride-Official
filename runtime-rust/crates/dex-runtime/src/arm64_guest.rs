@@ -7,8 +7,7 @@
 
 use std::collections::BTreeMap;
 
-#[path = "arm64_ext.rs"]
-mod arm64_ext;
+use crate::arm64_ext;
 
 // Unity IL2CPP images can exceed 80 MiB before the guest stack is added.
 // Keep a finite per-memory-region cap while allowing those legitimate images.
@@ -1000,11 +999,8 @@ where
         // AArch64 exclusive loads/stores used by compiler-generated atomics.
         // Acquire/release variants share the same single-interpreter ordering
         // here; cross-guest-thread reservation arbitration remains a scheduler task.
-        // Include bit 22 in the class mask: it distinguishes exclusive loads
-        // (LDXR/LDAXR) from exclusive stores (STXR/STLXR). The previous mask
-        // discarded that bit and compared the load against an impossible value.
-        let exclusive_class = instruction & 0x3F60_7C00;
-        if exclusive_class == 0x0840_7C00 {
+        // LDXR/LDAXR: size 001000 0 1 0 11111 o0 11111 Rn Rt (o0 selects acquire).
+        if instruction & 0x3FFF_7C00 == 0x085F_7C00 {
             let size_code = instruction >> 30;
             let width = 1usize << size_code;
             let rn = (instruction >> 5) & 0x1F;
@@ -1021,7 +1017,8 @@ where
             cpu.exclusive_monitor = Some((address, width));
             continue;
         }
-        if exclusive_class == 0x0800_7C00 {
+        // STXR/STLXR: size 001000 0 0 0 Rs o0 11111 Rn Rt.
+        if instruction & 0x3FE0_7C00 == 0x0800_7C00 {
             let size_code = instruction >> 30;
             let width = 1usize << size_code;
             let rs = (instruction >> 16) & 0x1F;
@@ -1208,10 +1205,10 @@ where
         }
 
         // FP / SIMD unsigned-offset LDR/STR (32-bit single, 64-bit double, 128-bit quad)
-        if instruction & 0x3B80_0000 == 0x3D80_0000 && instruction & 0x0020_0000 == 0 {
+        if instruction & 0x3F00_0000 == 0x3D00_0000 {
             let size_code = instruction >> 30;
             let opc = (instruction >> 22) & 0x3;
-            let load = opc != 0;
+            let load = opc & 1 != 0; // opc 01/11 load, 00/10 store (10 = Q store)
             let width = match (size_code, opc) {
                 (0, 0) | (0, 1) => 1usize, // B
                 (1, 0) | (1, 1) => 2usize, // H
