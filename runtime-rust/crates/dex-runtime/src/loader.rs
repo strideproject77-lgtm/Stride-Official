@@ -412,6 +412,46 @@ impl AppClassLoader {
         out
     }
 
+    /// True only when an interface declares at least one concrete instance
+    /// method. Static, private and abstract methods do not count as defaults.
+    fn interface_declares_default_method(&self, descriptor: &str) -> bool {
+        let Some(class) = self.classes.get(descriptor) else { return false; };
+        if class.access_flags & 0x0200 == 0 { return false; }
+        class.virtual_methods.iter().any(|method_id| {
+            let Some(method) = self.methods_by_id.get(method_id) else { return false; };
+            let flags = method.access_flags;
+            let is_abstract = flags & 0x0400 != 0;
+            let is_static = flags & 0x0008 != 0;
+            let is_private = flags & 0x0002 != 0;
+            !is_abstract && !is_static && !is_private
+                && method.name != "<init>" && method.name != "<clinit>"
+        })
+    }
+
+    /// Initialize superinterfaces that declare default methods, depth-first.
+    fn initialize_default_interfaces(
+        &mut self, interfaces: &[String], visited: &mut HashSet<String>,
+        heap: &mut ManagedHeap, hierarchy: &mut ClassHierarchy,
+        monitors: &mut MonitorTable, jni: &mut JniNativeRegistry,
+        static_fields: &mut HashMap<(String, String), Value>, strings: &[String],
+    ) -> Result<(), String> {
+        for descriptor in interfaces {
+            if !visited.insert(descriptor.clone()) { continue; }
+            let parents = self.classes.get(descriptor)
+                .map(|class| class.interface_descriptors.clone())
+                .unwrap_or_default();
+            self.initialize_default_interfaces(
+                &parents, visited, heap, hierarchy, monitors, jni, static_fields, strings,
+            )?;
+            if self.interface_declares_default_method(descriptor) {
+                self.initialize_class(
+                    descriptor, heap, hierarchy, monitors, jni, static_fields, strings,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs `<clinit>` static class initializers for a class if not already initialized.
     pub fn initialize_class(
         &mut self,
@@ -450,6 +490,28 @@ impl AppClassLoader {
                 return Err(format!(
                     "Superclass initialization failed ({} -> {}): {}",
                     class_descriptor, superclass, error
+                ));
+            }
+        }
+
+        // Initialize recursively inherited superinterfaces that declare default methods.
+        // Initializing an interface itself does not initialize its parent interfaces.
+        let is_interface = self.classes.get(class_descriptor)
+            .map(|class| class.access_flags & 0x0200 != 0).unwrap_or(false);
+        if !is_interface {
+            let interfaces = self.classes.get(class_descriptor)
+                .map(|class| class.interface_descriptors.clone()).unwrap_or_default();
+            let mut visited_interfaces = HashSet::new();
+            if let Err(error) = self.initialize_default_interfaces(
+                &interfaces, &mut visited_interfaces, heap, hierarchy, monitors, jni,
+                static_fields, strings,
+            ) {
+                if let Some(class) = self.classes.get_mut(class_descriptor) {
+                    class.init_state = ClassInitState::Error;
+                }
+                return Err(format!(
+                    "Default-method interface initialization failed for {}: {}",
+                    class_descriptor, error
                 ));
             }
         }
@@ -621,6 +683,110 @@ mod diagnostics_tests {
         hierarchy.register_class(widget);
         assert!(hierarchy.resolve_virtual_method("Ltest/Widget;", "render", "()V").is_none(),
             "abstract child declaration must suppress the parent default after DEX linking");
+    }
+
+    #[test]
+    fn interface_default_method_detection_respects_access_flags() {
+        let mut loader = AppClassLoader::new();
+        let interface = "Ltest/DefaultInterface;";
+        loader.classes.insert(interface.into(), LoadedClass {
+            descriptor: interface.into(), super_descriptor: None,
+            interface_descriptors: Vec::new(), access_flags: 0x0601,
+            init_state: ClassInitState::NotInitialized, static_fields: HashMap::new(),
+            instance_field_names: Vec::new(), direct_methods: Vec::new(),
+            virtual_methods: vec![1, 2, 3, 4],
+        });
+        for (method_id, name, flags) in [
+            (1, "calculate", 0x0001), (2, "abstractMethod", 0x0401),
+            (3, "staticMethod", 0x0009), (4, "privateMethod", 0x0002),
+        ] {
+            loader.methods_by_id.insert(method_id, LoadedMethod {
+                method_id, class_descriptor: interface.into(), name: name.into(),
+                prototype: "()V".into(), access_flags: flags,
+                is_direct: flags & (0x0008 | 0x0002) != 0, code: None,
+            });
+        }
+        assert!(loader.interface_declares_default_method(interface));
+        loader.methods_by_id.remove(&1);
+        assert!(!loader.interface_declares_default_method(interface));
+    }
+
+    #[test]
+    fn class_initialization_visits_default_interfaces_and_skips_abstract_only() {
+        let parent = "Ltest/ParentDefault;";
+        let child = "Ltest/ChildDefault;";
+        let abstract_only = "Ltest/AbstractOnly;";
+        let concrete = "Ltest/Concrete;";
+        let mut loader = AppClassLoader::new();
+        let make_interface = |descriptor: &str, parents: Vec<String>, methods: Vec<u32>| LoadedClass {
+            descriptor: descriptor.into(), super_descriptor: None,
+            interface_descriptors: parents, access_flags: 0x0601,
+            init_state: ClassInitState::NotInitialized, static_fields: HashMap::new(),
+            instance_field_names: Vec::new(), direct_methods: Vec::new(), virtual_methods: methods,
+        };
+        loader.classes.insert(parent.into(), make_interface(parent, vec![], vec![10]));
+        loader.classes.insert(child.into(), make_interface(child, vec![parent.into()], vec![11]));
+        loader.classes.insert(abstract_only.into(), make_interface(abstract_only, vec![], vec![12]));
+        loader.classes.insert(concrete.into(), LoadedClass {
+            descriptor: concrete.into(), super_descriptor: None,
+            interface_descriptors: vec![child.into(), abstract_only.into()], access_flags: 0x0001,
+            init_state: ClassInitState::NotInitialized, static_fields: HashMap::new(),
+            instance_field_names: Vec::new(), direct_methods: Vec::new(), virtual_methods: Vec::new(),
+        });
+        for (method_id, owner, name, flags) in [
+            (10, parent, "parentDefault", 0x0001),
+            (11, child, "childDefault", 0x0001),
+            (12, abstract_only, "abstractMethod", 0x0401),
+        ] {
+            loader.methods_by_id.insert(method_id, LoadedMethod {
+                method_id, class_descriptor: owner.into(), name: name.into(),
+                prototype: "()V".into(), access_flags: flags, is_direct: false, code: None,
+            });
+        }
+        let mut heap = ManagedHeap::new(1024 * 1024);
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let mut static_fields = HashMap::new();
+        let strings = Vec::new();
+        loader.initialize_class(concrete, &mut heap, &mut hierarchy, &mut monitors,
+            &mut jni, &mut static_fields, &strings).expect("initialization should succeed");
+        assert_eq!(loader.classes[parent].init_state, ClassInitState::Initialized);
+        assert_eq!(loader.classes[child].init_state, ClassInitState::Initialized);
+        assert_eq!(loader.classes[abstract_only].init_state, ClassInitState::NotInitialized);
+        assert_eq!(loader.classes[concrete].init_state, ClassInitState::Initialized);
+    }
+
+    #[test]
+    fn initializing_an_interface_does_not_initialize_its_parents() {
+        let parent = "Ltest/ParentInterface;";
+        let child = "Ltest/ChildInterface;";
+        let mut loader = AppClassLoader::new();
+        for (descriptor, parents, method_id) in [
+            (parent, Vec::new(), 20), (child, vec![parent.to_owned()], 21),
+        ] {
+            loader.classes.insert(descriptor.into(), LoadedClass {
+                descriptor: descriptor.into(), super_descriptor: None,
+                interface_descriptors: parents, access_flags: 0x0601,
+                init_state: ClassInitState::NotInitialized, static_fields: HashMap::new(),
+                instance_field_names: Vec::new(), direct_methods: Vec::new(),
+                virtual_methods: vec![method_id],
+            });
+            loader.methods_by_id.insert(method_id, LoadedMethod {
+                method_id, class_descriptor: descriptor.into(), name: "defaultMethod".into(),
+                prototype: "()V".into(), access_flags: 0x0001, is_direct: false, code: None,
+            });
+        }
+        let mut heap = ManagedHeap::new(1024 * 1024);
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let mut static_fields = HashMap::new();
+        let strings = Vec::new();
+        loader.initialize_class(child, &mut heap, &mut hierarchy, &mut monitors,
+            &mut jni, &mut static_fields, &strings).expect("interface init should succeed");
+        assert_eq!(loader.classes[child].init_state, ClassInitState::Initialized);
+        assert_eq!(loader.classes[parent].init_state, ClassInitState::NotInitialized);
     }
 
     #[test]

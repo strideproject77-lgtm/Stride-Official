@@ -12,7 +12,7 @@ fn encode_jni_component(value: &str) -> String {
             0x5f => encoded.push_str("_1"),  // _
             0x3b => encoded.push_str("_2"),  // ;
             0x5b => encoded.push_str("_3"),  // [
-            ch if ch.is_ascii_alphanumeric() => encoded.push(ch as u8 as char),
+            ch if ch <= 0x7f && (ch as u8).is_ascii_alphanumeric() => encoded.push(ch as u8 as char),
             ch => encoded.push_str(&format!("_0{:04x}", ch)),
         }
     }
