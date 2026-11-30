@@ -51,6 +51,33 @@ fn register(jni: &mut JniNativeRegistry, catalog: SharedResourceCatalog) {
             }
         });
     }
+    for prototype in [
+        "(Landroid/content/res/Resources;ILandroid/content/res/Resources$Theme;)Landroid/graphics/drawable/Drawable;",
+        "(Landroid/content/res/Resources;I)Landroid/graphics/drawable/Drawable;",
+    ] {
+        let drawable_catalog = catalog.clone();
+        jni.register("Landroidx/core/content/res/ResourcesCompat;", "getDrawable", prototype, move |env, args| {
+            let resources = args.first().and_then(Value::as_object)
+                .filter(|id| *id != 0).ok_or("ResourcesCompat.getDrawable received null Resources")?;
+            let _ = resources;
+            let resource_id = args.get(1).map(Value::as_int).unwrap_or(0) as u32;
+            let path = drawable_catalog.lock().map_err(|_| "Resource catalog lock poisoned")?
+                .file(resource_id).map(str::to_owned)
+                .ok_or_else(|| format!("Drawable resource 0x{resource_id:08x} has no file entry"))?;
+            let drawable = env.heap.allocate_instance("Landroid/graphics/drawable/Drawable;")
+                .map_err(|error| format!("Drawable allocation failed: {error:?}"))?;
+            env.set_object_field(drawable, "mStrideResourceId", Value::Int(resource_id as i32))?;
+            env.set_object_field(drawable, "mStrideResourcePath", Value::Null)?;
+            env.set_object_field(drawable, "mStrideBitmap", Value::Null)?;
+            env.set_object_field(drawable, "mStrideAlpha", Value::Int(255))?;
+            env.set_object_field(drawable, "mStrideLeft", Value::Int(0))?;
+            env.set_object_field(drawable, "mStrideTop", Value::Int(0))?;
+            env.set_object_field(drawable, "mStrideRight", Value::Int(0))?;
+            env.set_object_field(drawable, "mStrideBottom", Value::Int(0))?;
+            let _ = path;
+            Ok(Some(Value::Object(drawable)))
+        });
+    }
     let catalog_for_context = catalog.clone();
     jni.register("Landroid/content/Context;", "getString", "(I)Ljava/lang/String;", move |env, args| {
         let _context = receiver(args)?;
