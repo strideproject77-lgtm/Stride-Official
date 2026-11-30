@@ -2277,7 +2277,11 @@ impl AndroidRuntime {
         if root.name != "shape" {
             return Err(format!("Drawable XML {path} uses unsupported root element {}", root.name));
         }
-        let shape = root.attributes.get("shape").map(String::as_str).unwrap_or("rectangle");
+        let shape = match root.attributes.get("shape").map(String::as_str).unwrap_or("0") {
+            "0" | "rectangle" => "rectangle",
+            "1" | "oval" => "oval",
+            other => other,
+        };
         let solid = root.children.iter().find(|node| node.name == "solid");
         let color_text = solid.and_then(|node| node.attributes.get("color"))
             .ok_or_else(|| format!("Shape drawable {path} has no solid color"))?;
@@ -2309,7 +2313,7 @@ impl AndroidRuntime {
         let radius = radius_value.map(|value| {
             if let Some(raw) = value.strip_prefix("~0x") {
                 u32::from_str_radix(raw, 16).ok().map(|complex| {
-                    let mantissa = ((complex & 0xffff_ff00) as i32) >> 8;
+                    let mantissa = (complex & 0xffff_ff00) as i32;
                     let radix = ((complex >> 4) & 0x3) as usize;
                     let multipliers = [1.0 / 256.0, 1.0 / 32768.0, 1.0 / 8388608.0, 1.0 / 2147483648.0];
                     (mantissa as f32 * multipliers[radix]).max(0.0)
