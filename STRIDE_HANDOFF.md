@@ -1965,3 +1965,11 @@ Repository/branch: `strideproject77-lgtm/Stride-Official`, `main` only. Infinity
 - Added managed Java compatibility required by the game's actual DEX calls: Math random/pow/floor/min/max, Integer boxing/unboxing/leading-zero count, Objects.requireNonNull, Collections.reverse, List/ArrayList iterator dispatch, and signed-out Google Play Games handling.
 - Regression tests cover the newly added runtime behavior. GitHub Actions run #1285 passed the complete Rust test suite and physical-iPhone iOS compile.
 - **Not yet verified:** launch and gameplay on a physical iPhone. The game's game-over AlertDialog presentation and SharedPreferences persistence across a full Stride process restart still require device-level verification. No full-compatibility claim is made until those tests are completed.
+
+## 2026-11-30 — 2048 DEX static resource initialization
+
+- The latest 2048 developer log reached `MainActivity.onCreate()` and `onResume()`, then stopped in `MainView.onSizeChanged()` because generated `R$string` static fields were reading as zero.
+- The DEX inspector now parses `class_def_item.static_values_off` encoded arrays and preserves integer constants on static field definitions. The runtime seeds these values into shared `sget/sput` storage immediately after DEX loading, before guest view code reads resource IDs.
+- This covers generated `R$string`, `R$color`, and `R$drawable` integer IDs, rather than suppressing only the observed missing-string error.
+- Regression coverage was added for encoded static values, runtime field seeding, and zero-ID optional text. GitHub Actions run #1309 passed the complete Rust test suite; iOS compile validation is in progress.
+- Physical-device screen rendering remains unverified until the new IPA is installed and a fresh 2048 session log confirms a rendered frame.
