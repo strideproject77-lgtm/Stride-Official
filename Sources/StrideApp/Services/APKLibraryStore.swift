@@ -33,7 +33,8 @@ final class APKLibraryStore: ObservableObject {
         do {
             let report = try inspector.inspect(prepared.baseAPKURL, including: prepared.splitAPKURLs)
             let item = ImportedAPK(fileURL: prepared.baseAPKURL, packageDirectoryURL: prepared.packageDirectoryURL,
-                packageFormat: prepared.format, splitAPKURLs: prepared.splitAPKURLs, components: prepared.components, inspection: report)
+                packageFormat: prepared.format, splitAPKURLs: prepared.splitAPKURLs, components: prepared.components, inspection: report,
+                iconDataOverride: packageIconData(in: prepared.packageDirectoryURL))
             packages.removeAll { $0.packageDirectoryURL == prepared.packageDirectoryURL }
             packages.insert(item, at: 0)
             StrideDiagnostics.shared.record(.info, stage: "IMPORT", code: "IMPORT_COMPLETE",
@@ -55,7 +56,8 @@ final class APKLibraryStore: ObservableObject {
                 try archiveInspector.inspect(prepared.baseAPKURL, including: prepared.splitAPKURLs)
             }.value
             let item = ImportedAPK(fileURL: prepared.baseAPKURL, packageDirectoryURL: prepared.packageDirectoryURL,
-                packageFormat: prepared.format, splitAPKURLs: prepared.splitAPKURLs, components: prepared.components, inspection: report)
+                packageFormat: prepared.format, splitAPKURLs: prepared.splitAPKURLs, components: prepared.components, inspection: report,
+                iconDataOverride: packageIconData(in: prepared.packageDirectoryURL))
             packages.removeAll { $0.packageDirectoryURL == prepared.packageDirectoryURL }
             packages.insert(item, at: 0)
             StrideDiagnostics.shared.record(.info, stage: "IMPORT", code: "IMPORT_COMPLETE",
@@ -120,9 +122,14 @@ final class APKLibraryStore: ObservableObject {
                 return value
             }()
             restored.append(ImportedAPK(fileURL: base, packageDirectoryURL: isDirectory ? child : base,
-                packageFormat: format, splitAPKURLs: splits, components: storedComponents, inspection: report))
+                packageFormat: format, splitAPKURLs: splits, components: storedComponents, inspection: report,
+                iconDataOverride: packageIconData(in: child)))
         }
         packages = restored.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+
+    private func packageIconData(in directory: URL) -> Data? {
+        try? Data(contentsOf: directory.appendingPathComponent("launcher-icon.bin"))
     }
 
     private func libraryFolder() throws -> URL {

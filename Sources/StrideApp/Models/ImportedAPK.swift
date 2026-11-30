@@ -8,8 +8,9 @@ struct ImportedAPK: Identifiable, Hashable {
     let splitAPKURLs: [URL]
     let components: [AndroidPackageComponent]
     let inspection: APKInspection
+    let iconDataOverride: Data?
 
-    var iconData: Data? { inspection.iconData }
+    var iconData: Data? { iconDataOverride ?? inspection.iconData }
     var displayName: String {
         packageDirectoryURL.pathExtension.lowercased() == "apk"
             ? packageDirectoryURL.deletingPathExtension().lastPathComponent
@@ -17,7 +18,7 @@ struct ImportedAPK: Identifiable, Hashable {
     }
 
     init(id: UUID = UUID(), fileURL: URL, packageDirectoryURL: URL? = nil,
-         packageFormat: AndroidPackageFormat = .apk, splitAPKURLs: [URL] = [], components: [AndroidPackageComponent] = [], inspection: APKInspection) {
+         packageFormat: AndroidPackageFormat = .apk, splitAPKURLs: [URL] = [], components: [AndroidPackageComponent] = [], inspection: APKInspection, iconDataOverride: Data? = nil) {
         self.id = id
         self.fileURL = fileURL
         self.packageDirectoryURL = packageDirectoryURL ?? fileURL
@@ -25,6 +26,7 @@ struct ImportedAPK: Identifiable, Hashable {
         self.splitAPKURLs = splitAPKURLs
         self.components = components
         self.inspection = inspection
+        self.iconDataOverride = iconDataOverride
     }
 
     static func == (lhs: ImportedAPK, rhs: ImportedAPK) -> Bool {

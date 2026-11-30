@@ -740,7 +740,7 @@ private struct StrideHomePageDropDelegate: DropDelegate {
     }
 }
 
-private struct StrideLauncherIcon: View {
+struct StrideLauncherIcon: View {
     let data: Data?
     let accent: Color
     let size: CGFloat

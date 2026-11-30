@@ -361,7 +361,7 @@ struct StrideAppLibraryScreen: View {
 
     private func appIconButton(_ item: ImportedAPK, size: CGFloat) -> some View {
         Button { onSelect(item) } label: {
-            StrideAppLibraryIcon(data: item.iconData, accent: accent, size: size)
+            StrideLauncherIcon(data: item.iconData, accent: accent, size: size)
                 .frame(maxWidth: .infinity)
         }
         .buttonStyle(.plain)
@@ -371,36 +371,6 @@ struct StrideAppLibraryScreen: View {
         }
     }
 }
-
-private struct StrideAppLibraryIcon: View {
-    let data: Data?
-    let accent: Color
-    let size: CGFloat
-
-    var body: some View {
-        Group {
-            if let data, let image = UIImage(data: data) {
-                Image(uiImage: image)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .padding(size * 0.035)
-                    .background(Color.white.opacity(0.025))
-            } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
-                        .fill(LinearGradient(colors: [accent.opacity(0.85), accent.opacity(0.4)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    Image(systemName: "app.fill")
-                        .font(.system(size: size * 0.42))
-                        .foregroundStyle(.white)
-                }
-            }
-        }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
-    }
-}
-
 
 private extension View {
     @ViewBuilder

@@ -102,4 +102,33 @@ final class AndroidPackageImporterTests: XCTestCase {
             data.subdata(in: Int(position)..<(Int(position) + size))
         }
     }
+    func testXAPKManifestIconIsPreservedForLibraryArtwork() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("xapk")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: folder)
+            try? FileManager.default.removeItem(at: source)
+        }
+
+        let archive = try XCTUnwrap(Archive(url: source, accessMode: .create))
+        let baseAPK = Data("base-apk-fixture".utf8)
+        let icon = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jVZsAAAAASUVORK5CYII="))
+        let manifest = Data("{\"package_name\":\"com.example.game\",\"icon\":\"icon.png\",\"split_apks\":[{\"file\":\"base.apk\",\"id\":\"base\"}]}".utf8)
+
+        for (path, data) in [("manifest.json", manifest), ("base.apk", baseAPK), ("icon.png", icon)] {
+            try archive.addEntry(
+                with: path,
+                type: .file,
+                uncompressedSize: UInt32(data.count),
+                provider: { position, size in data.subdata(in: Int(position)..<(Int(position) + size)) }
+            )
+        }
+
+        let prepared = try AndroidPackageImporter().prepare(source, in: folder)
+        let savedIcon = try Data(contentsOf: prepared.packageDirectoryURL.appendingPathComponent("launcher-icon.bin"))
+        XCTAssertEqual(savedIcon, icon)
+        XCTAssertEqual(prepared.format, .xapk)
+    }
+
 }

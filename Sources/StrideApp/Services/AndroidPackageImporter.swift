@@ -78,6 +78,7 @@ struct AndroidPackageImporter: @unchecked Sendable {
         guard !entries.isEmpty else { throw APKLibraryImportError.missingBaseAPK }
         guard entries.count <= maxAPKComponentCount else { throw APKLibraryImportError.packageArchiveTooManyComponents }
         var manifestBase: String?
+        var manifestIconPath: String?
         var manifestComponents: [String: [String: Any]] = [:]
         if let manifest = archive.first(where: {
             let name = URL(fileURLWithPath: $0.path).lastPathComponent.lowercased()
@@ -88,6 +89,7 @@ struct AndroidPackageImporter: @unchecked Sendable {
                 if data.count + chunk.count <= Int(self.maxManifestBytes) { data.append(chunk) }
             }
             if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                manifestIconPath = object["icon"] as? String
                 for key in ["split_apks", "splits", "files"] {
                     guard let items = object[key] as? [[String: Any]] else { continue }
                     for item in items {
@@ -194,6 +196,26 @@ struct AndroidPackageImporter: @unchecked Sendable {
         guard let base = extracted[baseEntry.path],
               fileManager.fileExists(atPath: base.path) else { throw APKLibraryImportError.missingBaseAPK }
         let splits = entries.filter { $0.path != baseEntry.path }.compactMap { extracted[$0.path] }
+        // XAPK publishers provide exact store artwork at the container root.
+        // Preserve manifest.json's icon instead of choosing an incomplete adaptive layer.
+        if let iconPath = manifestIconPath,
+           let iconEntry = archive.first(where: { $0.path == iconPath }),
+           UInt64(iconEntry.uncompressedSize) <= 8 * 1_024 * 1_024 {
+            var iconData = Data()
+            var exceededLimit = false
+            do {
+                _ = try archive.extract(iconEntry) { chunk in
+                    guard iconData.count + chunk.count <= 8 * 1_024 * 1_024 else { exceededLimit = true; return }
+                    iconData.append(chunk)
+                }
+                if !exceededLimit, Self.isSupportedIconImage(iconData) {
+                    try iconData.write(to: directory.appendingPathComponent("launcher-icon.bin"), options: .atomic)
+                }
+            } catch {
+                // Embedded APK resources remain the fallback if container artwork is invalid.
+            }
+        }
+
         let components = entries.compactMap { entry -> AndroidPackageComponent? in
             guard extracted[entry.path] != nil else { return nil }
             let metadata = manifestComponents[entry.path] ?? [:]
@@ -222,6 +244,14 @@ struct AndroidPackageImporter: @unchecked Sendable {
             )
         }
         return (base, splits, components)
+    }
+
+    private static func isSupportedIconImage(_ data: Data) -> Bool {
+        let bytes = [UInt8](data.prefix(12))
+        if bytes.count >= 8, bytes[0...7].elementsEqual([137, 80, 78, 71, 13, 10, 26, 10]) { return true }
+        if bytes.count >= 12, String(bytes: bytes[0...3], encoding: .ascii) == "RIFF",
+           String(bytes: bytes[8...11], encoding: .ascii) == "WEBP" { return true }
+        return bytes.count >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
     }
 
     private func writeComponentIndex(_ components: [AndroidPackageComponent], in directory: URL) throws {

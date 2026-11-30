@@ -1525,128 +1525,70 @@ private struct APKDetailSheet: View {
     }
 
     private var executionScreen: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        ZStack(alignment: .top) {
+            Color.black
+
+            // The guest framebuffer and touch surface share the full device canvas.
+            // The guest image is resized to these exact bounds: no letterbox bars or cropped edges.
+            guestFramebufferSurface
+                .overlay { guestTouchSurface }
 
             if !isExecutionChromeHidden {
-                VStack(spacing: 0) {
-                    HStack(spacing: 10) {
-                        Button {
-                            closeExecutionSession()
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 11, weight: .bold))
-                                Text("Close")
-                                    .font(.system(size: 12, weight: .semibold))
-                            }
-                            .foregroundStyle(.white)
-                        }
-                        .buttonStyle(.plain)
-
-                        Circle()
-                            .fill(executionStatusColor)
-                            .frame(width: 7, height: 7)
-
-                        Text(executionStatusText)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.88))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-
-                        Spacer(minLength: 6)
-
-                        executionMetric("FPS", value: liveFPSLabel)
-                        executionMetric("TOUCH MS", value: touchLatencyLabel)
-
-                        Button {
-                            guestInputText = ""
-                            showingGuestKeyboard = true
-                            guestKeyboardFocused = true
-                        } label: {
-                            Image(systemName: "keyboard")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.85))
-                                .frame(width: 30, height: 30)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Open guest text keyboard")
-
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                isExecutionChromeHidden = true
-                            }
-                        } label: {
-                            Image(systemName: "eye.slash")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.85))
-                                .frame(width: 30, height: 30)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Hide execution status bar")
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .background(Color(white: 0.075))
-
-                    guestFramebufferSurface.overlay { guestTouchSurface }
+                HStack(spacing: 10) {
+                    Button { closeExecutionSession() } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
+                            Text("Close").font(.system(size: 12, weight: .semibold))
+                        }.foregroundStyle(.white)
+                    }.buttonStyle(.plain)
+                    Circle().fill(executionStatusColor).frame(width: 7, height: 7)
+                    Text(executionStatusText).font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.88)).lineLimit(1).minimumScaleFactor(0.75)
+                    Spacer(minLength: 6)
+                    executionMetric("FPS", value: liveFPSLabel)
+                    executionMetric("TOUCH MS", value: touchLatencyLabel)
+                    Button { guestInputText = ""; showingGuestKeyboard = true; guestKeyboardFocused = true } label: {
+                        Image(systemName: "keyboard").font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
+                    }.buttonStyle(.plain).accessibilityLabel("Open guest text keyboard")
+                    Button { withAnimation(.easeInOut(duration: 0.18)) { isExecutionChromeHidden = true } } label: {
+                        Image(systemName: "eye.slash").font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
+                    }.buttonStyle(.plain).accessibilityLabel("Hide execution status bar")
                 }
+                .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 8)
+                .background(.ultraThinMaterial).background(Color.black.opacity(0.56))
                 .transition(.move(edge: .top).combined(with: .opacity))
-            } else {
-                guestFramebufferSurface
-                    .overlay { guestTouchSurface }
-                    .ignoresSafeArea()
-                    .transition(.opacity)
             }
         }
+        .ignoresSafeArea()
         .overlay(alignment: .bottom) {
             if showingGuestKeyboard {
                 HStack(spacing: 8) {
                     TextField("Type into Android app", text: $guestInputText)
-                        .textFieldStyle(.roundedBorder)
-                        .focused($guestKeyboardFocused)
-                        .submitLabel(.done)
+                        .textFieldStyle(.roundedBorder).focused($guestKeyboardFocused).submitLabel(.done)
                         .onSubmit { showingGuestKeyboard = false; guestKeyboardFocused = false }
                     Button("Done") { showingGuestKeyboard = false; guestKeyboardFocused = false }
                         .font(.system(size: 13, weight: .semibold))
-                }
-                .padding(12)
-                .background(Color(white: 0.08))
-                .onChange(of: guestInputText) { newValue in
-                    let status = executionResult?.session.setFocusedGuestText(newValue) ?? 1
-                    if status == 4 {
-                        appendSessionLog("[INPUT] Keyboard text ignored: tap an Android EditText first")
-                    } else if status != 0 {
-                        appendSessionLog("[INPUT] Guest text injection failed (status=\(status))")
+                }.padding(12).background(Color(white: 0.08))
+                    .onChange(of: guestInputText) { newValue in
+                        let status = executionResult?.session.setFocusedGuestText(newValue) ?? 1
+                        if status == 4 { appendSessionLog("[INPUT] Keyboard text ignored: tap an Android EditText first") }
+                        else if status != 0 { appendSessionLog("[INPUT] Guest text injection failed (status=\(status))") }
                     }
-                }
             }
         }
         .contentShape(Rectangle())
-        // Detect a simultaneous three-finger chord, not three sequential taps.
-        // The recognizer is non-blocking and coexists with guest touch input.
         .background {
-            ThreeFingerTouchToggle {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isExecutionChromeHidden.toggle()
-                }
-            }
-            .frame(width: 0, height: 0)
-            .allowsHitTesting(false)
+            ThreeFingerTouchToggle { withAnimation(.easeInOut(duration: 0.18)) { isExecutionChromeHidden.toggle() } }
+                .frame(width: 0, height: 0).allowsHitTesting(false)
         }
         .preferredColorScheme(.dark)
-        .onAppear {
-            selectedExecutionModeRaw = StrideExecutionPreferences.override(for: item.fileURL)?.rawValue ?? "default"
-        }
-        .sheet(isPresented: $showingLogShare) {
-            if let logExportURL {
-                ActivityViewController(activityItems: [logExportURL])
-            }
-        }
+        .onAppear { selectedExecutionModeRaw = StrideExecutionPreferences.override(for: item.fileURL)?.rawValue ?? "default" }
+        .sheet(isPresented: $showingLogShare) { if let logExportURL { ActivityViewController(activityItems: [logExportURL]) } }
         .sheet(isPresented: $showingIdentitySettings) {
             DeveloperIdentitySettingsView(accent: accent, background: canvas, panel: panel, muted: muted)
         }
-
     }
 
     private func closeExecutionSession() {
@@ -1798,16 +1740,21 @@ private struct APKDetailSheet: View {
     }
 
     private var guestFramebufferSurface: some View {
-        Group {
-            if let data=guestFramebufferData,guestFramebufferWidth>0,guestFramebufferHeight>0,
-               let provider=CGDataProvider(data:data as CFData),
-               let cg=CGImage(width:guestFramebufferWidth,height:guestFramebufferHeight,bitsPerComponent:8,bitsPerPixel:32,
-                bytesPerRow:guestFramebufferWidth*4,space:CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo:CGBitmapInfo(rawValue:CGBitmapInfo.byteOrder32Little.rawValue|CGImageAlphaInfo.premultipliedFirst.rawValue),
-                provider:provider,decode:nil,shouldInterpolate:false,intent:.defaultIntent) {
-                Image(uiImage:UIImage(cgImage:cg)).resizable().interpolation(.none).scaledToFit().frame(maxWidth:.infinity,maxHeight:.infinity).background(Color.black)
-            } else { Color.black }
-        }.accessibilityLabel("Android guest framebuffer")
+        GeometryReader { geometry in
+            Group {
+                if let data = guestFramebufferData, guestFramebufferWidth > 0, guestFramebufferHeight > 0,
+                   let provider = CGDataProvider(data: data as CFData),
+                   let cg = CGImage(width: guestFramebufferWidth, height: guestFramebufferHeight,
+                    bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: guestFramebufferWidth * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue),
+                    provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) {
+                    Image(uiImage: UIImage(cgImage: cg)).resizable().interpolation(.none)
+                        // Fill the host bounds without aspect-fit bars or aspect-fill cropping.
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                } else { Color.black }
+            }.frame(width: geometry.size.width, height: geometry.size.height).background(Color.black)
+        }.background(Color.black).accessibilityLabel("Android guest framebuffer")
     }
 
     private var guestTouchSurface: some View {
@@ -1847,25 +1794,19 @@ private struct APKDetailSheet: View {
 
     /// Maps iOS points through the same aspect-fit rectangle used by the
     /// framebuffer Image, returning Android guest-surface pixel coordinates.
+    /// Maps touch coordinates to the same full-screen rectangle used by the guest image.
     private func guestSurfacePoint(
         _ point: CGPoint,
         container: CGSize,
         surfaceWidth: Int,
         surfaceHeight: Int
     ) -> CGPoint? {
-        guard container.width > 0, container.height > 0,
-              surfaceWidth > 0, surfaceHeight > 0 else { return nil }
-        let width = CGFloat(surfaceWidth)
-        let height = CGFloat(surfaceHeight)
-        let scale = min(container.width / width, container.height / height)
-        let renderedWidth = width * scale
-        let renderedHeight = height * scale
-        let originX = (container.width - renderedWidth) * 0.5
-        let originY = (container.height - renderedHeight) * 0.5
-        let x = point.x - originX
-        let y = point.y - originY
-        guard x >= 0, y >= 0, x <= renderedWidth, y <= renderedHeight else { return nil }
-        return CGPoint(x: x / renderedWidth * width, y: y / renderedHeight * height)
+        guard container.width > 0, container.height > 0, surfaceWidth > 0, surfaceHeight > 0,
+              point.x >= 0, point.y >= 0, point.x <= container.width, point.y <= container.height else { return nil }
+        return CGPoint(
+            x: point.x / container.width * CGFloat(surfaceWidth),
+            y: point.y / container.height * CGFloat(surfaceHeight)
+        )
     }
 
     private var executionStatusColor: Color {
