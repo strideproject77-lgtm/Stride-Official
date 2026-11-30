@@ -18,8 +18,6 @@ use crate::jni::{JniEnv, JniNativeRegistry};
 use stride_dex_inspector::classes::{ClassInventory, FieldReference, MethodReference};
 use crate::diagnostics::{DiagnosticSeverity, RuntimeDiagnostics};
 
-#[derive(Debug, Clone, PartialEq)]
-
 /// Lightweight bridge for AppCompatActivity-based games whose actual UI is
 /// supplied by Stride's Activity/View/Canvas host. It deliberately bypasses
 /// AppCompat's decor/fragment/lifecycle delegate machinery, while preserving
@@ -82,6 +80,7 @@ fn dispatch_appcompat_activity_shim(
     Ok(Some(result))
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub enum ExecutionStopReason {
     ReturnedVoid,
     ReturnedValue(Value),
