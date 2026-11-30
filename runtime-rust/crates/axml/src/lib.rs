@@ -317,9 +317,23 @@ fn typed_attr(bytes: &[u8], offset: usize, pool: &StringPool) -> Result<Option<S
     let data_type = *bytes.get(offset + 15).ok_or(AxmlError::Truncated)?;
     let data = u32le(bytes, offset + 16)?;
     match data_type {
+        0x01 | 0x02 => Ok(Some(format!("@0x{data:08x}"))),
         0x03 => string_at(pool, data),
-        0x10 | 0x11 => Ok(Some(data.to_string())),
+        0x05 => Ok(Some(format!("~0x{data:08x}"))),
+        0x10 => Ok(Some(data.to_string())),
+        0x11 => Ok(Some(format!("0x{data:08x}"))),
         0x12 => Ok(Some((data != 0).to_string())),
+        0x1c => Ok(Some(format!("#{data:08x}"))),
+        0x1d => {
+            let a=((data>>12)&0xf)*17; let r=((data>>8)&0xf)*17;
+            let g=((data>>4)&0xf)*17; let b=(data&0xf)*17;
+            Ok(Some(format!("#{a:02x}{r:02x}{g:02x}{b:02x}")))
+        }
+        0x1e => Ok(Some(format!("#ff{data:06x}"))),
+        0x1f => {
+            let r=((data>>8)&0xf)*17; let g=((data>>4)&0xf)*17; let b=(data&0xf)*17;
+            Ok(Some(format!("#ff{r:02x}{g:02x}{b:02x}")))
+        }
         _ => Ok(None),
     }
 }
