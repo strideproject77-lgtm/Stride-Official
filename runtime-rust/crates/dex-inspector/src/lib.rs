@@ -5,6 +5,7 @@ pub mod classes;
 pub mod verifier;
 pub mod link_verifier;
 pub mod inventory_audit;
+pub mod linkage;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodeItemError {
     Truncated, InvalidOffset, InstructionDataOutOfBounds, InvalidTryPadding,
