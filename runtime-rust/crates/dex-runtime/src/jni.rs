@@ -2589,13 +2589,14 @@ mod tests {
     #[test]
     fn jni_registry_unregisters_exact_bindings_without_touching_overloads() {
         let mut registry = JniNativeRegistry::new();
+        let builtin_count = registry.exact_binding_count();
         registry.register("Lcom/example/Native;", "run", "()V", |_env, _args| Ok(None));
         registry.register("Lcom/example/Native;", "run", "(I)V", |_env, _args| Ok(None));
-        assert_eq!(registry.exact_binding_count(), 2);
+        assert_eq!(registry.exact_binding_count(), builtin_count + 2);
         assert!(registry.unregister("Lcom/example/Native;", "run", "(I)V"));
         assert!(registry.find("Lcom/example/Native;", "run", "()V").is_some());
         assert!(registry.find("Lcom/example/Native;", "run", "(I)V").is_none());
-        assert_eq!(registry.exact_binding_count(), 1);
+        assert_eq!(registry.exact_binding_count(), builtin_count + 1);
     }
 
     #[test]
