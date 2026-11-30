@@ -85,7 +85,11 @@ pub struct ManagedHeap {
 
 impl Default for ManagedHeap {
     fn default() -> Self {
-        Self::new(64 * 1024 * 1024) // 64 MB default heap limit for iOS safety
+        // Real Android games routinely allocate full-resolution software bitmaps.
+        // 64 MiB was too restrictive after DEX/classes/resources had already been
+        // materialized (2048 needed another ~16 MiB for its initial canvas).
+        // Keep a bounded per-process ceiling while leaving room for those surfaces.
+        Self::new(96 * 1024 * 1024)
     }
 }
 
@@ -594,6 +598,15 @@ mod tests {
         assert!(!heap.has_instance_field(object, "stillMissing").unwrap());
     }
 
+
+    #[test]
+    fn default_heap_can_allocate_full_resolution_2048_canvas_buffer() {
+        let mut heap = ManagedHeap::default();
+        let pixel_count = 4_112_792; // 16,451,168 bytes, as reported by the 2048 runtime log
+        let pixels = heap.allocate_array("[I", pixel_count).unwrap();
+        assert_eq!(heap.array_length(pixels).unwrap(), pixel_count as usize);
+        assert!(heap.max_heap_bytes() >= 96 * 1024 * 1024);
+    }
 
     #[test]
     fn instance_fields_can_be_removed_and_enumerated_deterministically() {
