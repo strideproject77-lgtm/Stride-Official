@@ -85,8 +85,11 @@ pub struct AndroidRuntime {
     pub input_queue: Arc<InputQueue>,
     /// Latest event-to-guest-callback-and-render latency for the current input pump.
     pub last_touch_processing_ms: Option<f32>,
-    /// Guest-produced OpenGL swap count and timestamp; host display ticks never increment these.
+    /// Successful guest OpenGL swaps; host display ticks never increment this counter.
     pub guest_frame_count: u64,
+    /// Successful managed Canvas onDraw presentations (e.g. 2048).
+    pub managed_frame_count: u64,
+    pub last_managed_frame_at: Option<std::time::Instant>,
     pub last_guest_swap_at: Option<std::time::Instant>,
     pub display_metrics: DisplayMetrics,
     pub active_activity_obj: Option<u32>,
@@ -97,7 +100,9 @@ pub struct AndroidRuntime {
     pub rendered_view_bounds: Vec<(u32, RectF)>,
     /// Views that have received their initial WindowInsets callback.
     pub window_insets_dispatched: HashSet<u32>,
-    /// View pressed on ACTION_DOWN; clicks are dispatched only when ACTION_UP lands on it.
+    /// View retained for the complete Android touch sequence, including swipes outside its bounds.
+    pub active_touch_view: Option<u32>,
+    /// Click candidate retained only for Android click-listener release matching.
     pub pressed_view: Option<u32>,
     /// EditText currently selected by the guest touch surface for native keyboard input.
     pub focused_edit_text: Option<u32>,
@@ -775,6 +780,21 @@ impl AndroidRuntime {
         Ok(loaded)
     }
 
+    /// Flushes the current package's in-memory preferences before runtime teardown.
+    pub fn flush_shared_preferences(&self) -> Result<usize, String> {
+        let names: Vec<String> = self.shared_preferences_store.lock()
+            .map_err(|_| "SharedPreferences store lock poisoned".to_owned())?
+            .keys().cloned().collect();
+        let mut flushed = 0;
+        for name in names {
+            crate::shared_prefs::flush_preference_file(
+                &self.shared_preferences_store, &self.shared_preferences_dir, &name,
+            )?;
+            flushed += 1;
+        }
+        Ok(flushed)
+    }
+
     /// Creates a new Android runtime environment.
     pub fn new(package_name: &str) -> Self {
         let mut jni = JniNativeRegistry::new();
@@ -813,6 +833,8 @@ impl AndroidRuntime {
             input_queue: Arc::new(InputQueue::new()),
             last_touch_processing_ms: None,
             guest_frame_count: 0,
+            managed_frame_count: 0,
+            last_managed_frame_at: None,
             last_guest_swap_at: None,
             display_metrics: DisplayMetrics::default(),
             active_activity_obj: None,
@@ -820,6 +842,7 @@ impl AndroidRuntime {
             initial_render_summary_recorded: false,
             rendered_view_bounds: Vec::new(),
             window_insets_dispatched: HashSet::new(),
+            active_touch_view: None,
             pressed_view: None,
             focused_edit_text: None,
             diagnostics: Arc::new(RuntimeDiagnostics::new()),
@@ -2608,6 +2631,8 @@ impl AndroidRuntime {
     /// using the hierarchy renderer above; only classes declaring a real DEX
     /// onDraw implementation are invoked here.
     fn render_guest_custom_view_drawing(&mut self) -> Result<(), String> {
+        let frame_started_at = std::time::Instant::now();
+        let mut rendered_any = false;
         let candidates = self.rendered_view_bounds.clone();
         for (view_id, _bounds) in candidates {
             let class_descriptor = self.heap.get(view_id)
@@ -2721,6 +2746,26 @@ impl AndroidRuntime {
                 Some(&format!("class={} instructions={} commands={}", class_descriptor, report.steps_executed, command_count)),
                 None,
             );
+            rendered_any = true;
+        }
+        if rendered_any {
+            let now = std::time::Instant::now();
+            if let Some(previous) = self.last_managed_frame_at.replace(now) {
+                let elapsed_ms = now.duration_since(previous).as_secs_f64() as f32 * 1_000.0;
+                if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
+                    self.telemetry.record_frame(elapsed_ms);
+                }
+            }
+            self.managed_frame_count = self.managed_frame_count.saturating_add(1);
+            if self.managed_frame_count == 1 {
+                let render_ms = now.duration_since(frame_started_at).as_secs_f64() as f32 * 1_000.0;
+                self.diagnostics.record_detailed(
+                    DiagnosticSeverity::Info, "Graphics", "MANAGED_FRAME_PRESENTED",
+                    "Guest Canvas frame completed and was copied to the host framebuffer",
+                    Some(&format!("managed_frames={} first_frame_render_ms={:.2}", self.managed_frame_count, render_ms)),
+                    None,
+                );
+            }
         }
         Ok(())
     }
@@ -2858,11 +2903,15 @@ impl AndroidRuntime {
             .class_descriptor().to_owned();
         let method_id = self.class_loader.find_method_in_hierarchy(&listener_class, "onTouch", "(Landroid/view/View;Landroid/view/MotionEvent;)Z");
         let Some(method_id) = method_id else { return Ok(false) };
+        let (local_x, local_y) = self.rendered_view_bounds.iter()
+            .find(|(candidate, _)| *candidate == view_id)
+            .map(|(_, bounds)| (x - bounds.left, y - bounds.top))
+            .unwrap_or((x, y));
         let event_id = self.heap.allocate_instance("Landroid/view/MotionEvent;")
             .map_err(|error| format!("MotionEvent allocation failed: {:?}", error))?;
         self.heap.set_instance_field(event_id, "action", Value::Int(action)).map_err(|e| format!("MotionEvent action setup failed: {:?}", e))?;
-        self.heap.set_instance_field(event_id, "x", Value::Float(x)).map_err(|e| format!("MotionEvent X setup failed: {:?}", e))?;
-        self.heap.set_instance_field(event_id, "y", Value::Float(y)).map_err(|e| format!("MotionEvent Y setup failed: {:?}", e))?;
+        self.heap.set_instance_field(event_id, "x", Value::Float(local_x)).map_err(|e| format!("MotionEvent X setup failed: {:?}", e))?;
+        self.heap.set_instance_field(event_id, "y", Value::Float(local_y)).map_err(|e| format!("MotionEvent Y setup failed: {:?}", e))?;
         let method_map = self.class_loader.export_method_codes();
         let metadata = self.class_loader.dex_inventories.first().cloned();
         let strings = metadata.as_ref().map(|i| i.strings.as_slice()).unwrap_or(&[]);
@@ -3161,65 +3210,79 @@ impl AndroidRuntime {
                 }
             }
 
+            let mut dispatched_touch_target = None;
+            let mut view_touch_consumed = false;
             if !activity_consumed {
-                let touch_target = self.pressed_view.or_else(|| self.hit_test_clickable_view(x, y));
+                // Android pins the DOWN target for every MOVE/UP, including moves
+                // outside its bounds. Re-hit-testing every MOVE breaks swipe gestures.
+                let touch_target = self.active_touch_view
+                    .or(self.pressed_view)
+                    .or_else(|| self.hit_test_clickable_view(x, y));
                 if let Some(view_id) = touch_target {
-                    activity_consumed = self.dispatch_view_touch(view_id, event.action, x, y, step_budget)?;
+                    dispatched_touch_target = Some(view_id);
+                    view_touch_consumed = self.dispatch_view_touch(view_id, event.action, x, y, step_budget)?;
                 }
             }
 
-            let mut child_consumed = activity_consumed;
+            let mut child_consumed = activity_consumed || view_touch_consumed;
             match event.action {
                 ACTION_DOWN => {
-                    self.pressed_view = if activity_consumed { None } else { self.hit_test_clickable_view(x, y) };
-                    if let Some(view_id) = self.pressed_view {
+                    self.active_touch_view = if activity_consumed { None } else { dispatched_touch_target };
+                    let has_click_listener = dispatched_touch_target.is_some_and(|view_id| {
+                        self.heap.get_instance_field(view_id, "mOnClickListener")
+                            .ok().and_then(|value| value.as_object()).is_some_and(|id| id != 0)
+                    });
+                    self.pressed_view = if !activity_consumed && !view_touch_consumed && has_click_listener {
+                        dispatched_touch_target
+                    } else { None };
+                    if let Some(view_id) = self.active_touch_view {
                         let view_class = self.heap.get(view_id)
                             .map(|object| object.class_descriptor().to_owned())
                             .unwrap_or_else(|_| "<unknown-view>".to_string());
                         self.diagnostics.record_detailed(
-                            DiagnosticSeverity::Info,
-                            "Input",
-                            "VIEW_TOUCH_TARGET_SELECTED",
-                            "Guest touch-down matched a clickable View",
-                            Some(&format!("view={} object_id={} x={:.1} y={:.1}", view_class, view_id, x, y)),
+                            DiagnosticSeverity::Info, "Input", "VIEW_TOUCH_TARGET_SELECTED",
+                            "Guest touch-down matched a View touch target",
+                            Some(&format!("view={} object_id={} x={:.1} y={:.1} listener_consumed={}",
+                                view_class, view_id, x, y, view_touch_consumed)),
                             None,
                         );
                     } else {
                         self.diagnostics.record_detailed(
-                            DiagnosticSeverity::Info,
-                            "Input",
-                            "VIEW_TOUCH_TARGET_MISSED",
-                            "Guest touch-down did not match a clickable View",
+                            DiagnosticSeverity::Info, "Input", "VIEW_TOUCH_TARGET_MISSED",
+                            "Guest touch-down did not match a View touch target",
                             Some(&format!("x={:.1} y={:.1} activity_consumed={}", x, y, activity_consumed)),
-                            Some("Check View listener registration, guest bounds and host-to-surface coordinate mapping"),
+                            Some("Check listener registration and host-to-surface coordinate mapping"),
                         );
                     }
-                    child_consumed |= self.pressed_view.is_some();
+                    child_consumed |= view_touch_consumed || self.pressed_view.is_some();
+                }
+                ACTION_MOVE => {
+                    // active_touch_view deliberately remains pinned until UP/CANCEL.
                 }
                 ACTION_UP => {
                     let released_view = self.hit_test_clickable_view(x, y);
                     let pressed_view = self.pressed_view.take();
-                    if !activity_consumed && pressed_view.is_some() && pressed_view == released_view {
+                    self.active_touch_view = None;
+                    if !activity_consumed && !view_touch_consumed
+                        && pressed_view.is_some() && pressed_view == released_view
+                    {
                         if let Some(view_id) = released_view {
-                            if self.dispatch_view_click(view_id, step_budget)? {
-                                child_consumed = true;
-                            }
+                            if self.dispatch_view_click(view_id, step_budget)? { child_consumed = true; }
                         }
                     } else if pressed_view.is_some() {
                         self.diagnostics.record_detailed(
-                            DiagnosticSeverity::Warning,
-                            "Input",
-                            "VIEW_CLICK_RELEASE_MISMATCH",
+                            DiagnosticSeverity::Warning, "Input", "VIEW_CLICK_RELEASE_MISMATCH",
                             "Touch-up did not release the originally pressed clickable View",
-                            Some(&format!(
-                                "pressed={:?} released={:?} x={:.1} y={:.1}",
-                                pressed_view, released_view, x, y
-                            )),
+                            Some(&format!("pressed={:?} released={:?} x={:.1} y={:.1}",
+                                pressed_view, released_view, x, y)),
                             Some("Check hit-test bounds and coordinate scaling across the complete gesture"),
                         );
                     }
                 }
-                ACTION_CANCEL => self.pressed_view = None,
+                ACTION_CANCEL => {
+                    self.active_touch_view = None;
+                    self.pressed_view = None;
+                }
                 _ => {}
             }
 
