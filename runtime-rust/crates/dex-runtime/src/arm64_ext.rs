@@ -229,7 +229,7 @@ fn integer_alu(instruction: u32, cpu: &mut Arm64Cpu) -> R<bool> {
     }
 
     // Data-processing (1 source): RBIT, REV16, REV/REV32, CLZ, CLS.
-    if instruction & 0x7FFF_F000 == 0x5AC0_0000 {
+    if instruction & 0x7FE0_0000 == 0x5AC0_0000 {
         let opcode = (instruction >> 10) & 0x3F;
         let v = rd_reg(cpu, rn, is_64, false)?;
         let result: u64 = match (is_64, opcode) {
