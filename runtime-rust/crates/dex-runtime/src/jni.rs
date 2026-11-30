@@ -7,6 +7,7 @@ use crate::types::Value;
 use crate::heap::{GcReport, ManagedHeap};
 use crate::framework::PackageInfo;
 use stride_axml::ManifestMetadata;
+use crate::native_symbols::{jni_long_symbol, jni_short_symbol};
 
 
 // Process-relative monotonic clock used for Android uptime APIs. Unlike wall-clock
@@ -907,19 +908,43 @@ impl JniNativeRegistry {
         self.mangled_symbols.insert(mangled_name.to_owned(), Arc::new(handler));
     }
 
-    pub fn find(&self, class: &str, name: &str, prototype: &str) -> Option<&NativeHandler> {
-        if let Some(h) = self.methods.get(&NativeMethodKey {
+    /// Removes one exact DEX native binding. A missing binding is not an error.
+    pub fn unregister(&mut self, class: &str, name: &str, prototype: &str) -> bool {
+        self.methods.remove(&NativeMethodKey {
             class_descriptor: class.to_owned(),
             name: name.to_owned(),
             prototype: prototype.to_owned(),
-        }) {
-            return Some(h);
+        }).is_some()
+    }
+
+    /// Removes a manually registered ELF/JNI symbol binding.
+    pub fn unregister_symbol(&mut self, symbol: &str) -> bool {
+        self.mangled_symbols.remove(symbol).is_some()
+    }
+
+    pub fn exact_binding_count(&self) -> usize { self.methods.len() }
+    pub fn symbol_binding_count(&self) -> usize { self.mangled_symbols.len() }
+
+    pub fn find(&self, class: &str, name: &str, prototype: &str) -> Option<&NativeHandler> {
+        let key = NativeMethodKey {
+            class_descriptor: class.to_owned(),
+            name: name.to_owned(),
+            prototype: prototype.to_owned(),
+        };
+        if let Some(handler) = self.methods.get(&key) {
+            return Some(handler);
         }
 
-        // Check fallback mangled symbol: Java_package_Class_method
-        let clean_class = class.trim_start_matches('L').trim_end_matches(';').replace('/', "_");
-        let mangled = format!("Java_{}_{}", clean_class, name);
-        self.mangled_symbols.get(&mangled)
+        // JNI specifies long (overload-disambiguating) names before short names.
+        // This prevents one overload's short symbol from shadowing another
+        // overload's signature-specific export.
+        if let Ok(long_name) = jni_long_symbol(class, name, prototype) {
+            if let Some(handler) = self.mangled_symbols.get(&long_name) {
+                return Some(handler);
+            }
+        }
+        let short_name = jni_short_symbol(class, name).ok()?;
+        self.mangled_symbols.get(&short_name)
     }
 
     /// Resolve a framework bridge by exact method name/prototype when the
@@ -2541,6 +2566,36 @@ mod tests {
         let second_path = get_path(&mut env, &[Value::Object(second)]).unwrap()
             .and_then(|value| value.as_object()).unwrap();
         assert_eq!(env.get_string_utf(second_path).unwrap(), "/data/user/0/example/files");
+    }
+
+    #[test]
+    fn jni_registry_prefers_overloaded_long_symbol_before_short_symbol() {
+        let mut registry = JniNativeRegistry::new();
+        registry.register_symbol("Java_com_example_Native_run", |_env, _args| {
+            Ok(Some(Value::Int(1)))
+        });
+        registry.register_symbol("Java_com_example_Native_run__I", |_env, _args| {
+            Ok(Some(Value::Int(2)))
+        });
+
+        let long = registry.find("Lcom/example/Native;", "run", "(I)V").unwrap().clone();
+        let short = registry.find("Lcom/example/Native;", "run", "()V").unwrap().clone();
+        let mut heap = ManagedHeap::default();
+        let mut env = JniEnv::new(&mut heap);
+        assert_eq!(long(&mut env, &[]).unwrap(), Some(Value::Int(2)));
+        assert_eq!(short(&mut env, &[]).unwrap(), Some(Value::Int(1)));
+    }
+
+    #[test]
+    fn jni_registry_unregisters_exact_bindings_without_touching_overloads() {
+        let mut registry = JniNativeRegistry::new();
+        registry.register("Lcom/example/Native;", "run", "()V", |_env, _args| Ok(None));
+        registry.register("Lcom/example/Native;", "run", "(I)V", |_env, _args| Ok(None));
+        assert_eq!(registry.exact_binding_count(), 2);
+        assert!(registry.unregister("Lcom/example/Native;", "run", "(I)V"));
+        assert!(registry.find("Lcom/example/Native;", "run", "()V").is_some());
+        assert!(registry.find("Lcom/example/Native;", "run", "(I)V").is_none());
+        assert_eq!(registry.exact_binding_count(), 1);
     }
 
     #[test]
