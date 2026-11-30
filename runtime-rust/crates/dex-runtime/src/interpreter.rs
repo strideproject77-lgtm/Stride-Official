@@ -1645,6 +1645,31 @@ impl<'a> ArtVm<'a> {
                     if native_handler.is_none() {
                         native_handler = self.jni.find_unique_framework_signature(target_name, target_proto).cloned();
                     }
+                    // java.lang.String.valueOf(int) is a core Java library method,
+                    // not an app DEX method. Keep the primitive conversion in the
+                    // interpreter so callers such as custom View.onSizeChanged can
+                    // render without requiring a framework DEX implementation.
+                    if target_method.is_none()
+                        && target_class == "Ljava/lang/String;"
+                        && target_name == "valueOf"
+                        && target_proto == "(I)Ljava/lang/String;"
+                    {
+                        let value = match args.first() {
+                            Some(Value::Int(value)) => *value,
+                            other => return Err(format!(
+                                "String.valueOf(int) expected one integer argument at PC {}: {:?}",
+                                pc, other
+                            )),
+                        };
+                        let string = self.heap.allocate_string(&value.to_string())
+                            .map_err(|error| format!(
+                                "String.valueOf(int) allocation failed at PC {}: {:?}", pc, error
+                            ))?;
+                        pending_result = Some(Value::Object(string));
+                        pc += 3;
+                        continue;
+                    }
+
                     // java.lang.reflect.Array.newInstance(Class, int[]) is used by
                     // support libraries such as AppCompat. Class mirrors retain the
                     // exact DEX descriptor, so array rank and primitive/reference
