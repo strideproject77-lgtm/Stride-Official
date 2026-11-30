@@ -2334,7 +2334,9 @@ impl AndroidRuntime {
                     (mantissa as f32 * multipliers[radix]).max(0.0)
                 }).unwrap_or(0.0)
             } else {
-                value.trim_end_matches("dp").trim_end_matches("px").parse::<f32>().unwrap_or(0.0).max(0.0)
+                value.trim_end_matches("dip").trim_end_matches("dp")
+                    .trim_end_matches("sp").trim_end_matches("px")
+                    .parse::<f32>().unwrap_or(0.0).max(0.0)
             }
         }).unwrap_or(0.0);
         let bounds = RectF::new(left as f32, top as f32, right.max(left) as f32, bottom.max(top) as f32);
