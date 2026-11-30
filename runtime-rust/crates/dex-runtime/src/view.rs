@@ -291,7 +291,20 @@ fn register_view_framework(jni: &mut JniNativeRegistry) {
             Ok(Some(env.get_object_field(id, field)?))
         });
     }
+    jni.register("Landroid/view/View;", "onSizeChanged", "(IIII)V", |_env, args| {
+        let _ = receiver(args)?;
+        Ok(None)
+    });
+    jni.register("Landroid/view/View;", "onDraw", "(Landroid/graphics/Canvas;)V", |_env, args| {
+        let _ = receiver(args)?;
+        Ok(None)
+    });
     jni.register("Landroid/view/View;", "invalidate", "()V", |env, args| {
+        let id = receiver(args)?;
+        env.set_object_field(id, "mNeedsDraw", Value::Int(1))?;
+        Ok(None)
+    });
+    jni.register("Landroid/view/View;", "invalidate", "(IIII)V", |env, args| {
         let id = receiver(args)?;
         env.set_object_field(id, "mNeedsDraw", Value::Int(1))?;
         Ok(None)
@@ -665,6 +678,23 @@ mod tests {
             &[Value::Object(insets)]).unwrap(), Some(Value::Int(24)));
         assert_eq!(invoke(&jni, &mut heap, "Landroid/view/WindowInsets;", "hasSystemWindowInsets", "()Z",
             &[Value::Object(insets)]).unwrap(), Some(Value::Int(1)));
+    }
+
+    #[test]
+    fn custom_view_super_size_callback_and_invalidate_bounds_are_supported() {
+        let mut jni = JniNativeRegistry::new();
+        register_view_framework(&mut jni);
+        let mut heap = ManagedHeap::default();
+        let view = heap.allocate_instance("Lgame/MainView;").unwrap();
+        let size = jni.find("Landroid/view/View;", "onSizeChanged", "(IIII)V").unwrap().clone();
+        size(&mut JniEnv::new(&mut heap), &[
+            Value::Object(view), Value::Int(320), Value::Int(640), Value::Int(0), Value::Int(0),
+        ]).unwrap();
+        let invalidate = jni.find("Landroid/view/View;", "invalidate", "(IIII)V").unwrap().clone();
+        invalidate(&mut JniEnv::new(&mut heap), &[
+            Value::Object(view), Value::Int(0), Value::Int(0), Value::Int(320), Value::Int(640),
+        ]).unwrap();
+        assert_eq!(heap.get_instance_field(view, "mNeedsDraw").unwrap(), Value::Int(1));
     }
 
     #[test]
