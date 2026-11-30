@@ -3440,6 +3440,31 @@ mod tests {
         );
     }
     #[test]
+    fn appcompat_lifecycle_is_skipped_and_content_view_routes_to_activity_host() {
+        let mut heap = ManagedHeap::default();
+        let mut jni = JniNativeRegistry::new();
+        crate::view::register_core_view_methods(&mut jni);
+        let activity = heap.allocate_instance("Lcom/tpcstld/twozerogame/MainActivity;").unwrap();
+        let view = heap.allocate_instance("Lcom/tpcstld/twozerogame/MainView;").unwrap();
+        let lifecycle = dispatch_appcompat_activity_shim(
+            &mut heap, &jni, "Landroidx/fragment/app/FragmentActivity;",
+            "onCreate", "(Landroid/os/Bundle;)V",
+            &[Value::Object(activity), Value::Null],
+        ).unwrap();
+        assert_eq!(lifecycle, Some(None));
+        let content = dispatch_appcompat_activity_shim(
+            &mut heap, &jni, "Landroidx/activity/ComponentActivity;",
+            "setContentView", "(Landroid/view/View;)V",
+            &[Value::Object(activity), Value::Object(view)],
+        ).unwrap();
+        assert_eq!(content, Some(None));
+        assert_eq!(
+            heap.get_instance_field(activity, "mContentView").unwrap(),
+            Value::Object(view),
+        );
+    }
+
+    #[test]
     fn android_framework_overrides_force_resources_and_signed_out_google_bridges() {
         assert!(should_force_registered_framework_bridge(
             "Landroidx/core/content/res/ResourcesCompat;", "getDrawable",
