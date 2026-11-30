@@ -7,6 +7,9 @@
 
 use std::collections::BTreeMap;
 
+#[path = "arm64_ext.rs"]
+mod arm64_ext;
+
 // Unity IL2CPP images can exceed 80 MiB before the guest stack is added.
 // Keep a finite per-memory-region cap while allowing those legitimate images.
 pub const MAX_GUEST_MEMORY: usize = 128 * 1024 * 1024;
@@ -1247,6 +1250,9 @@ where
             continue;
         }
 
+        if arm64_ext::execute_extended(instruction, current_pc, cpu, memory)? {
+            continue;
+        }
         return Err(Arm64Error::UnsupportedInstruction(instruction));
     }
 
