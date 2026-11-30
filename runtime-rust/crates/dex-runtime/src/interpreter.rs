@@ -23,6 +23,19 @@ use crate::diagnostics::{DiagnosticSeverity, RuntimeDiagnostics};
 /// AppCompat's decor/fragment/lifecycle delegate machinery, while preserving
 /// the app-owned lifecycle callbacks and routing content installation and
 /// resource access to the real Android compatibility bridges.
+fn should_force_registered_framework_bridge(class: &str, name: &str, prototype: &str) -> bool {
+    (class == "Landroidx/core/content/res/ResourcesCompat;"
+        && name == "getDrawable"
+        && matches!(
+            prototype,
+            "(Landroid/content/res/Resources;ILandroid/content/res/Resources$Theme;)Landroid/graphics/drawable/Drawable;"
+                | "(Landroid/content/res/Resources;I)Landroid/graphics/drawable/Drawable;"
+        ))
+        || (class == "Lcom/google/android/gms/auth/api/signin/GoogleSignIn;"
+            && name == "getLastSignedInAccount"
+            && prototype == "(Landroid/content/Context;)Lcom/google/android/gms/auth/api/signin/GoogleSignInAccount;")
+}
+
 fn dispatch_appcompat_activity_shim(
     heap: &mut ManagedHeap,
     jni: &JniNativeRegistry,
@@ -1559,7 +1572,13 @@ impl<'a> ArtVm<'a> {
                             }
                         }
                     }
-                    let target_method = dispatched_method_id.and_then(|id| self.methods.get(&id));
+                    let target_method = if should_force_registered_framework_bridge(
+                        target_class, target_name, target_proto,
+                    ) {
+                        None
+                    } else {
+                        dispatched_method_id.and_then(|id| self.methods.get(&id))
+                    };
                     let resolved_owner = target_method
                         .map(|method| method.class_descriptor.as_str())
                         .unwrap_or(target_class);
@@ -3420,6 +3439,22 @@ mod tests {
             ExecutionStopReason::ReturnedValue(Value::Int(42))
         );
     }
+    #[test]
+    fn android_framework_overrides_force_resources_and_signed_out_google_bridges() {
+        assert!(should_force_registered_framework_bridge(
+            "Landroidx/core/content/res/ResourcesCompat;", "getDrawable",
+            "(Landroid/content/res/Resources;ILandroid/content/res/Resources$Theme;)Landroid/graphics/drawable/Drawable;"
+        ));
+        assert!(should_force_registered_framework_bridge(
+            "Lcom/google/android/gms/auth/api/signin/GoogleSignIn;", "getLastSignedInAccount",
+            "(Landroid/content/Context;)Lcom/google/android/gms/auth/api/signin/GoogleSignInAccount;"
+        ));
+        assert!(!should_force_registered_framework_bridge(
+            "Landroidx/core/content/res/ResourcesCompat;", "getColor",
+            "(Landroid/content/res/Resources;I)Landroid/content/res/ColorStateList;"
+        ));
+    }
+
     #[test]
     fn list_interface_add_iterator_and_next_support_2048_game_logic() {
         let mut heap = ManagedHeap::default();
