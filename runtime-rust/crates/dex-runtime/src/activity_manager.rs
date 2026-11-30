@@ -148,7 +148,7 @@ impl ActivityManager {
         let mut record = ActivityRecord {
             record_id,
             class_name: class_name.clone(),
-            intent,
+            intent: intent.clone(),
             state: ActivityLifecycleState::Created,
             saved_instance_state: None,
             heap_object_ref: Some(obj_ref),
