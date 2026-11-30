@@ -123,7 +123,7 @@ mod tests {
     fn encodes_non_ascii_names_as_utf16_code_units() {
         assert_eq!(
             jni_short_symbol("Lpkg/Å;", "méthod").unwrap(),
-            "Java_pkg__000c5__000e9thod"
+            "Java_pkg__000c5_m_000e9thod"
         );
     }
 
