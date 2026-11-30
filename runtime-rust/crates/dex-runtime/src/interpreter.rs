@@ -2682,6 +2682,7 @@ impl<'a> ArtVm<'a> {
                                 | ("size", "()I")
                                 | ("isEmpty", "()Z")
                                 | ("clear", "()V")
+                                | ("iterator", "()Ljava/util/Iterator;")
                         )
                     {
                         let receiver = match args.first() {
