@@ -68,7 +68,7 @@ fn register(j:&mut JniNativeRegistry){
   e.set_object_field(p,"mTypeface",next)?;
   Ok(Some(previous))
  });
- j.register("Landroid/graphics/Paint;","measureText","(Ljava/lang/String;)F",|e,a|{let p=id(a)?;let text=a.get(1).and_then(Value::as_object).ok_or("measureText text is null")?;let s=e.get_string_utf(text)?;let size=e.get_object_field(p,"mTextSize")?.as_float();Ok(Some(Value::Float(s.chars().count() as f32*size.max(0.0)*0.56)))});
+ j.register("Landroid/graphics/Paint;","measureText","(Ljava/lang/String;)F",|e,a|{let p=id(a)?;let text=a.get(1).and_then(Value::as_object).ok_or("measureText text is null")?;let s=e.get_string_utf(text)?;let size=e.get_object_field(p,"mTextSize")?.as_float();let advance=if !s.is_empty()&&s.chars().all(|ch|ch.is_ascii_digit()){0.6}else{0.56};Ok(Some(Value::Float(s.chars().count() as f32*size.max(0.0)*advance)))});
  for (name, factor) in [("ascent", -0.8f32), ("descent", 0.2f32)] {
   j.register("Landroid/graphics/Paint;", name, "()F", move |e,a| {
    let size=e.get_object_field(id(a)?,"mTextSize")?.as_float();

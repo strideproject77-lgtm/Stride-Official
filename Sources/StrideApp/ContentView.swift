@@ -1,6 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
+import Darwin
+import os
 
 struct ContentView: View {
     @EnvironmentObject private var library: APKLibraryStore
@@ -1115,6 +1117,8 @@ private struct APKDetailSheet: View {
     @State private var guestTouchActive = false
     @State private var touchResponseMilliseconds: Double?
     @State private var liveGuestFPS: Float?
+    @State private var guestPumpInFlight = false
+    @State private var liveResourceSnapshot: StrideResourceSnapshot?
     @State private var lastGuestTouchDiagnostic = ""
     @State private var showingGuestKeyboard = false
     @State private var guestInputText = ""
@@ -1538,27 +1542,43 @@ private struct APKDetailSheet: View {
                 }
 
             if !isExecutionChromeHidden {
-                HStack(spacing: 10) {
-                    Button { closeExecutionSession() } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
-                            Text("Close").font(.system(size: 12, weight: .semibold))
-                        }.foregroundStyle(.white)
-                    }.buttonStyle(.plain)
-                    Circle().fill(executionStatusColor).frame(width: 7, height: 7)
-                    Text(executionStatusText).font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.88)).lineLimit(1).minimumScaleFactor(0.75)
-                    Spacer(minLength: 6)
-                    executionMetric("FPS", value: liveFPSLabel)
-                    executionMetric("TOUCH MS", value: touchLatencyLabel)
-                    Button { guestInputText = ""; showingGuestKeyboard = true; guestKeyboardFocused = true } label: {
-                        Image(systemName: "keyboard").font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
-                    }.buttonStyle(.plain).accessibilityLabel("Open guest text keyboard")
-                    Button { withAnimation(.easeInOut(duration: 0.18)) { isExecutionChromeHidden = true } } label: {
-                        Image(systemName: "eye.slash").font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
-                    }.buttonStyle(.plain).accessibilityLabel("Hide execution status bar")
+                VStack(spacing: 6) {
+                    HStack(spacing: 10) {
+                        Button { closeExecutionSession() } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
+                                Text("Close").font(.system(size: 12, weight: .semibold))
+                            }.foregroundStyle(.white)
+                        }.buttonStyle(.plain)
+                        Circle().fill(executionStatusColor).frame(width: 7, height: 7)
+                        Text(executionStatusText).font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.88)).lineLimit(1).minimumScaleFactor(0.75)
+                        Spacer(minLength: 6)
+                        executionMetric("FPS", value: liveFPSLabel)
+                        executionMetric("TOUCH MS", value: touchLatencyLabel)
+                        Button { guestInputText = ""; showingGuestKeyboard = true; guestKeyboardFocused = true } label: {
+                            Image(systemName: "keyboard").font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
+                        }.buttonStyle(.plain).accessibilityLabel("Open guest text keyboard")
+                        Button { withAnimation(.easeInOut(duration: 0.18)) { isExecutionChromeHidden = true } } label: {
+                            Image(systemName: "eye.slash").font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
+                        }.buttonStyle(.plain).accessibilityLabel("Hide execution status bar")
+                    }
+                    HStack(spacing: 10) {
+                        Text("DEVICE \(resourceMemoryLabel(liveResourceSnapshot?.totalBytes))")
+                        Text("HEADROOM \(resourceMemoryLabel(liveResourceSnapshot?.availableBytes))")
+                        Text("STRIDE \(resourceMemoryLabel(liveResourceSnapshot?.residentBytes))")
+                        Text("CPU \(liveResourceSnapshot?.cpuPercent.map { String(format: "%.0f%%", $0) } ?? "--")")
+                        Spacer(minLength: 0)
+                        HStack(spacing: 4) {
+                            Circle().fill(performanceStatusColor).frame(width: 6, height: 6)
+                            Text(performanceStatusLabel).font(.system(size: 8, weight: .heavy))
+                        }.foregroundStyle(performanceStatusColor)
+                    }
+                    .font(.system(size: 7, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.78))
+                    .lineLimit(1).minimumScaleFactor(0.65)
                 }
                 .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 8)
                 .background(.ultraThinMaterial).background(Color.black.opacity(0.56))
@@ -1606,6 +1626,8 @@ private struct APKDetailSheet: View {
         appendSessionLog("[SESSION] Runtime closed safely by user")
         finalizeDiagnosticReport(status: "runtime released safely by user")
         guestTouchActive = false
+        guestPumpInFlight = false
+        liveResourceSnapshot = nil
         touchResponseMilliseconds = nil
         liveGuestFPS = nil
         showingGuestKeyboard = false
@@ -1677,66 +1699,76 @@ private struct APKDetailSheet: View {
                                 executionResult = res
                                 captureRuntimeDiagnosticDelta(res.session, includeExisting: true)
                                 UserDefaults.standard.set(Date(), forKey: "stride.lastPlayed.\(item.packageDirectoryURL.standardizedFileURL.path)")
-                                // Seed the guest surface before accepting the first gesture. The
-                                // touch mapper needs real framebuffer dimensions; waiting for the
-                                // first CADisplayLink tick can silently drop an immediate tap.
-                                if let initialFrame = res.session.copyFramebuffer() {
-                                    guestFramebufferData = initialFrame.data
-                                    guestFramebufferWidth = initialFrame.width
-                                    guestFramebufferHeight = initialFrame.height
-                                    appendSessionLog("[FRAMEBUFFER] Initial guest surface ready (\(initialFrame.width)x\(initialFrame.height))")
-                                } else {
-                                    appendSessionLog("[WARN] Initial guest framebuffer is not ready; input mapping will wait for the first guest surface")
+                                // Runtime work and framebuffer copies stay on the session's
+                                // serial worker queue so a slow guest frame cannot block SwiftUI.
+                                liveResourceSnapshot = StrideResourceSnapshot.capture()
+                                guestPumpInFlight = false
+                                res.session.copyFramebufferAsync { initialFrame in
+                                    guard showingExecutionScreen, executionResult != nil else { return }
+                                    if let initialFrame {
+                                        guestFramebufferData = initialFrame.data
+                                        guestFramebufferWidth = initialFrame.width
+                                        guestFramebufferHeight = initialFrame.height
+                                        appendSessionLog("[FRAMEBUFFER] Initial guest surface ready (\(initialFrame.width)x\(initialFrame.height))")
+                                    } else {
+                                        appendSessionLog("[WARN] Initial guest framebuffer is not ready; input mapping will wait for the first guest surface")
+                                    }
                                 }
                                 appendSessionLog("[SESSION] APK screenOrientation=\(res.screenOrientation) recorded; iOS auto-rotation remains enabled")
                                 lastRunLabel = "Runtime retained · \(Date().formatted(date: .abbreviated, time: .shortened))"
-                                // The initial framebuffer has already been copied above.
-                                // Keep the large pixel copy at 30 Hz while preserving immediate
-                                // refresh after delivered input.
-                                var lastCopiedGuestFrameCount = res.session.guestFrameStats().count
+                                var lastResourceSampleAt = CACurrentMediaTime()
+                                var previousResourceSample: StrideResourceSnapshot? = liveResourceSnapshot
                                 let scheduler = GuestFrameScheduler { _ in
                                     guestDiagnosticPollTicks += 1
                                     if guestDiagnosticPollTicks >= 120 {
                                         guestDiagnosticPollTicks = 0
                                         captureRuntimeDiagnosticDelta(res.session)
                                     }
-                                    let pump = res.session.pumpGuestEvents()
-                                    let guestFrames = res.session.guestFrameStats()
-                                    if let fps = guestFrames.fps {
-                                        liveGuestFPS = fps
-                                    }
-                                    if pump.status == 0 {
-                                        if pump.delivered > 0 {
-                                            appendSessionLog("[INPUT] Delivered \(pump.delivered) Android touch event(s) to the guest Activity")
-                                            captureRuntimeDiagnosticDelta(res.session)
-                                        }
-                                        let shouldCopyFramebuffer = pump.delivered > 0 ||
-                                            (guestFrames.count > lastCopiedGuestFrameCount && guestFrames.count.isMultiple(of: 2))
-                                        if shouldCopyFramebuffer, let frame = res.session.copyFramebuffer() {
-                                            lastCopiedGuestFrameCount = guestFrames.count
-                                            guestFramebufferData = frame.data
-                                            guestFramebufferWidth = frame.width
-                                            guestFramebufferHeight = frame.height
-                                            // Rust timestamps each queued event and reports the
-                                            // actual guest callback plus guest-render processing time.
-                                            if let measured = pump.touchMilliseconds {
-                                                touchResponseMilliseconds = Double(measured)
+                                    let now = CACurrentMediaTime()
+                                    if now - lastResourceSampleAt >= 1.0 {
+                                        if var sample = StrideResourceSnapshot.capture() {
+                                            if let previous = previousResourceSample {
+                                                let elapsed = max(0.001, now - lastResourceSampleAt)
+                                                let cpuDelta = sample.processCPUTimeNanoseconds >= previous.processCPUTimeNanoseconds
+                                                    ? sample.processCPUTimeNanoseconds - previous.processCPUTimeNanoseconds : 0
+                                                sample.cpuPercent = Double(cpuDelta) / 1_000_000_000.0 / elapsed * 100.0
                                             }
+                                            previousResourceSample = sample
+                                            liveResourceSnapshot = sample
                                         }
-                                    } else {
-                                        appendSessionLog("[ERROR] Guest input pump failed with status \(pump.status)")
-                                        // Status 2 is a recoverable guest callback/interpreter
-                                        // error. Keep the host loop alive; null-runtime and
-                                        // panic statuses remain terminal.
-                                        if pump.status != 2 {
-                                            frameScheduler?.stop()
+                                        lastResourceSampleAt = now
+                                    }
+                                    guard !guestPumpInFlight else { return }
+                                    guestPumpInFlight = true
+                                    res.session.pumpGuestFrame { update in
+                                        guard showingExecutionScreen, executionResult != nil else {
+                                            guestPumpInFlight = false
+                                            return
+                                        }
+                                        guestPumpInFlight = false
+                                        if let fps = update.fps { liveGuestFPS = fps }
+                                        if update.status == 0 {
+                                            if update.delivered > 0 {
+                                                appendSessionLog("[INPUT] Delivered \(update.delivered) Android touch event(s) to the guest Activity")
+                                            }
+                                            if let frame = update.framebuffer {
+                                                guestFramebufferData = frame.data
+                                                guestFramebufferWidth = frame.width
+                                                guestFramebufferHeight = frame.height
+                                                if let measured = update.touchMilliseconds {
+                                                    touchResponseMilliseconds = Double(measured)
+                                                }
+                                            }
+                                        } else {
+                                            appendSessionLog("[ERROR] Guest input pump failed with status \(update.status)")
+                                            if update.status != 2 { frameScheduler?.stop() }
                                         }
                                     }
                                 }
                                 frameScheduler = scheduler
                                 scheduler.start()
-                                appendSessionLog("[SESSION] Host display-link polls guest input; FPS counts successful guest GL swaps or managed Canvas frames")
-                                appendSessionLog("[SESSION] Tap Close to return to Stride and release runtime resources")
+                                appendSessionLog("[SESSION] Guest interpreter/render work runs asynchronously at a controlled 30 FPS ceiling; framebuffer copies are throttled")
+                                appendSessionLog("[SESSION] RAM and performance telemetry uses live iOS process measurements")
                             } catch {
                                 guard !Task.isCancelled else { return }
                                 executionError = error.localizedDescription
@@ -1837,6 +1869,56 @@ private struct APKDetailSheet: View {
         )
     }
 
+    private var performanceStatus: StridePerformanceLevel {
+        guard let metrics = liveResourceSnapshot else { return .measuring }
+        let total = max(metrics.totalBytes, 1)
+        let residentRatio = Double(metrics.residentBytes) / Double(total)
+        let headroomIsKnown = metrics.availableBytes > 0
+        let headroom = metrics.availableBytes
+        let thermal = metrics.thermalState
+        let fps = liveGuestFPS
+        let touch = touchResponseMilliseconds ?? 0
+        if thermal == .critical || thermal == .serious ||
+            (headroomIsKnown && headroom < 160 * 1_048_576) ||
+            residentRatio > 0.62 || (metrics.cpuPercent ?? 0) > 120 ||
+            (fps != nil && fps! > 0 && fps! < 5) || touch > 500 {
+            return .serious
+        }
+        if thermal == .fair ||
+            (headroomIsKnown && headroom < 350 * 1_048_576) ||
+            residentRatio > 0.45 || (metrics.cpuPercent ?? 0) > 65 ||
+            (fps != nil && (fps! == 0 || fps! < 20)) || touch > 120 {
+            return .load
+        }
+        return .fair
+    }
+
+    private var performanceStatusLabel: String {
+        switch performanceStatus {
+        case .measuring: return "MEASURING"
+        case .fair: return "FAIR"
+        case .load: return "LOAD"
+        case .serious: return "SERIOUS"
+        }
+    }
+
+    private var performanceStatusColor: Color {
+        switch performanceStatus {
+        case .measuring: return .white.opacity(0.65)
+        case .fair: return .green
+        case .load: return .orange
+        case .serious: return .red
+        }
+    }
+
+    private func resourceMemoryLabel(_ bytes: UInt64?) -> String {
+        guard let bytes, bytes > 0 else { return "--" }
+        let megabytes = Double(bytes) / 1_048_576.0
+        return megabytes >= 1024
+            ? String(format: "%.1fG", megabytes / 1024.0)
+            : String(format: "%.0fM", megabytes)
+    }
+
     private var executionStatusColor: Color {
         if executionError != nil { return .red }
         if isExecuting { return .orange }
@@ -1863,11 +1945,13 @@ private struct APKDetailSheet: View {
 
     private func measureGuestTouchDispatch(action: Int32, point: CGPoint) {
         guard let session = executionResult?.session else { return }
-        let accepted = session.dispatchTouch(action: action, x: Float(point.x), y: Float(point.y))
         if action != 2 {
-            appendSessionLog(accepted
-                ? "[INPUT] Host touch queued: action=\(action) x=\(Int(point.x)) y=\(Int(point.y))"
-                : "[ERROR] Host touch could not be queued: action=\(action)")
+            appendSessionLog("[INPUT] Host touch queued: action=\(action) x=\(Int(point.x)) y=\(Int(point.y))")
+        }
+        session.dispatchTouchAsync(action: action, x: Float(point.x), y: Float(point.y)) { accepted in
+            if !accepted {
+                appendSessionLog("[ERROR] Host touch could not be queued: action=\(action)")
+            }
         }
     }
 
@@ -2350,3 +2434,48 @@ private final class ThreeFingerChordRecognizer: UIGestureRecognizer, UIGestureRe
         false
     }
 }
+
+
+private enum StridePerformanceLevel {
+    case measuring
+    case fair
+    case load
+    case serious
+}
+
+private struct StrideResourceSnapshot {
+    let totalBytes: UInt64
+    let availableBytes: UInt64
+    let residentBytes: UInt64
+    let processCPUTimeNanoseconds: UInt64
+    var cpuPercent: Double?
+    let thermalState: ProcessInfo.ThermalState
+
+    static func capture() -> StrideResourceSnapshot? {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size
+        )
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        let userNanoseconds =
+            UInt64(max(0, Int(info.user_time.seconds))) * 1_000_000_000 +
+            UInt64(max(0, Int(info.user_time.microseconds))) * 1_000
+        let systemNanoseconds =
+            UInt64(max(0, Int(info.system_time.seconds))) * 1_000_000_000 +
+            UInt64(max(0, Int(info.system_time.microseconds))) * 1_000
+        return StrideResourceSnapshot(
+            totalBytes: ProcessInfo.processInfo.physicalMemory,
+            availableBytes: UInt64(os_proc_available_memory()),
+            residentBytes: UInt64(info.resident_size),
+            processCPUTimeNanoseconds: userNanoseconds &+ systemNanoseconds,
+            cpuPercent: nil,
+            thermalState: ProcessInfo.processInfo.thermalState
+        )
+    }
+}
+

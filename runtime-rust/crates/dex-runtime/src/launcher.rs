@@ -2521,7 +2521,9 @@ impl AndroidRuntime {
                     let mut paint = Paint::new();
                     paint.color = color("Arg3")?;
                     paint.text_size = number("Arg4")?;
-                    let measured_width = text.chars().count() as f32 * paint.text_size * 0.5;
+                    let digit_only = !text.is_empty() && text.chars().all(|ch| ch.is_ascii_digit());
+                    let measured_width = text.chars().count() as f32 * paint.text_size
+                        * if digit_only { 0.6 } else { 0.56 };
                     let alignment = read("Arg5")?.as_int();
                     let anchor_x = number("Arg1")? - match alignment {
                         1 => measured_width * 0.5,

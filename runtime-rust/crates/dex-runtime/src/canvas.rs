@@ -210,7 +210,7 @@ pub struct Canvas<'a> {
 impl<'a> Canvas<'a> {
     pub fn new(surface: &'a mut Surface) -> Self {
         #[cfg(target_os = "ios")]
-        let native_text_context = create_native_text_context(surface);
+        let native_text_context = None;
         Self {
             surface,
             transform: CanvasTransform::default(),
@@ -427,6 +427,32 @@ impl<'a> Canvas<'a> {
         paint: &Paint,
         font_data: Option<&[u8]>,
     ) -> f32 {
+        // 2048's tile values are numeric-only. Rasterize these directly into the
+        // guest Surface: this avoids per-frame CoreGraphics font setup and keeps
+        // glyph pixels in the same format as the tile renderer.
+        if !text.is_empty() && text.chars().all(|ch| ch.is_ascii_digit()) {
+            let scale = (paint.text_size.max(1.0) / 10.0).max(0.5);
+            let mut cursor = x;
+            for ch in text.chars() {
+                let rows = glyph5x7(ch);
+                for (row, bits) in rows.iter().enumerate() {
+                    for col in 0..5 {
+                        if bits & (1 << (4 - col)) != 0 {
+                            let left = cursor + col as f32 * scale;
+                            let top = baseline - 7.0 * scale + row as f32 * scale;
+                            self.draw_rect(RectF::new(left, top, left + scale, top + scale), paint);
+                        }
+                    }
+                }
+                cursor += 6.0 * scale;
+            }
+            return cursor;
+        }
+
+        #[cfg(target_os = "ios")]
+        if self.native_text_context.is_none() {
+            self.native_text_context = create_native_text_context(self.surface);
+        }
         #[cfg(target_os = "ios")]
         if let Some(context) = self.native_text_context {
             let mut bytes = Vec::with_capacity(text.len());
@@ -633,6 +659,17 @@ impl Drop for Canvas<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_text_is_rasterized_into_the_surface() {
+        let mut surface = Surface::new(96, 48);
+        let mut canvas = Canvas::new(&mut surface);
+        let mut paint = Paint::new();
+        paint.color = 0xff102030;
+        paint.text_size = 30.0;
+        canvas.draw_text_with_font("2048", 8.0, 38.0, &paint, None);
+        assert!(surface.pixels.iter().any(|pixel| *pixel == 0xff102030));
+    }
 
     #[test]
     fn canvas_draws_rect_and_pixel() {

@@ -19,11 +19,22 @@ struct RuntimeCapabilityReport {
     let supportedAndroidAPIs: ClosedRange<Int>?
 }
 
+struct GuestFrameUpdate {
+    let status: Int32
+    let delivered: UInt32
+    let touchMilliseconds: Float?
+    let frameCount: UInt64
+    let fps: Float?
+    let framebuffer: (data: Data, width: Int, height: Int)?
+}
+
 /// Owns the Rust runtime beyond the one-shot launch call. The handle is
 /// released only when the user closes the app session or the result is discarded.
 final class APKRuntimeSession: @unchecked Sendable {
     private let lock = NSLock()
+    private let workerQueue = DispatchQueue(label: "com.strideproject.stride.guest-runtime", qos: .userInteractive)
     private var runtime: OpaquePointer?
+    private var lastCopiedGuestFrameCount: UInt64 = 0
 
     init(runtime: OpaquePointer) {
         self.runtime = runtime
@@ -34,6 +45,45 @@ final class APKRuntimeSession: @unchecked Sendable {
         defer { lock.unlock() }
         guard let runtime else { return false }
         return stride_runtime_dispatch_touch(runtime, action, x, y) == 0
+    }
+
+    /// Enqueues guest input away from the main thread. The serial queue preserves
+    /// touch ordering relative to frame pumps and framebuffer reads.
+    func dispatchTouchAsync(action: Int32, x: Float, y: Float, completion: @escaping (Bool) -> Void) {
+        workerQueue.async {
+            let accepted = self.dispatchTouch(action: action, x: x, y: y)
+            DispatchQueue.main.async { completion(accepted) }
+        }
+    }
+
+    /// Copies the initial surface on the same serial worker used by later frames.
+    func copyFramebufferAsync(completion: @escaping ((data: Data, width: Int, height: Int)?) -> Void) {
+        workerQueue.async {
+            let frame = self.copyFramebuffer()
+            if frame != nil { self.lastCopiedGuestFrameCount = self.guestFrameStats().count }
+            DispatchQueue.main.async { completion(frame) }
+        }
+    }
+
+    /// Runs guest interpreter work and any required pixel copy off the UI thread.
+    func pumpGuestFrame(completion: @escaping (GuestFrameUpdate) -> Void) {
+        workerQueue.async {
+            let pump = self.pumpGuestEvents()
+            let frames = self.guestFrameStats()
+            let shouldCopy = pump.delivered > 0 ||
+                (frames.count > self.lastCopiedGuestFrameCount && frames.count.isMultiple(of: 2))
+            let frame = shouldCopy ? self.copyFramebuffer() : nil
+            if frame != nil { self.lastCopiedGuestFrameCount = frames.count }
+            let update = GuestFrameUpdate(
+                status: pump.status,
+                delivered: pump.delivered,
+                touchMilliseconds: pump.touchMilliseconds,
+                frameCount: frames.count,
+                fps: frames.fps,
+                framebuffer: frame
+            )
+            DispatchQueue.main.async { completion(update) }
+        }
     }
 
     func setFocusedGuestText(_ text: String) -> Int32 {
@@ -119,6 +169,7 @@ final class APKRuntimeSession: @unchecked Sendable {
 final class GuestFrameScheduler {
     private var displayLink: CADisplayLink?
     private var previousTimestamp: CFTimeInterval?
+    private var minimumFrameInterval: CFTimeInterval = 1.0 / 30.0
     private let onFrame: (Float) -> Void
 
     init(onFrame: @escaping (Float) -> Void) {
@@ -139,6 +190,10 @@ final class GuestFrameScheduler {
     }
 
     @objc private func tick(_ link: CADisplayLink) {
+        if let previousTimestamp,
+           link.timestamp - previousTimestamp < minimumFrameInterval {
+            return
+        }
         let duration: CFTimeInterval
         if let previousTimestamp {
             duration = max(0.001, link.timestamp - previousTimestamp)
@@ -146,7 +201,12 @@ final class GuestFrameScheduler {
             duration = max(0.001, link.duration)
         }
         previousTimestamp = link.timestamp
+        let callbackStarted = CACurrentMediaTime()
         onFrame(Float(duration * 1_000))
+        let callbackCost = CACurrentMediaTime() - callbackStarted
+        // Back off to 15 Hz when the host callback itself is expensive; recover
+        // to 30 Hz after the main thread has headroom again.
+        minimumFrameInterval = callbackCost > 0.075 ? (1.0 / 15.0) : (1.0 / 30.0)
     }
 }
 
