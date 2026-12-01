@@ -668,6 +668,7 @@ mod tests {
         paint.color = 0xff102030;
         paint.text_size = 30.0;
         canvas.draw_text_with_font("2048", 8.0, 38.0, &paint, None);
+        drop(canvas);
         assert!(surface.pixels.iter().any(|pixel| *pixel == 0xff102030));
     }
 
