@@ -86,6 +86,13 @@ final class APKRuntimeSession: @unchecked Sendable {
         }
     }
 
+    func setFocusedGuestTextAsync(_ text: String, completion: @escaping (Int32) -> Void) {
+        workerQueue.async {
+            let status = self.setFocusedGuestText(text)
+            DispatchQueue.main.async { completion(status) }
+        }
+    }
+
     func setFocusedGuestText(_ text: String) -> Int32 {
         lock.lock()
         defer { lock.unlock() }
@@ -121,6 +128,13 @@ final class APKRuntimeSession: @unchecked Sendable {
         }
         guard written > 1 else { return nil }
         return String(cString: buffer)
+    }
+
+    func diagnosticsSnapshotAsync(completion: @escaping (String?) -> Void) {
+        workerQueue.async {
+            let snapshot = self.diagnosticsSnapshot()
+            DispatchQueue.main.async { completion(snapshot) }
+        }
     }
 
     func guestFrameStats() -> (count: UInt64, fps: Float?) {

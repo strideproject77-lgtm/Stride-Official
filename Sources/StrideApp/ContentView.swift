@@ -1599,9 +1599,11 @@ private struct APKDetailSheet: View {
                         .font(.system(size: 13, weight: .semibold))
                 }.padding(12).background(Color(white: 0.08))
                     .onChange(of: guestInputText) { newValue in
-                        let status = executionResult?.session.setFocusedGuestText(newValue) ?? 1
-                        if status == 4 { appendSessionLog("[INPUT] Keyboard text ignored: tap an Android EditText first") }
-                        else if status != 0 { appendSessionLog("[INPUT] Guest text injection failed (status=\(status))") }
+                        guard let session = executionResult?.session else { return }
+                        session.setFocusedGuestTextAsync(newValue) { status in
+                            if status == 4 { appendSessionLog("[INPUT] Keyboard text ignored: tap an Android EditText first") }
+                            else if status != 0 { appendSessionLog("[INPUT] Guest text injection failed (status=\(status))") }
+                        }
                     }
             }
         }
@@ -1697,7 +1699,7 @@ private struct APKDetailSheet: View {
                                     return
                                 }
                                 executionResult = res
-                                captureRuntimeDiagnosticDelta(res.session, includeExisting: true)
+                                captureRuntimeDiagnosticDeltaAsync(res.session, includeExisting: true)
                                 UserDefaults.standard.set(Date(), forKey: "stride.lastPlayed.\(item.packageDirectoryURL.standardizedFileURL.path)")
                                 // Runtime work and framebuffer copies stay on the session's
                                 // serial worker queue so a slow guest frame cannot block SwiftUI.
@@ -1722,7 +1724,7 @@ private struct APKDetailSheet: View {
                                     guestDiagnosticPollTicks += 1
                                     if guestDiagnosticPollTicks >= 120 {
                                         guestDiagnosticPollTicks = 0
-                                        captureRuntimeDiagnosticDelta(res.session)
+                                        captureRuntimeDiagnosticDeltaAsync(res.session)
                                     }
                                     let now = CACurrentMediaTime()
                                     if now - lastResourceSampleAt >= 1.0 {
@@ -1974,19 +1976,21 @@ private struct APKDetailSheet: View {
         diagnostics.latestSessionLogURL(apkName: item.displayName)
     }
 
-    private func captureRuntimeDiagnosticDelta(_ session: APKRuntimeSession, includeExisting: Bool = false) {
-        guard let snapshot = session.diagnosticsSnapshot() else { return }
-        let lines = snapshot.components(separatedBy: .newlines).filter { !$0.isEmpty }
-        if lines.count < lastGuestDiagnosticLineCount { lastGuestDiagnosticLineCount = 0 }
-        let startIndex = includeExisting ? 0 : min(lastGuestDiagnosticLineCount, lines.count)
-        for line in lines.dropFirst(startIndex) {
-            appendSessionLog("[RUST] \(line)")
-        }
-        lastGuestDiagnosticLineCount = lines.count
-        if let latest = lines.last(where: {
-            $0.contains("ACTIVITY_TOUCH_CALLBACK_EXECUTED") || $0.contains("GUEST_TOUCH_DISPATCH_FAILED")
-        }) {
-            lastGuestTouchDiagnostic = latest
+    private func captureRuntimeDiagnosticDeltaAsync(_ session: APKRuntimeSession, includeExisting: Bool = false) {
+        session.diagnosticsSnapshotAsync { snapshot in
+            guard let snapshot else { return }
+            let lines = snapshot.components(separatedBy: .newlines).filter { !$0.isEmpty }
+            if lines.count < lastGuestDiagnosticLineCount { lastGuestDiagnosticLineCount = 0 }
+            let startIndex = includeExisting ? 0 : min(lastGuestDiagnosticLineCount, lines.count)
+            for line in lines.dropFirst(startIndex) {
+                appendSessionLog("[RUST] \(line)")
+            }
+            lastGuestDiagnosticLineCount = lines.count
+            if let latest = lines.last(where: {
+                $0.contains("ACTIVITY_TOUCH_CALLBACK_EXECUTED") || $0.contains("GUEST_TOUCH_DISPATCH_FAILED")
+            }) {
+                lastGuestTouchDiagnostic = latest
+            }
         }
     }
 
