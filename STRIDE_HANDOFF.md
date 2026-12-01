@@ -1973,3 +1973,11 @@ Repository/branch: `strideproject77-lgtm/Stride-Official`, `main` only. Infinity
 - This covers generated `R$string`, `R$color`, and `R$drawable` integer IDs, rather than suppressing only the observed missing-string error.
 - Regression coverage was added for encoded static values, runtime field seeding, and zero-ID optional text. GitHub Actions run #1309 passed the complete Rust test suite; iOS compile validation is in progress.
 - Physical-device screen rendering remains unverified until the new IPA is installed and a fresh 2048 session log confirms a rendered frame.
+
+
+## 2026-12-01 — Android Resources typed-value API (source-only)
+
+- `resources.arsc` parsing now records scalar typed values (dimension, integer, boolean, float, fraction, reference) in addition to strings/colors/files. Default-configuration values always win; qualified configurations (sw600dp, land, ...) only fill gaps. Reference chains resolve with a cycle bound.
+- Added guest `Resources.getDimension/getDimensionPixelSize/getDimensionPixelOffset/getInteger/getBoolean/getDrawable/getDisplayMetrics/getConfiguration`, `Context.getDrawable/getColor`, and ContextCompat/ResourcesCompat (AndroidX and support-v4) drawable/color lookups. Dimensions convert at the runtime's real `DisplayMetrics` density, kept in sync with orientation changes.
+- Not implemented: bag resources (string/int arrays, plurals, styles), `getIdentifier`, `getQuantityString`, `getStringArray`, fractions via `getFraction`, theme attribute resolution, `getString(int, Object...)`.
+- Not claimed: no local compile or test run. Run the Rust workspace tests in CI. Guest `iget` of `DisplayMetrics.density` etc. relies on name-based instance fields and still needs device verification.

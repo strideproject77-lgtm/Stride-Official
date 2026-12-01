@@ -860,6 +860,14 @@ impl AndroidRuntime {
         Ok(flushed)
     }
 
+    /// Publishes the current display metrics to the shared resource catalog so
+    /// guest `Resources` dimension and DisplayMetrics lookups match the surface.
+    fn sync_display_metrics(&self) {
+        if let Ok(mut catalog) = self.shared_resource_catalog.lock() {
+            catalog.set_display(crate::resources::DisplayInfo::from(&self.display_metrics));
+        }
+    }
+
     /// Creates a new Android runtime environment.
     pub fn new(package_name: &str) -> Self {
         let mut jni = JniNativeRegistry::new();
@@ -867,6 +875,9 @@ impl AndroidRuntime {
         let shared_preferences_editors: crate::shared_prefs::EditorStore = Arc::new(Mutex::new(HashMap::new()));
         let shared_preferences_dir: crate::shared_prefs::PreferenceDir = Arc::new(Mutex::new(None));
         let shared_resource_catalog = Arc::new(Mutex::new(ResourceCatalog::default()));
+        if let Ok(mut catalog) = shared_resource_catalog.lock() {
+            catalog.set_display(crate::resources::DisplayInfo::from(&DisplayMetrics::default()));
+        }
                 let pending_intent_queue = Arc::new(Mutex::new(VecDeque::new()));
         let pending_finish_requested = Arc::new(Mutex::new(false));
         let native_library_ready = Arc::new(Mutex::new(HashSet::new()));
@@ -1510,6 +1521,7 @@ impl AndroidRuntime {
         if let Some(raw_orientation) = launcher_orientation {
             if let Some(orientation) = android_screen_orientation(raw_orientation) {
                 self.display_metrics.set_orientation(orientation);
+                self.sync_display_metrics();
                 self.surface.resize(
                     self.display_metrics.width_pixels,
                     self.display_metrics.height_pixels,
