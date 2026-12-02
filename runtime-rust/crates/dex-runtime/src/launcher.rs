@@ -12,7 +12,7 @@ use crate::heap::ManagedHeap;
 use crate::sync::MonitorTable;
 use crate::jni::JniNativeRegistry;
 use crate::framework::{AndroidEnvironment, ActivityLifecycleState, Intent, PackageInfo, ActivityInfo, ServiceInfo};
-use crate::graphics::{Surface, InputQueue, DisplayMetrics, ScreenOrientation, ACTION_DOWN, ACTION_UP, ACTION_CANCEL};
+use crate::graphics::{Surface, InputQueue, DisplayMetrics, ScreenOrientation, ACTION_DOWN, ACTION_UP, ACTION_MOVE, ACTION_CANCEL};
 use crate::interpreter::{ArtVm, ExecutionStopReason};
 use crate::types::Value;
 use crate::diagnostics::{RuntimeDiagnostics, DiagnosticSeverity};
