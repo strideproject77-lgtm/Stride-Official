@@ -88,6 +88,21 @@ pub unsafe extern "C" fn stride_runtime_create(package_name: *const c_char) -> *
     Box::into_raw(runtime)
 }
 
+/// Configure the guest display surface and Android DisplayMetrics before launch.
+#[no_mangle]
+pub unsafe extern "C" fn stride_runtime_set_display_size(
+    runtime: *mut AndroidRuntime,
+    width: u32,
+    height: u32,
+) -> i32 {
+    if runtime.is_null() { return -1; }
+    match catch_unwind(AssertUnwindSafe(|| unsafe { (&mut *runtime).set_display_size(width, height) })) {
+        Ok(Ok(())) => 0,
+        Ok(Err(_)) => -2,
+        Err(_) => -3,
+    }
+}
+
 /// Configure package-private app data and restore SharedPreferences before launch.
 /// Returns loaded preference file count, or a negative status on failure.
 #[no_mangle]
