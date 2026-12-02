@@ -2786,6 +2786,39 @@ impl AndroidRuntime {
 
             self.flush_guest_bitmap_canvases()?;
             let command_count = crate::canvas_jni::recorded_command_count(&self.heap, canvas_id)?;
+            if self.managed_frame_count == 0 {
+                let mut text_samples = Vec::new();
+                let mut text_command_count = 0usize;
+                for index in 0..command_count {
+                    let prefix = format!("mStrideCommand{}", index);
+                    let command_type = self.heap.get_instance_field(canvas_id, &format!("{prefix}Type"))
+                        .map(|value| value.as_int()).unwrap_or(-1);
+                    if command_type == 3 {
+                        text_command_count += 1;
+                        if text_samples.len() < 4 {
+                            let text = self.heap.get_instance_field(canvas_id, &format!("{prefix}Arg0"))
+                                .ok().and_then(|value| value.as_object())
+                                .and_then(|id| self.heap.get_string(id).ok().map(str::to_owned))
+                                .unwrap_or_else(|| "<unreadable>".to_string());
+                            let x = self.heap.get_instance_field(canvas_id, &format!("{prefix}Arg1"))
+                                .map(|value| value.as_float()).unwrap_or_default();
+                            let y = self.heap.get_instance_field(canvas_id, &format!("{prefix}Arg2"))
+                                .map(|value| value.as_float()).unwrap_or_default();
+                            let color = self.heap.get_instance_field(canvas_id, &format!("{prefix}Arg3"))
+                                .map(|value| value.as_int() as u32).unwrap_or_default();
+                            let size = self.heap.get_instance_field(canvas_id, &format!("{prefix}Arg4"))
+                                .map(|value| value.as_float()).unwrap_or_default();
+                            text_samples.push(format!("{:?}@({:.1},{:.1}) size={:.1} color=#{:08X}", text, x, y, size, color));
+                        }
+                    }
+                }
+                self.diagnostics.record_detailed(
+                    DiagnosticSeverity::Info, "Graphics", "GUEST_CANVAS_TEXT_COMMANDS",
+                    "Initial custom-view Canvas text commands were inspected before rasterization",
+                    Some(&format!("commands={} text_commands={} samples={}", command_count, text_command_count, text_samples.join(" | "))),
+                    None,
+                );
+            }
             Self::replay_guest_canvas_commands(
                 &self.heap, &self.environment.assets.assets, &self.image_assets, &self.resources, canvas_id, &mut self.surface,
             )?;
