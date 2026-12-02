@@ -1708,7 +1708,7 @@ private struct APKDetailSheet: View {
                                 let screenScale = activeScene?.screen.scale ?? UIScreen.main.scale
                                 let guestDisplayWidth = Int((screenBounds.width * screenScale).rounded())
                                 let guestDisplayHeight = Int((screenBounds.height * screenScale).rounded())
-                                appendSessionLog("[DISPLAY] Active viewport=\\(Int(screenBounds.width))x\\(Int(screenBounds.height)) pt @\\(screenScale)x → guest=\\(guestDisplayWidth)x\\(guestDisplayHeight) px")
+                                appendSessionLog("[DISPLAY] Active viewport=\(Int(screenBounds.width))x\(Int(screenBounds.height)) pt @\(screenScale)x → guest=\(guestDisplayWidth)x\(guestDisplayHeight) px")
                                 let res = try await backend.launch(
                                     packageAt: item.fileURL,
                                     displayWidth: guestDisplayWidth,
