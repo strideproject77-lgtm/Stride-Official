@@ -3265,13 +3265,13 @@ impl AndroidRuntime {
             .map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
         let mut delivered = 0usize;
         let mut had_events = false;
-        let mut latest_event_enqueued_at = None;
+        let mut first_event_enqueued_at = None;
 
         while delivered < max_events {
             let _ = self.process_pending_activity_events();
             let Some(event) = self.input_queue.poll_motion() else { break };
             self.cocos2dx_bridge.dispatch_motion_event(&event);
-            latest_event_enqueued_at = Some(event.host_enqueued_at);
+            first_event_enqueued_at.get_or_insert(event.host_enqueued_at);
             had_events = true;
             let pointer = event.pointers.first();
             let x = pointer.map(|p| p.x).unwrap_or(0.0);
@@ -3478,7 +3478,7 @@ impl AndroidRuntime {
         if had_events || guest_frame_ticked || runnable_callbacks_executed {
             self.render_active_activity_surface()
                 .map_err(|error| format!("Guest redraw after input/frame failed: {error}"))?;
-            if let Some(enqueued_at) = latest_event_enqueued_at {
+            if let Some(enqueued_at) = first_event_enqueued_at {
                 self.last_touch_processing_ms =
                     Some(enqueued_at.elapsed().as_secs_f64() as f32 * 1_000.0);
             }
