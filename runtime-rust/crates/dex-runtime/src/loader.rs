@@ -4,6 +4,7 @@
 //! resolves method/field references, and executes static initializers (<clinit>).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use stride_dex_inspector::classes::{ClassInventory, inspect_classes_for_loading};
 use stride_dex_inspector::read_code_item;
 use stride_dex_inspector::classes::validate_method_register_layout;
@@ -56,11 +57,13 @@ pub struct LoadedClass {
 pub struct AppClassLoader {
     pub classes: HashMap<String, LoadedClass>,
     pub methods_by_id: HashMap<u32, LoadedMethod>,
-    pub method_lookup: HashMap<(String, String, String), u32>,
+    pub method_lookup: Arc<HashMap<(String, String, String), u32>>,
     pub next_method_id: u32,
-    pub dex_inventories: Vec<ClassInventory>,
+    pub dex_inventories: Vec<Arc<ClassInventory>>,
     /// DEX-local identifier tables are selected by the method currently executing.
-    pub method_dex_indices: HashMap<u32, usize>,
+    pub method_dex_indices: Arc<HashMap<u32, usize>>,
+    /// `(method count, code map)` built on demand and shared by every execution.
+    code_cache: Mutex<Option<(usize, Arc<HashMap<u32, MethodCode>>)>>,
     pub string_pool: Vec<String>,
 }
 
@@ -69,10 +72,11 @@ impl AppClassLoader {
         Self {
             classes: HashMap::new(),
             methods_by_id: HashMap::new(),
-            method_lookup: HashMap::new(),
+            method_lookup: Arc::default(),
             next_method_id: 1,
             dex_inventories: Vec::new(),
-            method_dex_indices: HashMap::new(),
+            method_dex_indices: Arc::default(),
+            code_cache: Mutex::new(None),
             string_pool: Vec::new(),
         }
     }
@@ -347,10 +351,13 @@ impl AppClassLoader {
         // Commit only after every class and method has been staged successfully.
         self.classes.extend(pending_classes);
         self.methods_by_id.extend(pending_methods);
-        self.method_lookup.extend(pending_method_lookup);
-        self.method_dex_indices.extend(pending_method_dex_indices);
+        Arc::make_mut(&mut self.method_lookup).extend(pending_method_lookup);
+        Arc::make_mut(&mut self.method_dex_indices).extend(pending_method_dex_indices);
+        if let Ok(cache) = self.code_cache.get_mut() {
+            *cache = None;
+        }
         self.next_method_id = next_method_id;
-        self.dex_inventories.push(inventory);
+        self.dex_inventories.push(Arc::new(inventory));
         Ok(classes_loaded)
     }
 
@@ -404,15 +411,22 @@ impl AppClassLoader {
         None
     }
 
-    /// Converts loaded methods into the format consumed by ArtVm.
-    pub fn export_method_codes(&self) -> HashMap<u32, MethodCode> {
-        let mut out = HashMap::new();
-        for (method_id, loaded) in &self.methods_by_id {
-            if let Some(code) = &loaded.code {
-                out.insert(*method_id, code.clone());
+    /// Loaded methods in the format consumed by ArtVm. The map is built once and
+    /// shared until another DEX is loaded or the method count changes; callers
+    /// that replace method code in place must do so before the first export.
+    pub fn export_method_codes(&self) -> Arc<HashMap<u32, MethodCode>> {
+        // A poisoned lock only means a previous build was interrupted: rebuild.
+        let mut cache = self.code_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((count, map)) = cache.as_ref() {
+            if *count == self.methods_by_id.len() {
+                return map.clone();
             }
         }
-        out
+        let map: Arc<HashMap<u32, MethodCode>> = Arc::new(self.methods_by_id.iter()
+            .filter_map(|(id, loaded)| loaded.code.as_ref().map(|code| (*id, code.clone())))
+            .collect());
+        *cache = Some((self.methods_by_id.len(), map.clone()));
+        map
     }
 
     /// True only when an interface declares at least one concrete instance
@@ -466,6 +480,15 @@ impl AppClassLoader {
         static_fields: &mut HashMap<(String, String), Value>,
         strings: &[String],
     ) -> Result<(), String> {
+        // The interpreter may already have initialized this class on first use.
+        if hierarchy.get_class(class_descriptor).is_some_and(|class| class.is_initialized) {
+            if let Some(class) = self.classes.get_mut(class_descriptor) {
+                if class.init_state == ClassInitState::NotInitialized {
+                    class.init_state = ClassInitState::Initialized;
+                }
+            }
+        }
+
         let state = self.classes.get(class_descriptor).map(|c| c.init_state);
         match state {
             Some(ClassInitState::Initialized) | Some(ClassInitState::Initializing) => return Ok(()),
@@ -530,6 +553,10 @@ impl AppClassLoader {
             .unwrap_or_default();
         for (name, value) in initial_static_fields {
             static_fields.entry((class_descriptor.to_owned(), name)).or_insert(value);
+        }
+
+        if let Some(class) = hierarchy.get_class_mut(class_descriptor) {
+            class.is_initialized = true;
         }
 
         // Look for <clinit>()V
@@ -660,10 +687,10 @@ mod diagnostics_tests {
             direct_methods: Vec::new(),
             virtual_methods: Vec::new(),
         });
-        loader.method_lookup.insert(
+        Arc::make_mut(&mut loader.method_lookup).insert(
             (parent.into(), "onClick".into(), signature.into()), 41,
         );
-        loader.method_lookup.insert(
+        Arc::make_mut(&mut loader.method_lookup).insert(
             (contract.into(), "onClick".into(), signature.into()), 43,
         );
         assert_eq!(
@@ -672,8 +699,8 @@ mod diagnostics_tests {
             "class implementations must take precedence over interface defaults",
         );
 
-        loader.method_lookup.remove(&(parent.into(), "onClick".into(), signature.into()));
-        loader.method_lookup.insert(
+        Arc::make_mut(&mut loader.method_lookup).remove(&(parent.into(), "onClick".into(), signature.into()));
+        Arc::make_mut(&mut loader.method_lookup).insert(
             (contract.into(), "onClick".into(), signature.into()), 42,
         );
         assert_eq!(loader.find_method_in_hierarchy(child, "onClick", signature), Some(42));
@@ -896,7 +923,7 @@ mod diagnostics_tests {
             direct_methods: vec![1],
             virtual_methods: Vec::new(),
         });
-        loader.method_lookup.insert(
+        Arc::make_mut(&mut loader.method_lookup).insert(
             (descriptor.into(), "<clinit>".into(), "()V".into()),
             1,
         );

@@ -26,7 +26,27 @@ fn register(jni: &mut JniNativeRegistry) {
             Ok(None)
         });
     }
-    for class in ["Landroid/graphics/drawable/Drawable;", "Landroid/graphics/drawable/BitmapDrawable;"] {
+    jni.register("Landroid/graphics/drawable/ColorDrawable;", "<init>", "(I)V", |env, args| {
+        let drawable = receiver(args)?;
+        let color = args.get(1).map(Value::as_int).unwrap_or(0);
+        for (field, value) in [
+            ("mStrideColor", color), ("mStrideHasColor", 1), ("mStrideResourceId", 0),
+            ("mStrideAlpha", 255), ("mStrideLeft", 0), ("mStrideTop", 0),
+            ("mStrideRight", 0), ("mStrideBottom", 0),
+        ] {
+            env.set_object_field(drawable, field, Value::Int(value))?;
+        }
+        Ok(None)
+    });
+    jni.register("Landroid/graphics/drawable/ColorDrawable;", "getColor", "()I", |env, args| {
+        let drawable = receiver(args)?;
+        env.get_object_field(drawable, "mStrideColor").map(Some)
+    });
+    for class in [
+        "Landroid/graphics/drawable/Drawable;",
+        "Landroid/graphics/drawable/BitmapDrawable;",
+        "Landroid/graphics/drawable/ColorDrawable;",
+    ] {
         jni.register(class, "setAlpha", "(I)V", |env, args| {
             let drawable = receiver(args)?;
             let alpha = args.get(1).map(Value::as_int).unwrap_or(255).clamp(0, 255);
@@ -59,6 +79,12 @@ fn register(jni: &mut JniNativeRegistry) {
                 let bottom = if bottom > top { bottom } else { top.saturating_add(height) };
                 crate::canvas_jni::record_bitmap_draw_bounds(
                     env, canvas, bitmap, left, top, right, bottom, alpha,
+                )?;
+            } else if env.get_object_field(drawable, "mStrideHasColor")?.as_int() != 0 {
+                let color = env.get_object_field(drawable, "mStrideColor")?.as_int() as u32;
+                let scaled = (color >> 24) * alpha as u32 / 255;
+                crate::canvas_jni::record_rect_draw(
+                    env, canvas, left, top, right, bottom, (color & 0x00ff_ffff) | (scaled << 24),
                 )?;
             } else {
                 let resource_id = env.get_object_field(drawable, "mStrideResourceId")

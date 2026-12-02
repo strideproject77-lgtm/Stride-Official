@@ -140,7 +140,13 @@ impl ClassHierarchy {
             if current == target_type {
                 return true;
             }
+            pending.extend(
+                crate::framework_core::framework_supertypes(&current).iter().map(|name| (*name).to_owned()),
+            );
             let Some(class) = self.classes.get(&current) else {
+                pending.extend(
+                    crate::framework_core::framework_superclass(&current).map(str::to_owned),
+                );
                 continue;
             };
             if let Some(parent) = &class.superclass_descriptor {

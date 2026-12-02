@@ -164,14 +164,14 @@ const ASSET_HANDLE_BASE: u64 = 0xA55E_7000_0000_1000;
 
 #[derive(Debug)]
 struct GuestAssetHandle {
-    data: Arc<Vec<u8>>,
+    data: Arc<[u8]>,
     cursor: usize,
     buffer_address: Option<u64>,
 }
 
 #[derive(Debug, Default)]
 struct GuestAssetStore {
-    assets: HashMap<String, Arc<Vec<u8>>>,
+    assets: HashMap<String, Arc<[u8]>>,
     handles: HashMap<u64, GuestAssetHandle>,
     next_handle: u64,
 }
@@ -181,7 +181,7 @@ impl GuestAssetStore {
     const MAX_TOTAL_ASSETS: usize = 256 * 1024 * 1024;
     const MAX_ASSET_COUNT: usize = 20_000;
 
-    fn add_asset(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+    fn add_asset(&mut self, path: &str, data: Arc<[u8]>) -> Result<(), String> {
         if path.is_empty() || path.starts_with('/') || path.contains('\\')
             || path.as_bytes().contains(&0)
             || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
@@ -203,7 +203,7 @@ impl GuestAssetStore {
             return Err("Android asset store exceeds the package entry limit".into());
         }
         let _ = updated;
-        self.assets.insert(path.to_owned(), Arc::new(data.to_vec()));
+        self.assets.insert(path.to_owned(), data);
         Ok(())
     }
 
@@ -305,6 +305,11 @@ impl BionicEnvironment {
 
     /// Add package-backed assets to the process-wide native AssetManager store.
     pub fn add_package_asset(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.add_shared_package_asset(path, data.into())
+    }
+
+    /// Like `add_package_asset`, without copying bytes the runtime already holds.
+    pub fn add_shared_package_asset(&self, path: &str, data: Arc<[u8]>) -> Result<(), String> {
         self.assets.lock().map_err(|_| "Android asset store lock poisoned")?.add_asset(path, data)
     }
 

@@ -4,6 +4,7 @@
 //! and object opcodes, arrays, switches, exceptions, field storage, and method invokes.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use crate::types::{
     Value, RegisterFile, int_to_long, int_to_float, int_to_double, long_to_int,
     long_to_float, long_to_double, float_to_int, float_to_long, float_to_double,
@@ -89,8 +90,36 @@ fn dispatch_appcompat_activity_shim(
             "AppCompatActivity compatibility bridge missing: {}->{}{}",
             bridge_class, bridge_name, bridge_proto
         ))?;
-    let result = handler(&mut JniEnv::new(heap), args)?;
+    let result = handler(&mut jni.env(heap), args)?;
     Ok(Some(result))
+}
+
+/// The registered handler for a framework or native method: the exact class,
+/// then inherited classes, then a framework signature with only one owner.
+fn resolve_framework_handler(
+    jni: &JniNativeRegistry,
+    hierarchy: &ClassHierarchy,
+    class: &str,
+    name: &str,
+    prototype: &str,
+) -> Option<crate::jni::NativeHandler> {
+    if let Some(handler) = jni.find(class, name, prototype) {
+        return Some(handler.clone());
+    }
+    // DEX method_ids can name an app subclass even when the method is implemented
+    // by a framework ancestor, which no application DEX contains.
+    let mut owner = class;
+    for _ in 0..32 {
+        let Some(superclass) = hierarchy.get_class(owner)
+            .and_then(|class| class.superclass_descriptor.as_deref())
+            .or_else(|| crate::framework_core::framework_superclass(owner))
+        else { break };
+        if let Some(handler) = jni.find(superclass, name, prototype) {
+            return Some(handler.clone());
+        }
+        owner = superclass;
+    }
+    jni.find_unique_framework_signature(name, prototype).cloned()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -179,8 +208,11 @@ pub struct ArtVm<'a> {
     pub method_lookup: Option<&'a HashMap<(String, String, String), u32>>,
     pub type_descriptors: Option<&'a [String]>,
     pub field_references: Option<&'a [FieldReference]>,
-    dex_inventories: Option<&'a [ClassInventory]>,
+    dex_inventories: Option<&'a [Arc<ClassInventory>]>,
     method_dex_indices: Option<&'a HashMap<u32, usize>>,
+    /// Method references already resolved to runtime IDs, keyed by the owning
+    /// DEX table address and method index, so repeated calls do not allocate.
+    resolved_methods: HashMap<(usize, u16), Option<u32>>,
     /// Stable managed java.lang.Class mirrors keyed by the represented DEX descriptor.
     class_mirrors: HashMap<String, u32>,
 }
@@ -284,6 +316,7 @@ impl<'a> ArtVm<'a> {
             field_references: None,
             dex_inventories: None,
             method_dex_indices: None,
+            resolved_methods: HashMap::new(),
             class_mirrors: HashMap::new(),
         }
     }
@@ -388,6 +421,13 @@ impl<'a> ArtVm<'a> {
         self.field_references = Some(field_references);
     }
 
+    fn use_dex_tables(&mut self, inventory: &'a ClassInventory) {
+        self.strings = &inventory.strings;
+        self.type_descriptors = Some(&inventory.type_descriptors);
+        self.method_references = Some(&inventory.method_references);
+        self.field_references = Some(&inventory.field_references);
+    }
+
     fn resolve_type_descriptor(&self, index: usize, fallback: &str) -> String {
         self.type_descriptors
             .and_then(|table| table.get(index))
@@ -412,11 +452,68 @@ impl<'a> ArtVm<'a> {
     /// DEX string/type/method/field indices are local to the DEX that owns the caller.
     pub fn attach_multi_dex_metadata(
         &mut self,
-        inventories: &'a [ClassInventory],
+        inventories: &'a [Arc<ClassInventory>],
         method_dex_indices: &'a HashMap<u32, usize>,
     ) {
         self.dex_inventories = Some(inventories);
         self.method_dex_indices = Some(method_dex_indices);
+    }
+
+    /// Runs a class's `<clinit>` (superclass first) the first time guest code
+    /// creates it, calls one of its static methods or touches a static field.
+    /// Returns the instructions consumed.
+    ///
+    /// A failing initializer is reported through diagnostics and execution
+    /// continues with whatever static state it managed to produce.
+    fn ensure_class_initialized(
+        &mut self,
+        descriptor: &str,
+        step_limit: usize,
+        call_depth: usize,
+    ) -> usize {
+        let Some(lookup) = self.method_lookup else { return 0 };
+        let Some(class) = self.hierarchy.get_class(descriptor) else { return 0 };
+        if class.is_initialized {
+            return 0;
+        }
+        let superclass = if class.is_interface() { None } else { class.superclass_descriptor.clone() };
+        // Marked first: recursive access during initialization must not re-enter.
+        if let Some(class) = self.hierarchy.get_class_mut(descriptor) {
+            class.is_initialized = true;
+        }
+        let mut steps = match superclass {
+            Some(parent) if call_depth < 64 => self.ensure_class_initialized(&parent, step_limit, call_depth + 1),
+            _ => 0,
+        };
+        let key = (descriptor.to_owned(), "<clinit>".to_owned(), "()V".to_owned());
+        let Some(id) = lookup.get(&key).copied().filter(|id| self.methods.contains_key(id)) else {
+            return steps;
+        };
+        let mut trace = RuntimeStackTrace::new();
+        let failure = match self.execute_internal(
+            id, &[], step_limit.saturating_sub(steps), call_depth + 1, &mut trace,
+        ) {
+            Ok(report) => {
+                steps += report.steps_executed;
+                match report.stop_reason {
+                    ExecutionStopReason::UncaughtException(exception) => Some(format!(
+                        "threw {}: {:?}", exception.class_descriptor, exception.message
+                    )),
+                    ExecutionStopReason::StepLimitExceeded => Some("exceeded the instruction budget".to_owned()),
+                    _ => None,
+                }
+            }
+            Err(error) => Some(error),
+        };
+        if let (Some(diagnostics), Some(failure)) = (self.diagnostics, failure) {
+            diagnostics.record_detailed(
+                DiagnosticSeverity::RuntimeError, "ClassInitializer", "STATIC_INITIALIZER_FAILED",
+                "A class static initializer did not complete; its static state may be partial",
+                Some(&format!("{}: {}", descriptor, failure)),
+                Some("Implement the framework or runtime behaviour named in the failure"),
+            );
+        }
+        steps
     }
 
     pub fn execute_method(
@@ -463,28 +560,24 @@ impl<'a> ArtVm<'a> {
             return Err("Call depth limit exceeded (128 frames)".into());
         }
 
-        let (code_units, registers_size, ins_size, try_blocks, method_class, method_name, method_proto) = {
-            let Some(m) = self.methods.get(&method_id) else {
-                if let Some(diagnostics) = self.diagnostics {
-                    diagnostics.record_detailed(
-                        DiagnosticSeverity::MissingApi, "MethodResolver", "METHOD_ID_NOT_FOUND",
-                        "Runtime method ID is not present in the loaded code map",
-                        Some(&format!("method_id={} call_depth={}", method_id, call_depth)),
-                        Some("Verify DEX method-index to runtime-method-ID mapping and whether the referenced class/method was loaded"),
-                    );
-                }
-                return Err(format!("Method ID {} not found", method_id));
-            };
-            (
-                m.code_units.clone(),
-                m.registers_size,
-                m.ins_size,
-                m.try_blocks.clone(),
-                m.class_descriptor.clone(),
-                m.name.clone(),
-                m.prototype.clone(),
-            )
+        // The code map outlives this call, so frames borrow instead of copying it.
+        let methods = self.methods;
+        let Some(m) = methods.get(&method_id) else {
+            if let Some(diagnostics) = self.diagnostics {
+                diagnostics.record_detailed(
+                    DiagnosticSeverity::MissingApi, "MethodResolver", "METHOD_ID_NOT_FOUND",
+                    "Runtime method ID is not present in the loaded code map",
+                    Some(&format!("method_id={} call_depth={}", method_id, call_depth)),
+                    Some("Verify DEX method-index to runtime-method-ID mapping and whether the referenced class/method was loaded"),
+                );
+            }
+            return Err(format!("Method ID {} not found", method_id));
         };
+        let code_units: &[u16] = &m.code_units;
+        let (registers_size, ins_size) = (m.registers_size, m.ins_size);
+        let try_blocks = &m.try_blocks;
+        let (method_class, method_name, method_proto) =
+            (m.class_descriptor.as_str(), m.name.as_str(), m.prototype.as_str());
 
         if code_units.is_empty() {
             return Ok(InterpreterReport {
@@ -533,12 +626,25 @@ impl<'a> ArtVm<'a> {
         let mut pending_exception: Option<u32> = None;
         let mut previous_pc: Option<usize> = None;
         // Only count a loop as stuck when execution revisits the same backward-edge
-        // PC with an identical complete register snapshot. Counter-driven loops and
-        // ordinary game/update loops keep changing registers and are not interrupted.
+        // PC with an identical register snapshot and nothing outside the registers
+        // can have changed (no calls or stores). Snapshots start late and are
+        // sampled so ordinary compute loops pay almost nothing.
         let mut repeated_loop_states: HashMap<(usize, Vec<u32>), u16> = HashMap::new();
+        let mut quiet_back_edges = 0u32;
+        // The defining DEX of this method never changes during the frame.
+        let frame_inventory: Option<&'a ClassInventory> = match (self.dex_inventories, self.method_dex_indices) {
+            (Some(inventories), Some(owners)) => owners.get(&method_id)
+                .and_then(|index| inventories.get(*index))
+                .map(|inventory| &**inventory),
+            _ => None,
+        };
 
         while pc < code_units.len() && steps < step_limit {
-            if previous_pc.is_some_and(|previous| pc <= previous) {
+            let back_edge = previous_pc.is_some_and(|previous| pc <= previous);
+            if back_edge {
+                quiet_back_edges = quiet_back_edges.saturating_add(1);
+            }
+            if back_edge && quiet_back_edges > 256 && quiet_back_edges % 16 == 0 {
                 let key = (pc, rf.raw_slice().to_vec());
                 if repeated_loop_states.len() >= 4096 && !repeated_loop_states.contains_key(&key) {
                     repeated_loop_states.clear();
@@ -569,15 +675,8 @@ impl<'a> ArtVm<'a> {
             // Restore the active caller's DEX tables after nested calls. A method
             // index such as method@0007 or field@0007 has meaning only in its
             // defining DEX; using classes.dex tables for classes2.dex corrupts dispatch.
-            if let (Some(inventories), Some(owners)) = (self.dex_inventories, self.method_dex_indices) {
-                if let Some(index) = owners.get(&(method_id as u32)).copied() {
-                    if let Some(inventory) = inventories.get(index) {
-                        self.strings = &inventory.strings;
-                        self.type_descriptors = Some(&inventory.type_descriptors);
-                        self.method_references = Some(&inventory.method_references);
-                        self.field_references = Some(&inventory.field_references);
-                    }
-                }
+            if let Some(inventory) = frame_inventory {
+                self.use_dex_tables(inventory);
             }
             steps += 1;
             let first = code_units[pc];
@@ -588,6 +687,37 @@ impl<'a> ArtVm<'a> {
 
             if op != 0x0a && op != 0x0b && op != 0x0c {
                 pending_result = None;
+            }
+
+            // Calls, stores and monitor operations are observable progress.
+            if matches!(op, 0x1d | 0x1e | 0x26 | 0x4b..=0x51 | 0x59..=0x5f | 0x67..=0x6d | 0x6e..=0x78) {
+                quiet_back_edges = 0;
+                if !repeated_loop_states.is_empty() {
+                    repeated_loop_states.clear();
+                }
+            }
+
+            // Static access and instantiation initialize the class first.
+            let initializes = match op {
+                0x22 => self.type_descriptors
+                    .and_then(|table| table.get(usize::from(*code_units.get(pc + 1)?))),
+                0x60..=0x6d => self.field_references
+                    .and_then(|table| table.get(usize::from(*code_units.get(pc + 1)?)))
+                    .map(|field| &field.class_descriptor),
+                0x71 | 0x77 => self.method_references
+                    .and_then(|table| table.get(usize::from(*code_units.get(pc + 1)?)))
+                    .map(|method| &method.class_descriptor),
+                _ => None,
+            };
+            if let Some(descriptor) = initializes {
+                let used = self.ensure_class_initialized(
+                    descriptor, step_limit.saturating_sub(steps), call_depth,
+                );
+                steps += used;
+                // A failed initializer still replaced the DEX tables in use.
+                if let Some(inventory) = frame_inventory {
+                    self.use_dex_tables(inventory);
+                }
             }
 
             match op {
@@ -928,7 +1058,7 @@ impl<'a> ArtVm<'a> {
 
                     // Check if current method has a matching catch block covering PC
                     let mut caught_pc = None;
-                    for block in &try_blocks {
+                    for block in try_blocks.iter() {
                         if block.covers(pc) {
                             if let Some(target) = block.find_handler(&ex_desc, |t, s| self.hierarchy.is_assignable_from(t, s)) {
                                 caught_pc = Some(target);
@@ -946,8 +1076,10 @@ impl<'a> ArtVm<'a> {
                         return Ok(InterpreterReport {
                             stop_reason: ExecutionStopReason::UncaughtException(ThrownException {
                                 exception_object: ex_id,
+                                message: self.heap.get_instance_field(ex_id, "detailMessage").ok()
+                                    .and_then(|value| value.as_object())
+                                    .and_then(|id| self.heap.get_string(id).ok().map(str::to_owned)),
                                 class_descriptor: ex_desc,
-                                message: None,
                                 stack_trace: trace.clone(),
                             }),
                             steps_executed: steps,
@@ -1210,7 +1342,7 @@ impl<'a> ArtVm<'a> {
                     let field_idx = code_units[pc + 1] as usize;
                     let field = self.resolve_field_reference(field_idx);
                     let field_name = field.map(|reference| reference.name.clone()).unwrap_or_else(|| format!("sfield_{}", field_idx));
-                    let field_owner = field.map(|reference| reference.class_descriptor.clone()).unwrap_or_else(|| method_class.clone());
+                    let field_owner = field.map(|reference| reference.class_descriptor.clone()).unwrap_or_else(|| method_class.to_owned());
                     let key = (field_owner, field_name);
                     let val = self.read_static_field(&key);
                     if op == 0x61 {
@@ -1236,7 +1368,7 @@ impl<'a> ArtVm<'a> {
                     let field_idx = code_units[pc + 1] as usize;
                     let field = self.resolve_field_reference(field_idx);
                     let field_name = field.map(|reference| reference.name.clone()).unwrap_or_else(|| format!("sfield_{}", field_idx));
-                    let field_owner = field.map(|reference| reference.class_descriptor.clone()).unwrap_or_else(|| method_class.clone());
+                    let field_owner = field.map(|reference| reference.class_descriptor.clone()).unwrap_or_else(|| method_class.to_owned());
                     let key = (field_owner, field_name);
                     let val = if op == 0x68 {
                         Value::Long(rf.read_long(a8).map_err(|e| format!("Invalid reg {}", e))?)
@@ -1560,13 +1692,40 @@ impl<'a> ArtVm<'a> {
                         r.class_descriptor.as_str(), r.name.as_str(), r.prototype.as_str()
                     ));
                     let runtime_method_id = if let Some((class, name, proto)) = signature {
-                        self.method_lookup
-                            .and_then(|lookup| lookup.get(&(class.to_owned(), name.to_owned(), proto.to_owned())).copied())
-                            
+                        let table = self.method_references.map_or(0, |table| table.as_ptr() as usize);
+                        let lookup = self.method_lookup;
+                        *self.resolved_methods.entry((table, dex_method_index)).or_insert_with(|| {
+                            lookup.and_then(|lookup| {
+                                lookup.get(&(class.to_owned(), name.to_owned(), proto.to_owned())).copied()
+                            })
+                        })
                     } else if self.method_references.is_none() {
                         Some(u32::from(dex_method_index))
                     } else {
                         None
+                    };
+                    // Static references name the class they were compiled against, which
+                    // may only inherit the method (Kotlin multifile facades such as
+                    // kotlin.LazyKt do this). Look in the superclass chain.
+                    let runtime_method_id = match (runtime_method_id, signature) {
+                        (None, Some((class, name, proto))) if matches!(op, 0x71 | 0x77) => {
+                            let mut owner = class.to_owned();
+                            let mut found = None;
+                            for _ in 0..32 {
+                                let Some(parent) = self.hierarchy.get_class(&owner)
+                                    .and_then(|class| class.superclass_descriptor.clone())
+                                else { break };
+                                if let Some(id) = self.method_lookup.and_then(|lookup| {
+                                    lookup.get(&(parent.clone(), name.to_owned(), proto.to_owned())).copied()
+                                }) {
+                                    found = Some(id);
+                                    break;
+                                }
+                                owner = parent;
+                            }
+                            found
+                        }
+                        (id, _) => id,
                     };
                     let exact_target_method = runtime_method_id.and_then(|id| self.methods.get(&id));
                     let (target_class, target_name, target_proto) = if let Some(r) = reference {
@@ -1624,27 +1783,12 @@ impl<'a> ArtVm<'a> {
                     }
 
                     // Framework and native references are dispatched by their complete
-                    // DEX signature even when no app-defined MethodCode exists.
-                    let mut native_handler = self.jni.find(target_class, target_name, target_proto).cloned();
-                    // DEX method_ids can name an app subclass even when the method is
-                    // implemented by a framework ancestor. First use linked inheritance.
-                    if native_handler.is_none() {
-                        let mut owner = target_class.to_owned();
-                        let mut visited = std::collections::HashSet::new();
-                        while visited.insert(owner.clone()) {
-                            let Some(class) = self.hierarchy.get_class(&owner) else { break; };
-                            let Some(superclass) = class.superclass_descriptor.as_deref() else { break; };
-                            native_handler = self.jni.find(superclass, target_name, target_proto).cloned();
-                            if native_handler.is_some() { break; }
-                            owner = superclass.to_owned();
-                        }
-                    }
-                    // Some framework ancestors are not materialized in the app class
-                    // hierarchy. A unique framework bridge with the exact DEX name and
-                    // prototype is still safe to resolve (ambiguous signatures are rejected).
-                    if native_handler.is_none() {
-                        native_handler = self.jni.find_unique_framework_signature(target_name, target_proto).cloned();
-                    }
+                    // DEX signature, only when no app-defined MethodCode exists.
+                    let native_handler = if target_method.is_some() {
+                        None
+                    } else {
+                        resolve_framework_handler(self.jni, self.hierarchy, target_class, target_name, target_proto)
+                    };
                     // Minimal managed java.lang.StringBuilder support. Keep the
                     // mutable buffer on the guest object (not in host-global state),
                     // so multiple builders and nested calls remain independent.
@@ -1942,9 +2086,9 @@ impl<'a> ArtVm<'a> {
                         }
                         let mut frames = trace.frames.clone();
                         frames.push(crate::exceptions::StackFrameInfo {
-                            class_descriptor: method_class.clone(),
-                            method_name: method_name.clone(),
-                            prototype: method_proto.clone(),
+                            class_descriptor: method_class.to_owned(),
+                            method_name: method_name.to_owned(),
+                            prototype: method_proto.to_owned(),
                             code_unit_offset: pc,
                         });
                         let array = self.heap.allocate_array(
@@ -2656,111 +2800,16 @@ impl<'a> ArtVm<'a> {
                         }
                     }
 
-                    // Minimal managed HashMap operations used by AndroidX's
-                    // FastSafeIterableMap. Keys are managed object identities; this
-                    // intentionally does not pretend to implement arbitrary Java
-                    // equals/hashCode semantics or WeakHashMap collection behavior.
-                    if target_method.is_none()
-                        && target_class == "Ljava/util/HashMap;"
-                        && matches!(
-                            (target_name, target_proto),
-                            ("get", "(Ljava/lang/Object;)Ljava/lang/Object;")
-                                | ("containsKey", "(Ljava/lang/Object;)Z")
-                                | ("put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")
-                                | ("putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")
-                                | ("remove", "(Ljava/lang/Object;)Ljava/lang/Object;")
-                                | ("size", "()I")
-                                | ("isEmpty", "()Z")
-                                | ("clear", "()V")
-                                | ("iterator", "()Ljava/util/Iterator;")
-                        )
-                    {
-                        let receiver = match args.first() {
-                            Some(Value::Object(id)) if *id != 0 => *id,
-                            _ => return Err(format!("Invalid null receiver for HashMap.{}{} at PC {}", target_name, target_proto, pc)),
-                        };
-                        self.heap.get(receiver).map_err(|error| format!(
-                            "Invalid HashMap receiver for {}{} at PC {}: {:?}", target_name, target_proto, pc, error
-                        ))?;
-                        let entry_prefix = "__stride_hashmap_entry_";
-                        let field_name = if matches!(target_name, "get" | "containsKey" | "put" | "putIfAbsent" | "remove") {
-                            match args.get(1) {
-                                Some(Value::Object(id)) if *id != 0 => {
-                                    self.heap.get(*id).map_err(|error| format!(
-                                        "Invalid HashMap object key at PC {}: {:?}", pc, error
-                                    ))?;
-                                    Some(format!("{}{}", entry_prefix, id))
-                                }
-                                Some(Value::Object(0)) => Some(format!("{}null_key", entry_prefix)),
-                                Some(other) => return Err(format!(
-                                    "Unsupported non-object HashMap key {:?} at PC {}", other, pc
-                                )),
-                                None => return Err(format!("Missing HashMap key argument at PC {}", pc)),
-                            }
-                        } else { None };
-                        let previous = if let Some(field) = field_name.as_deref() {
-                            if self.heap.has_instance_field(receiver, field).map_err(|e| format!("{:?}", e))? {
-                                self.heap.get_instance_field(receiver, field).map_err(|e| format!("{:?}", e))?
-                            } else { Value::Object(0) }
-                        } else { Value::Object(0) };
-                        let size_field = "__stride_hashmap_size";
-                        let current_size = match self.heap.get_instance_field(receiver, size_field)
-                            .map_err(|e| format!("{:?}", e))? {
-                            Value::Int(n) if n >= 0 => n,
-                            _ => 0,
-                        };
-                        match target_name {
-                            "get" => pending_result = Some(previous),
-                            "containsKey" => pending_result = Some(Value::Int(if field_name.as_deref().is_some_and(|field|
-                                self.heap.has_instance_field(receiver, field).unwrap_or(false)
-                            ) { 1 } else { 0 })),
-                            "put" | "putIfAbsent" => {
-                                let value = args.get(2).copied().ok_or_else(|| "Missing HashMap value argument".to_string())?;
-                                let field = field_name.as_deref().ok_or_else(|| "Missing HashMap key field".to_string())?;
-                                let existed = self.heap.has_instance_field(receiver, field).map_err(|e| format!("{:?}", e))?;
-                                // Map.putIfAbsent treats a present null mapping as absent.
-                                // Keep containsKey semantics separate: the key remains present,
-                                // and replacing its null value must not increase the map size.
-                                let should_write = match target_name {
-                                    "put" => true,
-                                    "putIfAbsent" => !existed || previous == Value::Object(0),
-                                    _ => false,
-                                };
-                                if should_write {
-                                    self.heap.set_instance_field(receiver, field, value).map_err(|e| format!("{:?}", e))?;
-                                }
-                                if !existed {
-                                    self.heap.set_instance_field(receiver, size_field, Value::Int(current_size.saturating_add(1)))
-                                        .map_err(|e| format!("{:?}", e))?;
-                                }
-                                pending_result = Some(if existed { previous } else { Value::Object(0) });
-                            }
-                            "remove" => {
-                                if let Some(field) = field_name.as_deref() {
-                                    let existed = self.heap.has_instance_field(receiver, field).map_err(|e| format!("{:?}", e))?;
-                                    if existed {
-                                        self.heap.remove_instance_field(receiver, field).map_err(|e| format!("{:?}", e))?;
-                                        self.heap.set_instance_field(receiver, size_field, Value::Int(current_size.saturating_sub(1)))
-                                            .map_err(|e| format!("{:?}", e))?;
-                                    }
-                                }
-                                pending_result = Some(previous);
-                            }
-                            "size" => pending_result = Some(Value::Int(current_size)),
-                            "isEmpty" => pending_result = Some(Value::Int(i32::from(current_size == 0))),
-                            "clear" => {
-                                let fields = self.heap.instance_field_names(receiver).map_err(|e| format!("{:?}", e))?;
-                                for field in fields.into_iter().filter(|name| name.starts_with(entry_prefix)) {
-                                    self.heap.remove_instance_field(receiver, &field).map_err(|e| format!("{:?}", e))?;
-                                }
-                                self.heap.set_instance_field(receiver, size_field, Value::Int(0))
-                                    .map_err(|e| format!("{:?}", e))?;
-                                pending_result = None;
-                            }
-                            _ => unreachable!(),
+                    // Hashed maps and sets, including calls made through their
+                    // Map, Set, Collection and Iterable interfaces.
+                    if target_method.is_none() {
+                        if let Some(result) = crate::collections::invoke(
+                            self.heap, self.hierarchy, target_class, target_name, target_proto, &args,
+                        ).map_err(|error| format!("{} at PC {}", error, pc))? {
+                            pending_result = result;
+                            pc += 3;
+                            continue;
                         }
-                        pc += 3;
-                        continue;
                     }
 
                     // java.util.Collections.reverse is used by 2048 to order
@@ -2810,7 +2859,8 @@ impl<'a> ArtVm<'a> {
                     // stacks. Entries are indexed by position and shifted/compacted
                     // on insertion/removal; all signatures are exact and bounds-checked.
                     if target_method.is_none()
-                        && matches!(target_class, "Ljava/util/ArrayList;" | "Ljava/util/List;")
+                        && matches!(target_class, "Ljava/util/ArrayList;" | "Ljava/util/List;"
+                            | "Ljava/util/Collection;" | "Ljava/lang/Iterable;")
                         && matches!(
                             (target_name, target_proto),
                             ("add", "(Ljava/lang/Object;)Z")
@@ -2918,7 +2968,9 @@ impl<'a> ArtVm<'a> {
                                 let needle = *args.get(1).ok_or_else(|| "Missing ArrayList object argument".to_string())?;
                                 let mut found = None;
                                 for index in 0..size {
-                                    if read_at(self.heap, index)? == needle {
+                                    let entry = read_at(self.heap, index)?;
+                                    if entry == needle || crate::collections::equality_key(self.heap, entry)?
+                                        == crate::collections::equality_key(self.heap, needle)? {
                                         found = Some(index);
                                         break;
                                     }
@@ -2975,9 +3027,10 @@ impl<'a> ArtVm<'a> {
 
                     if target_method.is_none() {
                         if let Some(handler) = native_handler {
-                            let mut env = crate::jni::JniEnv::new(self.heap);
+                            if std::env::var_os("STRIDE_TRACE_CALLS").is_some() { eprintln!("CALL {}{}{} args={:?}", target_class, target_name, target_proto, args); }
+                            let mut env = self.jni.env(self.heap);
                             let bridge_result = handler(&mut env, &args)
-                                .map_err(|e| format!("{:?}", e))?;
+                                .map_err(|e| format!("{}{}{} failed: {}", target_class, target_name, target_proto, e))?;
                             drop(env);
                             if target_class == "Landroid/view/MotionEvent;"
                                 && matches!(target_name, "getAction" | "getActionMasked" | "getX" | "getY" | "getRawX" | "getRawY" | "getPressure")
@@ -3014,8 +3067,14 @@ impl<'a> ArtVm<'a> {
                             );
                         }
                         return Err(format!(
-                            "Unresolved DEX method reference #{}: {}->{}{}",
-                            dex_method_index, target_class, target_name, target_proto
+                            "Unresolved DEX method reference #{}: {}->{}{} (receiver {})",
+                            dex_method_index, target_class, target_name, target_proto,
+                            match args.first().and_then(Value::as_object) {
+                                Some(0) | None => "null".to_owned(),
+                                Some(id) => self.heap.get(id)
+                                    .map(|object| object.class_descriptor().to_owned())
+                                    .unwrap_or_else(|_| "invalid".to_owned()),
+                            }
                         ));
                     }
 
@@ -3041,7 +3100,7 @@ impl<'a> ArtVm<'a> {
                         }
                         ExecutionStopReason::UncaughtException(mut uncaught_ex) => {
                             let mut caught_pc = None;
-                            for block in &try_blocks {
+                            for block in try_blocks.iter() {
                                 if block.covers(pc) {
                                     if let Some(target) = block.find_handler(&uncaught_ex.class_descriptor, |t, s| self.hierarchy.is_assignable_from(t, s)) {
                                         caught_pc = Some(target);
@@ -3129,7 +3188,8 @@ mod tests {
         }];
         let method_owners = HashMap::from([(1u32, 0usize)]);
         let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
-        vm.attach_multi_dex_metadata(&inventories, &method_owners);
+        let shared: Vec<Arc<ClassInventory>> = inventories.iter().cloned().map(Arc::new).collect();
+        vm.attach_multi_dex_metadata(&shared, &method_owners);
         let report = vm.execute_method(1, &[Value::Object(7)], 16)
             .expect("Object constructor intrinsic should accept a non-null receiver");
         assert_eq!(report.stop_reason, ExecutionStopReason::ReturnedVoid);
@@ -3162,7 +3222,8 @@ mod tests {
         }];
         let method_owners = HashMap::from([(1u32, 0usize)]);
         let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
-        vm.attach_multi_dex_metadata(&inventories, &method_owners);
+        let shared: Vec<Arc<ClassInventory>> = inventories.iter().cloned().map(Arc::new).collect();
+        vm.attach_multi_dex_metadata(&shared, &method_owners);
         let error = vm.execute_method(1, &[Value::Object(0)], 16)
             .expect_err("null receiver must not pass Object constructor intrinsic");
         assert!(error.contains("Invalid null receiver for intrinsic Object.<init>()V"));
@@ -3196,7 +3257,8 @@ mod tests {
         }];
         let method_owners = HashMap::from([(1u32, 0usize)]);
         let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
-        vm.attach_multi_dex_metadata(&inventories, &method_owners);
+        let shared: Vec<Arc<ClassInventory>> = inventories.iter().cloned().map(Arc::new).collect();
+        vm.attach_multi_dex_metadata(&shared, &method_owners);
         let report = vm.execute_method(1, &[Value::Object(receiver)], 16)
             .expect("Bundle no-arg constructor should execute");
         assert_eq!(report.stop_reason, ExecutionStopReason::ReturnedVoid);
@@ -3229,7 +3291,8 @@ mod tests {
         }];
         let method_owners = HashMap::from([(1u32, 0usize)]);
         let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
-        vm.attach_multi_dex_metadata(&inventories, &method_owners);
+        let shared: Vec<Arc<ClassInventory>> = inventories.iter().cloned().map(Arc::new).collect();
+        vm.attach_multi_dex_metadata(&shared, &method_owners);
         let error = vm.execute_method(1, &[Value::Object(0)], 16)
             .expect_err("null Bundle receiver must be rejected");
         assert!(error.contains("Invalid null receiver for intrinsic Bundle.<init>()V"));
@@ -3269,7 +3332,8 @@ mod tests {
         ];
         let method_owners = HashMap::from([(1u32, 0usize), (2u32, 1usize)]);
         let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
-        vm.attach_multi_dex_metadata(&inventories, &method_owners);
+        let shared: Vec<Arc<ClassInventory>> = inventories.iter().cloned().map(Arc::new).collect();
+        vm.attach_multi_dex_metadata(&shared, &method_owners);
 
         for (method_id, expected) in [(1u32, "primary-dex"), (2u32, "secondary-dex")] {
             let report = vm.execute_method(method_id, &[], 16).unwrap();

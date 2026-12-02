@@ -79,6 +79,7 @@ pub struct AndroidRuntime {
     pub shared_preferences_dir: crate::shared_prefs::PreferenceDir,
     /// Shared parsed resource catalog visible to guest Resources JNI calls.
     pub shared_resource_catalog: crate::resource_jni::SharedResourceCatalog,
+    shared_assets: crate::resource_api::SharedAssets,
     pub jni: JniNativeRegistry,
     pub environment: AndroidEnvironment,
     pub surface: Surface,
@@ -207,14 +208,18 @@ impl AndroidRuntime {
         let existing_total = self.environment.assets.assets.values().try_fold(0usize, |total, asset| {
             total.checked_add(asset.len())
         }).ok_or("Android asset store size overflow")?;
-        let replaced_size = self.environment.assets.assets.get(normalized).map(Vec::len).unwrap_or(0);
+        let replaced_size = self.environment.assets.assets.get(normalized).map(|asset| asset.len()).unwrap_or(0);
         let updated_total = existing_total.checked_sub(replaced_size)
             .and_then(|total| total.checked_add(data.len()))
             .filter(|total| *total <= MAX_TOTAL_ASSET_BYTES)
             .ok_or("Android asset store exceeds the package memory limit")?;
         let _ = updated_total;
-        self.native_linker.bionic.add_package_asset(normalized, data)?;
-        self.environment.assets.add_asset(normalized, data.to_vec());
+        // The native, renderer and guest-Java views share one copy of the bytes.
+        let bytes: Arc<[u8]> = data.into();
+        self.native_linker.bionic.add_shared_package_asset(normalized, bytes.clone())?;
+        self.shared_assets.lock().map_err(|_| "asset store lock poisoned")?
+            .insert(normalized.to_owned(), bytes.clone());
+        self.environment.assets.assets.insert(normalized.to_owned(), bytes);
         Ok(())
     }
 
@@ -630,7 +635,27 @@ impl AndroidRuntime {
             .map_err(|error| format!("shared native export {}!{} failed: {:?}", soname, symbol, error))
     }
 
-    pub fn load_resource_table(&mut self,data:&[u8])->Result<(),String>{let catalog=ResourceCatalog::parse(data)?;self.resources.merge(catalog.clone());self.shared_resource_catalog.lock().map_err(|_| "Resource catalog lock poisoned")?.merge(catalog);Ok(())}
+    /// Parses and merges one `resources.arsc` (base or configuration split).
+    pub fn load_resource_table(&mut self, data: &[u8]) -> Result<(), String> {
+        let catalog = ResourceCatalog::parse(data)?;
+        self.resources.merge(catalog);
+        self.publish_resources()
+    }
+
+    /// Selects the guest locale (BCP-47, e.g. `en-US`) used for resource lookup.
+    pub fn set_locale(&mut self, tag: &str) -> Result<(), String> {
+        self.resources.set_locale(tag)?;
+        self.publish_resources()
+    }
+
+    /// Shares the renderer's catalog (a cheap reference-counted clone) with JNI.
+    fn publish_resources(&mut self) -> Result<(), String> {
+        self.resources.set_display(crate::resources::DisplayInfo::from(&self.display_metrics));
+        *self.shared_resource_catalog.lock().map_err(|_| "Resource catalog lock poisoned")? =
+            self.resources.clone();
+        Ok(())
+    }
+
     pub fn set_resource_image(&mut self,id:u32,width:u32,height:u32,pixels:&[u32])->Result<(),String>{let count=(width as usize).checked_mul(height as usize).ok_or("image dimensions overflow")?;if width==0||height==0||count>16_777_216||pixels.len()!=count{return Err("invalid decoded image dimensions".into());}self.image_assets.insert(id,(width,height,pixels.to_vec()));Ok(())}
 
     /// Dispatches an explicit in-process Activity Intent through the runtime-owned
@@ -862,10 +887,9 @@ impl AndroidRuntime {
 
     /// Publishes the current display metrics to the shared resource catalog so
     /// guest `Resources` dimension and DisplayMetrics lookups match the surface.
-    fn sync_display_metrics(&self) {
-        if let Ok(mut catalog) = self.shared_resource_catalog.lock() {
-            catalog.set_display(crate::resources::DisplayInfo::from(&self.display_metrics));
-        }
+    fn sync_display_metrics(&mut self) {
+        // A poisoned catalog lock only affects later resource lookups, which report it.
+        let _ = self.publish_resources();
     }
 
     /// Creates a new Android runtime environment.
@@ -883,7 +907,9 @@ impl AndroidRuntime {
         let native_library_ready = Arc::new(Mutex::new(HashSet::new()));
         let main_looper_ref = Arc::new(Mutex::new(None));
         let pending_runnables: RunnableQueue = Arc::new(Mutex::new(Vec::new()));
+        let shared_assets = crate::resource_api::SharedAssets::default();
         Self::register_core_jni(&mut jni, shared_preferences_store.clone(), shared_preferences_editors.clone(), shared_resource_catalog.clone(), pending_intent_queue.clone(), pending_finish_requested.clone(), native_library_ready.clone());
+        crate::resource_api::register_resource_api(&mut jni, shared_resource_catalog.clone(), shared_assets.clone());
         Self::register_game_jni(&mut jni);
         // Override the old integer-returning Looper stubs with managed object
         // references after generic game JNI registration.
@@ -903,6 +929,7 @@ impl AndroidRuntime {
             shared_preferences_editors,
             shared_preferences_dir,
             shared_resource_catalog,
+            shared_assets,
             jni,
             environment: AndroidEnvironment::new(package_name),
             surface: Surface::new(1080, 1920),
@@ -1486,6 +1513,27 @@ impl AndroidRuntime {
         }
     }
 
+    /// Gives guest code the package identity and the manifest-declared theme.
+    fn apply_app_identity(&mut self, manifest_bytes: &[u8]) {
+        let Some(info) = self.environment.package_info.clone() else { return };
+        // The full launch path reports manifest errors; theme lookup is optional.
+        if let Ok(root) = stride_axml::parse_layout_tree(manifest_bytes) {
+            if let Some(theme) = crate::resource_api::manifest_theme(
+                &root, &info.package_name, info.launcher_activity.as_deref(),
+            ) {
+                self.resources.set_default_theme(theme);
+                self.sync_display_metrics();
+            }
+        }
+        if let Err(error) = self.jni.set_app_identity(info) {
+            self.diagnostics.record_detailed(
+                DiagnosticSeverity::Warning, "Launcher", "APP_IDENTITY_REJECTED",
+                "The manifest package identity could not be exposed to guest code",
+                Some(&error), None,
+            );
+        }
+    }
+
     /// Loads and links an ELF shared library (.so) into the native environment.
     /// Launches an Android application package by reading its manifest and executing its main activity.
     pub fn launch_application(
@@ -1561,6 +1609,7 @@ impl AndroidRuntime {
                 launcher_activity: manifest.launcher_activity.clone(),
             });
         }
+        self.apply_app_identity(manifest_bytes);
 
         let activity_class_raw = match manifest.launcher_activity {
             Some(a) => a,
@@ -2405,95 +2454,9 @@ impl AndroidRuntime {
         Ok(true)
     }
 
-    fn draw_resource_shape(
-        resources: &ResourceCatalog,
-        assets: &HashMap<String, Vec<u8>>,
-        images: &HashMap<u32, (u32, u32, Vec<u32>)>,
-        resource_id: u32,
-        canvas: &mut Canvas<'_>,
-        left: i32, top: i32, right: i32, bottom: i32, alpha: i32,
-    ) -> Result<(), String> {
-        if let Some((width, height, pixels)) = images.get(&resource_id) {
-            canvas.draw_image_argb_scaled_alpha(
-                pixels, *width, *height, left, top, right.max(left), bottom.max(top),
-                alpha.clamp(0, 255) as u8,
-            );
-            return Ok(());
-        }
-        let path = resources.file(resource_id)
-            .ok_or_else(|| format!("Drawable resource 0x{resource_id:08x} has no file path"))?;
-        let bytes = assets.get(path)
-            .ok_or_else(|| format!("Drawable resource file {path} was not supplied by the APK archive"))?;
-        let root = stride_axml::parse_layout_tree(bytes)
-            .map_err(|error| format!("Drawable XML {path} could not be parsed: {error:?}"))?;
-        if root.name != "shape" {
-            return Err(format!("Drawable XML {path} uses unsupported root element {}", root.name));
-        }
-        let shape = match root.attributes.get("shape").map(String::as_str).unwrap_or("0") {
-            "0" | "rectangle" => "rectangle",
-            "1" | "oval" => "oval",
-            other => other,
-        };
-        let solid = root.children.iter().find(|node| node.name == "solid");
-        let color_text = solid.and_then(|node| node.attributes.get("color"))
-            .ok_or_else(|| format!("Shape drawable {path} has no solid color"))?;
-        let color = if let Some(reference) = color_text.strip_prefix("@0x") {
-            let id = u32::from_str_radix(reference, 16)
-                .map_err(|_| format!("Invalid color resource reference {color_text} in {path}"))?;
-            resources.color(id).ok_or_else(|| format!("Shape drawable {path} references missing color 0x{id:08x}"))?
-        } else if let Some(hex) = color_text.strip_prefix('#') {
-            u32::from_str_radix(hex, 16)
-                .map_err(|_| format!("Invalid inline shape color {color_text} in {path}"))?
-        } else if let Some(hex) = color_text.strip_prefix("0x") {
-            u32::from_str_radix(hex, 16)
-                .map_err(|_| format!("Invalid inline shape color {color_text} in {path}"))?
-        } else {
-            return Err(format!("Unsupported shape color value {color_text} in {path}"));
-        };
-        let source_alpha = (color >> 24) & 0xff;
-        let effective_alpha = source_alpha * (alpha.clamp(0, 255) as u32) / 255;
-        let mut paint = Paint::new();
-        paint.color = (color & 0x00ff_ffff) | (effective_alpha << 24);
-        let corners = root.children.iter().find(|node| node.name == "corners");
-        let radius_value = corners.and_then(|node| {
-            node.attributes.get("radius")
-                .or_else(|| node.attributes.get("topLeftRadius"))
-                .or_else(|| node.attributes.get("topRightRadius"))
-                .or_else(|| node.attributes.get("bottomLeftRadius"))
-                .or_else(|| node.attributes.get("bottomRightRadius"))
-        });
-        let radius = radius_value.map(|value| {
-            if let Some(raw) = value.strip_prefix("~0x") {
-                u32::from_str_radix(raw, 16).ok().map(|complex| {
-                    let mantissa = (complex & 0xffff_ff00) as i32;
-                    let radix = ((complex >> 4) & 0x3) as usize;
-                    let multipliers = [1.0 / 256.0, 1.0 / 32768.0, 1.0 / 8388608.0, 1.0 / 2147483648.0];
-                    (mantissa as f32 * multipliers[radix]).max(0.0)
-                }).unwrap_or(0.0)
-            } else {
-                value.trim_end_matches("dip").trim_end_matches("dp")
-                    .trim_end_matches("sp").trim_end_matches("px")
-                    .parse::<f32>().unwrap_or(0.0).max(0.0)
-            }
-        }).unwrap_or(0.0);
-        let bounds = RectF::new(left as f32, top as f32, right.max(left) as f32, bottom.max(top) as f32);
-        match shape {
-            "rectangle" if radius > 0.0 => canvas.draw_round_rect(bounds, radius, radius, &paint),
-            "rectangle" => canvas.draw_rect(bounds, &paint),
-            "oval" => canvas.draw_circle(
-                (bounds.left + bounds.right) * 0.5,
-                (bounds.top + bounds.bottom) * 0.5,
-                bounds.width().min(bounds.height()) * 0.5,
-                &paint,
-            ),
-            other => return Err(format!("Unsupported Android shape drawable type {other} in {path}")),
-        }
-        Ok(())
-    }
-
     fn replay_guest_canvas_commands(
         heap: &ManagedHeap,
-        assets: &HashMap<String, Vec<u8>>,
+        assets: &HashMap<String, Arc<[u8]>>,
         images: &HashMap<u32, (u32, u32, Vec<u32>)>,
         resources: &ResourceCatalog,
         canvas_id: u32,
@@ -2547,7 +2510,7 @@ impl AndroidRuntime {
                         .and_then(|value| value.as_object())
                         .and_then(|path_id| heap.get_string(path_id).ok())
                         .and_then(|path| assets.get(path))
-                        .map(Vec::as_slice);
+                        .map(|bytes| &bytes[..]);
                     canvas.draw_text_with_font(&text, anchor_x, number("Arg2")?, &paint, font_data);
                 }
                 4 => {
@@ -2597,11 +2560,16 @@ impl AndroidRuntime {
                     );
                 }
                 13 => {
-                    Self::draw_resource_shape(
-                        resources, assets, images, read("Arg0")?.as_int() as u32, &mut canvas,
-                        read("Arg1")?.as_int(), read("Arg2")?.as_int(),
-                        read("Arg3")?.as_int(), read("Arg4")?.as_int(),
-                        read("Arg5")?.as_int(),
+                    let int_arg = |suffix: &str| -> Result<i32, String> { Ok(read(suffix)?.as_int()) };
+                    let (left, top) = (int_arg("Arg1")?, int_arg("Arg2")?);
+                    let bounds = RectF::new(
+                        left as f32, top as f32,
+                        int_arg("Arg3")?.max(left) as f32, int_arg("Arg4")?.max(top) as f32,
+                    );
+                    crate::drawable_xml::draw_resource(
+                        &crate::drawable_xml::DrawableSources { resources, assets, images },
+                        int_arg("Arg0")? as u32, &mut canvas, bounds,
+                        int_arg("Arg5")?.clamp(0, 255) as u8,
                     )?;
                 }
                 12 => {

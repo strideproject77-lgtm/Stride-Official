@@ -84,32 +84,10 @@ fn register(jni: &mut JniNativeRegistry, catalog: SharedResourceCatalog) {
     ] {
         let drawable_catalog = catalog.clone();
         jni.register("Landroidx/core/content/res/ResourcesCompat;", "getDrawable", prototype, move |env, args| {
-            let resources = args.first().and_then(Value::as_object)
+            args.first().and_then(Value::as_object)
                 .filter(|id| *id != 0).ok_or("ResourcesCompat.getDrawable received null Resources")?;
-            let _ = resources;
             let resource_id = args.get(1).map(Value::as_int).unwrap_or(0) as u32;
-            // A zero resource ID is used by Android UI code as an absent/optional
-            // drawable sentinel. Keep it nullable instead of turning an optional
-            // visual into an uncaught Activity.onCreate failure. Non-zero unresolved
-            // IDs remain hard errors so real resource-table defects stay visible.
-            if resource_id == 0 {
-                return Ok(Some(Value::Null));
-            }
-            let path = drawable_catalog.lock().map_err(|_| "Resource catalog lock poisoned")?
-                .file(resource_id).map(str::to_owned)
-                .ok_or_else(|| format!("Drawable resource 0x{resource_id:08x} has no file entry"))?;
-            let drawable = env.heap.allocate_instance("Landroid/graphics/drawable/Drawable;")
-                .map_err(|error| format!("Drawable allocation failed: {error:?}"))?;
-            env.set_object_field(drawable, "mStrideResourceId", Value::Int(resource_id as i32))?;
-            env.set_object_field(drawable, "mStrideResourcePath", Value::Null)?;
-            env.set_object_field(drawable, "mStrideBitmap", Value::Null)?;
-            env.set_object_field(drawable, "mStrideAlpha", Value::Int(255))?;
-            env.set_object_field(drawable, "mStrideLeft", Value::Int(0))?;
-            env.set_object_field(drawable, "mStrideTop", Value::Int(0))?;
-            env.set_object_field(drawable, "mStrideRight", Value::Int(0))?;
-            env.set_object_field(drawable, "mStrideBottom", Value::Int(0))?;
-            let _ = path;
-            Ok(Some(Value::Object(drawable)))
+            allocate_drawable(env, &drawable_catalog, resource_id)
         });
     }
     let catalog_for_context = catalog.clone();
@@ -139,7 +117,7 @@ enum ValueKind {
 
 /// `TypedValue.complexToDimensionPixelSize` rounding: round to nearest, but never
 /// collapse a non-zero dimension to zero pixels.
-fn pixel_size(value: f32) -> i32 {
+pub(crate) fn pixel_size(value: f32) -> i32 {
     let rounded = (value + 0.5) as i32;
     if rounded != 0 {
         rounded
@@ -152,18 +130,12 @@ fn pixel_size(value: f32) -> i32 {
     }
 }
 
-fn allocate_drawable(
+fn initialize_drawable(
     env: &mut crate::jni::JniEnv<'_>,
-    catalog: &SharedResourceCatalog,
+    class: &str,
     resource_id: u32,
-) -> Result<Option<Value>, String> {
-    if resource_id == 0 {
-        return Ok(Some(Value::Null));
-    }
-    catalog.lock().map_err(|_| "Resource catalog lock poisoned")?
-        .file(resource_id)
-        .ok_or_else(|| format!("Drawable resource 0x{resource_id:08x} has no file entry"))?;
-    let drawable = env.heap.allocate_instance("Landroid/graphics/drawable/Drawable;")
+) -> Result<u32, String> {
+    let drawable = env.heap.allocate_instance(class)
         .map_err(|error| format!("Drawable allocation failed: {error:?}"))?;
     env.set_object_field(drawable, "mStrideResourceId", Value::Int(resource_id as i32))?;
     env.set_object_field(drawable, "mStrideResourcePath", Value::Null)?;
@@ -172,7 +144,40 @@ fn allocate_drawable(
     for field in ["mStrideLeft", "mStrideTop", "mStrideRight", "mStrideBottom"] {
         env.set_object_field(drawable, field, Value::Int(0))?;
     }
+    Ok(drawable)
+}
+
+/// A `ColorDrawable` holding a literal ARGB value.
+pub(crate) fn color_drawable(env: &mut crate::jni::JniEnv<'_>, color: u32) -> Result<Option<Value>, String> {
+    let drawable = initialize_drawable(env, "Landroid/graphics/drawable/ColorDrawable;", 0)?;
+    env.set_object_field(drawable, "mStrideColor", Value::Int(color as i32))?;
+    env.set_object_field(drawable, "mStrideHasColor", Value::Int(1))?;
     Ok(Some(Value::Object(drawable)))
+}
+
+/// A drawable backed by a color or file resource.
+pub(crate) fn allocate_drawable(
+    env: &mut crate::jni::JniEnv<'_>,
+    catalog: &SharedResourceCatalog,
+    resource_id: u32,
+) -> Result<Option<Value>, String> {
+    // A zero resource ID is the absent/optional drawable sentinel.
+    if resource_id == 0 {
+        return Ok(Some(Value::Null));
+    }
+    let color = {
+        let guard = catalog.lock().map_err(|_| "Resource catalog lock poisoned")?;
+        let color = guard.color(resource_id);
+        if color.is_none() && guard.file(resource_id).is_none() {
+            return Err(format!("Drawable resource 0x{resource_id:08x} has no file entry or color"));
+        }
+        color
+    };
+    match color {
+        Some(color) => color_drawable(env, color),
+        None => initialize_drawable(env, "Landroid/graphics/drawable/Drawable;", resource_id)
+            .map(|drawable| Some(Value::Object(drawable))),
+    }
 }
 
 fn register_value_methods(jni: &mut JniNativeRegistry, catalog: SharedResourceCatalog) {

@@ -228,7 +228,7 @@ impl PackageInfo {
 /// AssetManager providing access to raw packaged assets.
 #[derive(Debug, Default, Clone)]
 pub struct AssetManager {
-    pub assets: HashMap<String, Vec<u8>>,
+    pub assets: HashMap<String, std::sync::Arc<[u8]>>,
 }
 
 impl AssetManager {
@@ -237,11 +237,11 @@ impl AssetManager {
     }
 
     pub fn open(&self, filename: &str) -> Option<&[u8]> {
-        self.assets.get(filename).map(|v| v.as_slice())
+        self.assets.get(filename).map(|bytes| &bytes[..])
     }
 
     pub fn add_asset(&mut self, path: &str, data: Vec<u8>) {
-        self.assets.insert(path.to_string(), data);
+        self.assets.insert(path.to_string(), data.into());
     }
 }
 

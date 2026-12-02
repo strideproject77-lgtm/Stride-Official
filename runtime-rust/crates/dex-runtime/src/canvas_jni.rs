@@ -369,6 +369,17 @@ pub(crate) fn record_bitmap_draw_bounds(
     ])
 }
 
+/// A filled rectangle recorded on a guest Canvas (used by `ColorDrawable`).
+pub(crate) fn record_rect_draw(
+    env: &mut JniEnv<'_>, canvas: u32, left: i32, top: i32, right: i32, bottom: i32, color: u32,
+) -> Result<(), String> {
+    append(env, canvas, 2, &[
+        Value::Float(left as f32), Value::Float(top as f32),
+        Value::Float(right as f32), Value::Float(bottom as f32),
+        Value::Int(color as i32), Value::Int(0), Value::Float(1.0),
+    ])
+}
+
 pub(crate) fn record_resource_draw(
     env: &mut JniEnv<'_>, canvas: u32, resource_id: u32,
     left: i32, top: i32, right: i32, bottom: i32, alpha: i32,

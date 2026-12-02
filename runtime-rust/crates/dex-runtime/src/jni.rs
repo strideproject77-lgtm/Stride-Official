@@ -495,6 +495,11 @@ impl<'a> JniEnv<'a> {
     }
 
     /// Configure the package identity exposed by Android Context bridges.
+    /// The package of the running application, once its manifest was loaded.
+    pub fn package_name(&self) -> Option<&str> {
+        self.package_name.as_deref()
+    }
+
     pub fn set_package_name(&mut self, package_name: impl Into<String>) -> Result<(), String> {
         let package_name = package_name.into();
         if package_name.is_empty()
@@ -896,12 +901,14 @@ impl<'a> JniEnv<'a> {
 pub struct JniNativeRegistry {
     methods: HashMap<NativeMethodKey, NativeHandler>,
     mangled_symbols: HashMap<String, NativeHandler>,
+    identity: Option<PackageInfo>,
 }
 
 impl JniNativeRegistry {
     pub fn new() -> Self {
         let mut reg = Self::default();
         reg.register_builtins();
+        crate::framework_core::register_framework_core(&mut reg);
         reg
     }
 
@@ -937,6 +944,25 @@ impl JniNativeRegistry {
             + 'static,
     {
         self.mangled_symbols.insert(mangled_name.to_owned(), Arc::new(handler));
+    }
+
+    /// Records the loaded application's identity for the environments it creates.
+    pub fn set_app_identity(&mut self, package_info: PackageInfo) -> Result<(), String> {
+        let mut scratch = ManagedHeap::default();
+        let mut env = JniEnv::new(&mut scratch);
+        env.set_package_name(package_info.package_name.clone())?;
+        self.identity = Some(package_info);
+        Ok(())
+    }
+
+    /// A JNI environment over `heap` that knows which application is running.
+    pub fn env<'a>(&self, heap: &'a mut ManagedHeap) -> JniEnv<'a> {
+        let mut env = JniEnv::new(heap);
+        if let Some(info) = &self.identity {
+            env.package_name = Some(info.package_name.clone());
+            env.package_info = Some(info.clone());
+        }
+        env
     }
 
     /// Removes one exact DEX native binding. A missing binding is not an error.
@@ -2372,65 +2398,6 @@ impl JniNativeRegistry {
             env.set_object_field(boxed, "value", Value::Double(value))?;
             Ok(Some(Value::Object(boxed)))
         });
-        self.register("Ljava/lang/String;", "format", "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;", |env, args| {
-            let format_id = args.get(1).and_then(|value| value.as_object())
-                .ok_or("String.format format argument is null")?;
-            let format_text = env.get_string_utf(format_id)?.to_owned();
-            let array_id = args.get(2).and_then(|value| value.as_object())
-                .ok_or("String.format argument array is null")?;
-            let count = env.array_length(array_id)?;
-            let mut values = Vec::with_capacity(count);
-            for index in 0..count {
-                let item = env.heap.get_array_element(array_id, index as i32)
-                    .map_err(|error| format!("String.format argument read failed: {:?}", error))?;
-                let object_id = item.as_object().ok_or("String.format received a null boxed argument")?;
-                let class_name = env.heap.get(object_id)
-                    .map_err(|error| format!("String.format boxed argument lookup failed: {:?}", error))?
-                    .class_descriptor().to_owned();
-                let number = if class_name == "Ljava/lang/Double;" {
-                    env.get_object_field(object_id, "value")?.as_double()
-                } else {
-                    return Err(format!("String.format does not support boxed argument type {class_name}"));
-                };
-                values.push(number);
-            }
-            let mut rendered = format_text.clone();
-            for number in values {
-                let Some(start) = rendered.find("%.") else { break };
-                let tail = &rendered[start + 2..];
-                let digits = tail.chars().take_while(|ch| ch.is_ascii_digit()).collect::<String>();
-                let precision = digits.parse::<usize>().unwrap_or(6).clamp(1, 17);
-                let conversion_at = start + 2 + digits.len();
-                let Some(conversion) = rendered[conversion_at..].chars().next() else { break };
-                let formatted = match conversion {
-                    'g' | 'G' => {
-                        if number == 0.0 { format!("{:.*}", precision.saturating_sub(1), number) }
-                        else if number.is_finite() {
-                            let exponent = number.abs().log10().floor() as i32;
-                            if exponent < -4 || exponent >= precision as i32 {
-                                let raw = format!("{:.*e}", precision - 1, number);
-                                if let Some((mantissa, exp)) = raw.split_once('e') {
-                                    let exp_value = exp.parse::<i32>().unwrap_or(0);
-                                    format!("{mantissa}e{}{magnitude:02}", if exp_value >= 0 { "+" } else { "-" }, magnitude = exp_value.abs())
-                                } else { raw }
-                            } else {
-                                let decimals = (precision as i32 - 1 - exponent).max(0) as usize;
-                                format!("{:.*}", decimals, number)
-                            }
-                        } else { number.to_string() }
-                    }
-                    'f' | 'F' => format!("{:.*}", precision, number),
-                    _ => return Err(format!("String.format conversion %{conversion} is unsupported")),
-                };
-                let end = conversion_at + conversion.len_utf8();
-                rendered.replace_range(start..end, &formatted);
-            }
-            Ok(Some(Value::Object(env.new_string_utf(&rendered)?)))
-        });
-
-        // android.view.MotionEvent accessors. The host queues pointer coordinates
-        // on the managed MotionEvent object; guest DEX must read those exact values
-        // through the Android API rather than receiving default zero values.
         self.register("Landroid/view/MotionEvent;", "getAction", "()I", |env, args| {
             let receiver = args.first().and_then(Value::as_object)
                 .ok_or("MotionEvent.getAction receiver is null")?;
