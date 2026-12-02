@@ -1529,65 +1529,71 @@ private struct APKDetailSheet: View {
     }
 
     private var executionScreen: some View {
-        ZStack(alignment: .top) {
-            Color.black
+        // GeometryReader is the viewport authority for the guest session. The
+        // previous layout ignored safe areas only on the framebuffer child;
+        // its parent ZStack still received the safe-area-constrained proposal.
+        // That left the guest canvas at a narrower 9:16 size on notched iPhones.
+        GeometryReader { viewport in
+            ZStack(alignment: .top) {
+                Color.black
 
-            // The guest framebuffer and touch surface share the full device canvas.
-            // The guest image is resized to these exact bounds: no letterbox bars or cropped edges.
-            guestFramebufferSurface
-                .ignoresSafeArea()
-                .overlay {
-                    guestTouchSurface
-                        .ignoresSafeArea()
-                }
+                guestFramebufferSurface
+                    .frame(width: viewport.size.width, height: viewport.size.height)
+                    .overlay {
+                        guestTouchSurface
+                            .frame(width: viewport.size.width, height: viewport.size.height)
+                    }
 
-            if !isExecutionChromeHidden {
-                VStack(spacing: 6) {
-                    HStack(spacing: 10) {
-                        Button { closeExecutionSession() } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
-                                Text("Close").font(.system(size: 12, weight: .semibold))
-                            }.foregroundStyle(.white)
-                        }.buttonStyle(.plain)
-                        Circle().fill(executionStatusColor).frame(width: 7, height: 7)
-                        Text(executionStatusText).font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.88)).lineLimit(1).minimumScaleFactor(0.75)
-                        Spacer(minLength: 6)
-                        executionMetric("FPS", value: liveFPSLabel)
-                        executionMetric("TOUCH MS", value: touchLatencyLabel)
-                        Button { guestInputText = ""; showingGuestKeyboard = true; guestKeyboardFocused = true } label: {
-                            Image(systemName: "keyboard").font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
-                        }.buttonStyle(.plain).accessibilityLabel("Open guest text keyboard")
-                        Button { withAnimation(.easeInOut(duration: 0.18)) { isExecutionChromeHidden = true } } label: {
-                            Image(systemName: "eye.slash").font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
-                        }.buttonStyle(.plain).accessibilityLabel("Hide execution status bar")
+                if !isExecutionChromeHidden {
+                    VStack(spacing: 6) {
+                        HStack(spacing: 10) {
+                            Button { closeExecutionSession() } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
+                                    Text("Close").font(.system(size: 12, weight: .semibold))
+                                }.foregroundStyle(.white)
+                            }.buttonStyle(.plain)
+                            Circle().fill(executionStatusColor).frame(width: 7, height: 7)
+                            Text(executionStatusText).font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.88)).lineLimit(1).minimumScaleFactor(0.75)
+                            Spacer(minLength: 6)
+                            executionMetric("FPS", value: liveFPSLabel)
+                            executionMetric("TOUCH MS", value: touchLatencyLabel)
+                            Button { guestInputText = ""; showingGuestKeyboard = true; guestKeyboardFocused = true } label: {
+                                Image(systemName: "keyboard").font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
+                            }.buttonStyle(.plain).accessibilityLabel("Open guest text keyboard")
+                            Button { withAnimation(.easeInOut(duration: 0.18)) { isExecutionChromeHidden = true } } label: {
+                                Image(systemName: "eye.slash").font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
+                            }.buttonStyle(.plain).accessibilityLabel("Hide execution status bar")
+                        }
+                        HStack(spacing: 10) {
+                            Text("DEVICE \(resourceMemoryLabel(liveResourceSnapshot?.totalBytes))")
+                            Text("HEADROOM \(resourceMemoryLabel(liveResourceSnapshot?.availableBytes))")
+                            Text("STRIDE \(resourceMemoryLabel(liveResourceSnapshot?.residentBytes))")
+                            Text("CPU \(liveResourceSnapshot?.cpuPercent.map { String(format: "%.0f%%", $0) } ?? "--")")
+                            Spacer(minLength: 0)
+                            HStack(spacing: 4) {
+                                Circle().fill(performanceStatusColor).frame(width: 6, height: 6)
+                                Text(performanceStatusLabel).font(.system(size: 8, weight: .heavy))
+                            }.foregroundStyle(performanceStatusColor)
+                        }
+                        .font(.system(size: 7, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .lineLimit(1).minimumScaleFactor(0.65)
                     }
-                    HStack(spacing: 10) {
-                        Text("DEVICE \(resourceMemoryLabel(liveResourceSnapshot?.totalBytes))")
-                        Text("HEADROOM \(resourceMemoryLabel(liveResourceSnapshot?.availableBytes))")
-                        Text("STRIDE \(resourceMemoryLabel(liveResourceSnapshot?.residentBytes))")
-                        Text("CPU \(liveResourceSnapshot?.cpuPercent.map { String(format: "%.0f%%", $0) } ?? "--")")
-                        Spacer(minLength: 0)
-                        HStack(spacing: 4) {
-                            Circle().fill(performanceStatusColor).frame(width: 6, height: 6)
-                            Text(performanceStatusLabel).font(.system(size: 8, weight: .heavy))
-                        }.foregroundStyle(performanceStatusColor)
-                    }
-                    .font(.system(size: 7, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.78))
-                    .lineLimit(1).minimumScaleFactor(0.65)
+                    .padding(.horizontal, 14)
+                    .padding(.top, viewport.safeAreaInsets.top + 8)
+                    .padding(.bottom, 8)
+                    .background(.ultraThinMaterial).background(Color.black.opacity(0.56))
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
-                .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 8)
-                .background(.ultraThinMaterial).background(Color.black.opacity(0.56))
-                .transition(.move(edge: .top).combined(with: .opacity))
             }
+            .frame(width: viewport.size.width, height: viewport.size.height)
+            .background(Color.black)
         }
-        // Keep the execution controls inside the real iOS safe area so the
-        // portrait status bar sits below the Dynamic Island/notch and remains tappable.
-        // Only the guest framebuffer and touch canvas extend behind system cutouts.
+        .ignoresSafeArea()
         .statusBarHidden(true)
         .overlay(alignment: .bottom) {
             if showingGuestKeyboard {
@@ -1602,7 +1608,7 @@ private struct APKDetailSheet: View {
                         guard let session = executionResult?.session else { return }
                         session.setFocusedGuestTextAsync(newValue) { status in
                             if status == 4 { appendSessionLog("[INPUT] Keyboard text ignored: tap an Android EditText first") }
-                            else if status != 0 { appendSessionLog("[INPUT] Guest text injection failed (status=\(status))") }
+                            else if status != 0 { appendSessionLog("[INPUT] Guest text injection failed (status=\\(status))") }
                         }
                     }
             }
