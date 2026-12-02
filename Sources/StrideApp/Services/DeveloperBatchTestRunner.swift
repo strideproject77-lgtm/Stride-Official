@@ -242,7 +242,15 @@ final class DeveloperBatchTestRunner: ObservableObject {
         do {
             try Task.checkCancellation()
             let backend = StrideArtExecutionBackend()
-            let result = try await backend.launch(packageAt: package.fileURL) { [weak self] line in
+            let screenBounds = UIScreen.main.bounds
+            let screenScale = UIScreen.main.scale
+            let displayWidth = Int((screenBounds.width * screenScale).rounded())
+            let displayHeight = Int((screenBounds.height * screenScale).rounded())
+            let result = try await backend.launch(
+                packageAt: package.fileURL,
+                displayWidth: displayWidth,
+                displayHeight: displayHeight
+            ) { [weak self] line in
                 Task { @MainActor [weak self] in
                     self?.appendAppLog(index, line)
                 }
@@ -286,7 +294,7 @@ final class DeveloperBatchTestRunner: ObservableObject {
 
                 if let snapshot = result.session.diagnosticsSnapshot(), snapshot != latestSnapshot {
                     latestSnapshot = snapshot
-                    let lines = snapshot.components(separatedBy: .newlines).filter { !$0.isEmpty }
+                    let lines = snapshot.components(separatedBy: CharacterSet.newlines).filter { !$0.isEmpty }
                     for line in lines {
                         if !rows[index].logLines.contains("[RUST] " + line) {
                             appendAppLog(index, "[RUST] " + line)
