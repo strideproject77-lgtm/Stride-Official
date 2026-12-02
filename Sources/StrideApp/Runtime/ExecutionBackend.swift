@@ -490,18 +490,18 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
             onLog("[FATAL] Rust runtime creation returned null")
             throw RuntimeExecutionError.runtimeInitializationFailed
         }
-        let displayStatus = stride_runtime_set_display_size(runtime, UInt32(clamping: displayWidth), UInt32(clamping: displayHeight))
-        guard displayStatus == 0 else {
-            onLog("[FATAL] Could not configure guest display surface \(displayWidth)x\(displayHeight) (status \(displayStatus))")
-            throw RuntimeExecutionError.runtimeInitializationFailed
-        }
-        onLog("[DISPLAY] Guest Android surface matched host display: \(displayWidth)x\(displayHeight) pixels")
         var runtimeOwnershipTransferred = false
         defer {
             if !runtimeOwnershipTransferred {
                 stride_runtime_destroy(runtime)
             }
         }
+        let displayStatus = stride_runtime_set_display_size(runtime, UInt32(clamping: displayWidth), UInt32(clamping: displayHeight))
+        guard displayStatus == 0 else {
+            onLog("[FATAL] Could not configure guest display surface \(displayWidth)x\(displayHeight) (status \(displayStatus))")
+            throw RuntimeExecutionError.runtimeInitializationFailed
+        }
+        onLog("[DISPLAY] Guest Android surface matched host display: \(displayWidth)x\(displayHeight) pixels")
         let appSupport = try FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
