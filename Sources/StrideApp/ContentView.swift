@@ -1811,8 +1811,11 @@ private struct APKDetailSheet: View {
                     bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: guestFramebufferWidth * 4,
                     space: CGColorSpaceCreateDeviceRGB(),
                     bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue),
-                    provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) {
-                    Image(uiImage: UIImage(cgImage: cg)).resizable().interpolation(.none)
+                    provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) {
+                    // The guest framebuffer is scaled from Android's logical surface
+                    // to the iPhone display. Nearest-neighbour scaling made every
+                    // glyph look like block pixels even when rendered by CoreGraphics.
+                    Image(uiImage: UIImage(cgImage: cg)).resizable().interpolation(.high)
                         .aspectRatio(CGFloat(guestFramebufferWidth) / CGFloat(guestFramebufferHeight), contentMode: .fit)
                         .frame(width: geometry.size.width, height: geometry.size.height)
                 } else { Color.black }
