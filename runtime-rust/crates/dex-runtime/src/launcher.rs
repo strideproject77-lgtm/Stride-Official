@@ -2641,13 +2641,16 @@ impl AndroidRuntime {
     /// Flushes offscreen Canvas(Bitmap) command queues into their managed pixel
     /// arrays before the screen Canvas consumes those bitmaps via drawBitmap().
     fn flush_guest_bitmap_canvases(&mut self) -> Result<(), String> {
-        let mut ids = self.heap.instance_ids();
-        ids.sort_unstable();
-        for canvas_id in ids {
+        // Canvas instances are mixed with every other managed object in the heap.
+        // Avoid sorting the entire instance set and, critically, avoid copying and
+        // rewriting bitmap pixel arrays when their command queue is empty.
+        for canvas_id in self.heap.instance_ids() {
             let class = self.heap.get(canvas_id)
                 .map_err(|error| format!("Canvas object lookup failed: {:?}", error))?
                 .class_descriptor().to_owned();
             if class != "Landroid/graphics/Canvas;" { continue; }
+            let command_count = crate::canvas_jni::recorded_command_count(&self.heap, canvas_id)?;
+            if command_count == 0 { continue; }
             let target = self.heap.get_instance_field(canvas_id, "mStrideBitmap")
                 .ok().and_then(|value| value.as_object());
             let Some(bitmap_id) = target else { continue };
@@ -2673,18 +2676,22 @@ impl AndroidRuntime {
             let commands = Self::replay_guest_canvas_commands(
                 &self.heap, &self.environment.assets.assets, &self.image_assets, &self.resources, canvas_id, &mut surface,
             )?;
-            for (index, pixel) in surface.pixels.into_iter().enumerate() {
-                self.heap.set_array_element(pixels_id, index as i32, Value::Int(pixel as i32))
-                    .map_err(|error| format!("Offscreen Bitmap pixel write failed: {:?}", error))?;
+            // Mutate the primitive pixel array in one borrow instead of performing
+            // a checked heap lookup and reference-edge validation for every pixel.
+            let array = match self.heap.get_mut(pixels_id)
+                .map_err(|error| format!("Offscreen Bitmap pixel buffer mutation failed: {:?}", error))? {
+                crate::heap::HeapObject::Array(array) if array.elements.len() == pixel_count => array,
+                _ => return Err("Offscreen Bitmap pixel array changed shape during flush".into()),
+            };
+            for (slot, pixel) in array.elements.iter_mut().zip(surface.pixels.into_iter()) {
+                *slot = Value::Int(pixel as i32);
             }
             self.heap.set_instance_field(canvas_id, "mStrideCommandCount", Value::Int(0))
                 .map_err(|error| format!("Offscreen Canvas queue reset failed: {:?}", error))?;
-            if commands > 0 {
-                self.diagnostics.record(
-                    DiagnosticSeverity::Info, "Graphics", "OFFSCREEN_BITMAP_CANVAS_FLUSHED",
-                    Some(&format!("bitmap={}x{} commands={}", width, height, commands)),
-                );
-            }
+            self.diagnostics.record(
+                DiagnosticSeverity::Info, "Graphics", "OFFSCREEN_BITMAP_CANVAS_FLUSHED",
+                Some(&format!("bitmap={}x{} commands={}", width, height, commands)),
+            );
         }
         Ok(())
     }
