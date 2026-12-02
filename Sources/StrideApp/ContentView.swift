@@ -136,6 +136,7 @@ struct ContentView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .sheet(isPresented: $showingImporter) {
             APKDocumentPicker { result in handleImport(result) }
         }
