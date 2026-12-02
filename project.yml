@@ -28,6 +28,8 @@ targets:
         embed: false
     info:
       path: Config/Info.plist
+      properties:
+        UILaunchScreen: {}
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.strideproject.stride
