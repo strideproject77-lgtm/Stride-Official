@@ -183,7 +183,7 @@ final class APKRuntimeSession: @unchecked Sendable {
 final class GuestFrameScheduler {
     private var displayLink: CADisplayLink?
     private var previousTimestamp: CFTimeInterval?
-    private var minimumFrameInterval: CFTimeInterval = 1.0 / 30.0
+    private var minimumFrameInterval: CFTimeInterval = 1.0 / 60.0
     private let onFrame: (Float) -> Void
 
     init(onFrame: @escaping (Float) -> Void) {
@@ -193,6 +193,7 @@ final class GuestFrameScheduler {
     func start() {
         guard displayLink == nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        link.preferredFramesPerSecond = 60
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
@@ -218,9 +219,9 @@ final class GuestFrameScheduler {
         let callbackStarted = CACurrentMediaTime()
         onFrame(Float(duration * 1_000))
         let callbackCost = CACurrentMediaTime() - callbackStarted
-        // Back off to 15 Hz when the host callback itself is expensive; recover
-        // to 30 Hz after the main thread has headroom again.
-        minimumFrameInterval = callbackCost > 0.075 ? (1.0 / 15.0) : (1.0 / 30.0)
+        // Aim for the device's 60 Hz display cadence. If synchronous host-side
+        // scheduling work exceeds one 60 Hz budget, temporarily back off to 30 Hz.
+        minimumFrameInterval = callbackCost > (1.0 / 60.0) ? (1.0 / 30.0) : (1.0 / 60.0)
     }
 }
 
