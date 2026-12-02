@@ -1697,10 +1697,18 @@ private struct APKDetailSheet: View {
                             appendSessionLog("[SESSION] Started: \(Date().formatted(date: .abbreviated, time: .standard))")
                             do {
                                 let backend = StrideArtExecutionBackend()
-                                let screenBounds = UIScreen.main.bounds
-                                let screenScale = UIScreen.main.scale
+                                // Resolve the active scene's coordinate space rather than the
+                                // deprecated global UIScreen bounds. This keeps the Android guest
+                                // framebuffer aligned with the actual full-screen iPhone viewport,
+                                // including the current orientation and device scale.
+                                let activeScene = UIApplication.shared.connectedScenes
+                                    .compactMap { $0 as? UIWindowScene }
+                                    .first { $0.activationState == .foregroundActive }
+                                let screenBounds = activeScene?.coordinateSpace.bounds ?? UIScreen.main.bounds
+                                let screenScale = activeScene?.screen.scale ?? UIScreen.main.scale
                                 let guestDisplayWidth = Int((screenBounds.width * screenScale).rounded())
                                 let guestDisplayHeight = Int((screenBounds.height * screenScale).rounded())
+                                appendSessionLog("[DISPLAY] Active viewport=\\(Int(screenBounds.width))x\\(Int(screenBounds.height)) pt @\\(screenScale)x → guest=\\(guestDisplayWidth)x\\(guestDisplayHeight) px")
                                 let res = try await backend.launch(
                                     packageAt: item.fileURL,
                                     displayWidth: guestDisplayWidth,
