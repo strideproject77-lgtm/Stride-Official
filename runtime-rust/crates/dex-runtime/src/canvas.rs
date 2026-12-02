@@ -427,28 +427,9 @@ impl<'a> Canvas<'a> {
         paint: &Paint,
         font_data: Option<&[u8]>,
     ) -> f32 {
-        // 2048's tile values are numeric-only. Rasterize these directly into the
-        // guest Surface: this avoids per-frame CoreGraphics font setup and keeps
-        // glyph pixels in the same format as the tile renderer.
-        if !text.is_empty() && text.chars().all(|ch| ch.is_ascii_digit()) {
-            let scale = (paint.text_size.max(1.0) / 10.0).max(0.5);
-            let mut cursor = x;
-            for ch in text.chars() {
-                let rows = glyph5x7(ch);
-                for (row, bits) in rows.iter().enumerate() {
-                    for col in 0..5 {
-                        if bits & (1 << (4 - col)) != 0 {
-                            let left = cursor + col as f32 * scale;
-                            let top = baseline - 7.0 * scale + row as f32 * scale;
-                            self.draw_rect(RectF::new(left, top, left + scale, top + scale), paint);
-                        }
-                    }
-                }
-                cursor += 6.0 * scale;
-            }
-            return cursor;
-        }
-
+        // Never substitute a blocky bitmap font for numeric text. Tile values,
+        // scores, labels and all other guest strings must use the same native
+        // anti-aliased font pipeline so 2048 does not look pixelated.
         #[cfg(target_os = "ios")]
         if self.native_text_context.is_none() {
             self.native_text_context = create_native_text_context(self.surface);
@@ -661,14 +642,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn numeric_text_is_rasterized_into_the_surface() {
+    fn numeric_text_uses_the_shared_font_rendering_path() {
         let mut surface = Surface::new(96, 48);
         let mut canvas = Canvas::new(&mut surface);
         let mut paint = Paint::new();
         paint.color = 0xff102030;
         paint.text_size = 30.0;
-        canvas.draw_text_with_font("2048", 8.0, 38.0, &paint, None);
+        let advance = canvas.draw_text_with_font("2048", 8.0, 38.0, &paint, None);
         drop(canvas);
+        assert!(advance > 8.0);
         assert!(surface.pixels.iter().any(|pixel| *pixel == 0xff102030));
     }
 
