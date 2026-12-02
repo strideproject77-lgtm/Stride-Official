@@ -3717,6 +3717,25 @@ mod managed_view_input_tests {
     }
 
     #[test]
+    fn guest_display_size_matches_host_surface_and_android_metrics() {
+        let mut runtime = AndroidRuntime::new("com.stride.test");
+        runtime.set_display_size(1242, 2688).unwrap();
+
+        assert_eq!((runtime.surface.width, runtime.surface.height), (1242, 2688));
+        assert_eq!((runtime.display_metrics.width_pixels, runtime.display_metrics.height_pixels), (1242, 2688));
+        let display = crate::resources::DisplayInfo::from(&runtime.display_metrics);
+        assert_eq!((display.width_pixels, display.height_pixels), (1242, 2688));
+    }
+
+    #[test]
+    fn invalid_guest_display_size_is_rejected_without_resizing_surface() {
+        let mut runtime = AndroidRuntime::new("com.stride.test");
+        assert!(runtime.set_display_size(0, 2688).is_err());
+        assert!(runtime.set_display_size(100_000, 100_000).is_err());
+        assert_eq!((runtime.surface.width, runtime.surface.height), (1080, 1920));
+    }
+
+    #[test]
     fn android_screen_orientation_constants_map_to_correct_display_axes() {
         assert_eq!(android_screen_orientation(0), Some(ScreenOrientation::Landscape));
         assert_eq!(android_screen_orientation(1), Some(ScreenOrientation::Portrait));
