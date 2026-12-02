@@ -136,7 +136,6 @@ struct ContentView: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .sheet(isPresented: $showingImporter) {
             APKDocumentPicker { result in handleImport(result) }
         }
@@ -1692,7 +1691,15 @@ private struct APKDetailSheet: View {
                             appendSessionLog("[SESSION] Started: \(Date().formatted(date: .abbreviated, time: .standard))")
                             do {
                                 let backend = StrideArtExecutionBackend()
-                                let res = try await backend.launch(packageAt: item.fileURL) { line in
+                                let screenBounds = UIScreen.main.bounds
+                                let screenScale = UIScreen.main.scale
+                                let guestDisplayWidth = Int((screenBounds.width * screenScale).rounded())
+                                let guestDisplayHeight = Int((screenBounds.height * screenScale).rounded())
+                                let res = try await backend.launch(
+                                    packageAt: item.fileURL,
+                                    displayWidth: guestDisplayWidth,
+                                    displayHeight: guestDisplayHeight
+                                ) { line in
                                     Task { @MainActor in appendSessionLog(line) }
                                 }
                                 guard !Task.isCancelled else {
@@ -1817,7 +1824,6 @@ private struct APKDetailSheet: View {
                     // to the iPhone display. Nearest-neighbour scaling made every
                     // glyph look like block pixels even when rendered by CoreGraphics.
                     Image(uiImage: UIImage(cgImage: cg)).resizable().interpolation(.high)
-                        .aspectRatio(CGFloat(guestFramebufferWidth) / CGFloat(guestFramebufferHeight), contentMode: .fit)
                         .frame(width: geometry.size.width, height: geometry.size.height)
                 } else { Color.black }
             }.frame(width: geometry.size.width, height: geometry.size.height).background(Color.black)
@@ -1859,9 +1865,9 @@ private struct APKDetailSheet: View {
         .accessibilityLabel("Android app touch surface")
     }
 
-    /// Maps iOS points through the same aspect-fit rectangle used by the
-    /// framebuffer Image, returning Android guest-surface pixel coordinates.
-    /// Maps touch coordinates to the same full-screen rectangle used by the guest image.
+    /// Maps touch coordinates across the full-screen guest surface. The runtime
+    /// is initialized with the host display's pixel dimensions, so no letterbox
+    /// offset or aspect-fit coordinate correction is required.
     private func guestSurfacePoint(
         _ point: CGPoint,
         container: CGSize,
@@ -1869,19 +1875,10 @@ private struct APKDetailSheet: View {
         surfaceHeight: Int
     ) -> CGPoint? {
         guard container.width > 0, container.height > 0, surfaceWidth > 0, surfaceHeight > 0 else { return nil }
-        let aspect = CGFloat(surfaceWidth) / CGFloat(surfaceHeight)
-        let fittedWidth = min(container.width, container.height * aspect)
-        let fittedHeight = fittedWidth / aspect
-        let fittedRect = CGRect(
-            x: (container.width - fittedWidth) * 0.5,
-            y: (container.height - fittedHeight) * 0.5,
-            width: fittedWidth,
-            height: fittedHeight
-        )
-        guard fittedRect.contains(point) else { return nil }
+        guard CGRect(origin: .zero, size: container).contains(point) else { return nil }
         return CGPoint(
-            x: (point.x - fittedRect.minX) / fittedRect.width * CGFloat(surfaceWidth),
-            y: (point.y - fittedRect.minY) / fittedRect.height * CGFloat(surfaceHeight)
+            x: point.x / container.width * CGFloat(surfaceWidth),
+            y: point.y / container.height * CGFloat(surfaceHeight)
         )
     }
 
