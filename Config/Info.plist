@@ -4,8 +4,6 @@
 <dict>
     <key>UIRequiresFullScreen</key>
     <true/>
-    <key>UILaunchScreen</key>
-    <dict/>
     <key>CFBundleDisplayName</key>
     <string>Stride</string>
     <key>LSApplicationCategoryType</key>
