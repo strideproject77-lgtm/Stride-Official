@@ -5,7 +5,7 @@ import UIKit
 
 /// The execution boundary connecting iOS application requests to the ART managed runtime.
 protocol AndroidExecutionBackend {
-    func launch(packageAt url: URL, onLog: @escaping (String) -> Void) async throws -> APKExecutionResult
+    func launch(packageAt url: URL, displayWidth: Int, displayHeight: Int, onLog: @escaping (String) -> Void) async throws -> APKExecutionResult
 }
 
 enum RuntimeAvailability: Equatable {
@@ -297,7 +297,7 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
         supportedAndroidAPIs: 21...34
     )
 
-    func launch(packageAt url: URL, onLog: @escaping (String) -> Void = { _ in }) async throws -> APKExecutionResult {
+    func launch(packageAt url: URL, displayWidth: Int, displayHeight: Int, onLog: @escaping (String) -> Void = { _ in }) async throws -> APKExecutionResult {
         try Task.checkCancellation()
         onLog("[INFO] Launch requested for \(url.lastPathComponent)")
         onLog("[INFO] Opening APK archive")
@@ -490,6 +490,12 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
             onLog("[FATAL] Rust runtime creation returned null")
             throw RuntimeExecutionError.runtimeInitializationFailed
         }
+        let displayStatus = stride_runtime_set_display_size(runtime, UInt32(clamping: displayWidth), UInt32(clamping: displayHeight))
+        guard displayStatus == 0 else {
+            onLog("[FATAL] Could not configure guest display surface \(displayWidth)x\(displayHeight) (status \(displayStatus))")
+            throw RuntimeExecutionError.runtimeInitializationFailed
+        }
+        onLog("[DISPLAY] Guest Android surface matched host display: \(displayWidth)x\(displayHeight) pixels")
         var runtimeOwnershipTransferred = false
         defer {
             if !runtimeOwnershipTransferred {
