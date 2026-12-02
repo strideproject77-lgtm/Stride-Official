@@ -34,6 +34,7 @@ pub(crate) fn framework_superclass(class: &str) -> Option<&'static str> {
         | "Ljava/lang/IllegalAccessException;" => "Ljava/lang/ReflectiveOperationException;",
         "Ljava/lang/VirtualMachineError;" | "Ljava/lang/AssertionError;"
         | "Ljava/lang/LinkageError;" => "Ljava/lang/Error;",
+        "Ljava/lang/ThreadLocal;" => "Ljava/lang/Object;",
         "Ljava/lang/OutOfMemoryError;" | "Ljava/lang/StackOverflowError;" => "Ljava/lang/VirtualMachineError;",
         "Ljava/lang/UnsatisfiedLinkError;" | "Ljava/lang/NoClassDefFoundError;" => "Ljava/lang/LinkageError;",
         "Landroid/app/Activity;" => "Landroid/view/ContextThemeWrapper;",
@@ -370,6 +371,30 @@ fn format_string(env: &mut JniEnv<'_>, template: Value, arguments: Value) -> Res
     env.new_string_utf(&text).map(|id| Some(Value::Object(id)))
 }
 
+fn register_thread_local(jni: &mut JniNativeRegistry) {
+    const CLASS: &str = "Ljava/lang/ThreadLocal;";
+    const VALUE_FIELD: &str = "__stride_thread_local_value";
+    jni.register(CLASS, "<init>", "()V", |env, args| {
+        let id = receiver(args, "ThreadLocal constructor")?;
+        env.set_object_field(id, VALUE_FIELD, Value::Null)?;
+        Ok(None)
+    });
+    jni.register(CLASS, "get", "()Ljava/lang/Object;", |env, args| {
+        let id = receiver(args, "ThreadLocal.get")?;
+        Ok(Some(env.get_object_field(id, VALUE_FIELD)?))
+    });
+    jni.register(CLASS, "set", "(Ljava/lang/Object;)V", |env, args| {
+        let id = receiver(args, "ThreadLocal.set")?;
+        env.set_object_field(id, VALUE_FIELD, args.get(1).copied().unwrap_or(Value::Null))?;
+        Ok(None)
+    });
+    jni.register(CLASS, "remove", "()V", |env, args| {
+        let id = receiver(args, "ThreadLocal.remove")?;
+        env.set_object_field(id, VALUE_FIELD, Value::Null)?;
+        Ok(None)
+    });
+}
+
 pub(crate) fn register_framework_core(jni: &mut JniNativeRegistry) {
     // These abstract framework bases have no constructor-visible state.
     for class in [
@@ -386,6 +411,7 @@ pub(crate) fn register_framework_core(jni: &mut JniNativeRegistry) {
     }
     register_boxes(jni);
     register_system(jni);
+    register_thread_local(jni);
     register_throwable(jni);
     register_context_services(jni);
     let string = "Ljava/lang/String;";
@@ -425,6 +451,20 @@ mod tests {
         let handler = jni.find(class, name, prototype)
             .unwrap_or_else(|| panic!("{class}.{name}{prototype} is not registered")).clone();
         handler(&mut JniEnv::new(heap), args)
+    }
+
+    #[test]
+    fn thread_local_constructor_get_set_and_remove_are_supported() {
+        let jni = JniNativeRegistry::new();
+        let mut heap = ManagedHeap::default();
+        let object = heap.allocate_instance("Ljava/lang/ThreadLocal;").unwrap();
+        call(&jni, &mut heap, "Ljava/lang/ThreadLocal;", "<init>", "()V", &[Value::Object(object)]).unwrap();
+        assert_eq!(call(&jni, &mut heap, "Ljava/lang/ThreadLocal;", "get", "()Ljava/lang/Object;", &[Value::Object(object)]).unwrap(), Some(Value::Null));
+        let value = heap.allocate_string("2048-resource-cache").unwrap();
+        call(&jni, &mut heap, "Ljava/lang/ThreadLocal;", "set", "(Ljava/lang/Object;)V", &[Value::Object(object), Value::Object(value)]).unwrap();
+        assert_eq!(call(&jni, &mut heap, "Ljava/lang/ThreadLocal;", "get", "()Ljava/lang/Object;", &[Value::Object(object)]).unwrap(), Some(Value::Object(value)));
+        call(&jni, &mut heap, "Ljava/lang/ThreadLocal;", "remove", "()V", &[Value::Object(object)]).unwrap();
+        assert_eq!(call(&jni, &mut heap, "Ljava/lang/ThreadLocal;", "get", "()Ljava/lang/Object;", &[Value::Object(object)]).unwrap(), Some(Value::Null));
     }
 
     #[test]
