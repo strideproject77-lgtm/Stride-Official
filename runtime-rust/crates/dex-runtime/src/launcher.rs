@@ -885,6 +885,21 @@ impl AndroidRuntime {
         Ok(flushed)
     }
 
+    /// Resize the guest Android display to the host's actual pixel dimensions before launch.
+    /// This keeps Android DisplayMetrics, the managed Surface, and the iOS viewport on one aspect ratio.
+    pub fn set_display_size(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let pixel_count = (width as usize).checked_mul(height as usize)
+            .ok_or_else(|| "display dimensions overflow".to_owned())?;
+        if width == 0 || height == 0 || pixel_count > 16_777_216 {
+            return Err("display dimensions are outside the supported range".into());
+        }
+        self.display_metrics.width_pixels = width;
+        self.display_metrics.height_pixels = height;
+        self.surface.resize(width, height);
+        self.sync_display_metrics();
+        Ok(())
+    }
+
     /// Publishes the current display metrics to the shared resource catalog so
     /// guest `Resources` dimension and DisplayMetrics lookups match the surface.
     fn sync_display_metrics(&mut self) {
