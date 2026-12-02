@@ -25,6 +25,9 @@ struct GuestFrameUpdate {
     let touchMilliseconds: Float?
     let frameCount: UInt64
     let fps: Float?
+    let pumpMilliseconds: Float
+    let framebufferCopyMilliseconds: Float
+    let totalMilliseconds: Float
     let framebuffer: (data: Data, width: Int, height: Int)?
 }
 
@@ -68,18 +71,31 @@ final class APKRuntimeSession: @unchecked Sendable {
     /// Runs guest interpreter work and any required pixel copy off the UI thread.
     func pumpGuestFrame(completion: @escaping (GuestFrameUpdate) -> Void) {
         workerQueue.async {
+            let totalStarted = CACurrentMediaTime()
+            let pumpStarted = CACurrentMediaTime()
             let pump = self.pumpGuestEvents()
+            let pumpMilliseconds = Float((CACurrentMediaTime() - pumpStarted) * 1_000)
             let frames = self.guestFrameStats()
-            let shouldCopy = pump.delivered > 0 ||
-                (frames.count > self.lastCopiedGuestFrameCount && frames.count.isMultiple(of: 2))
+
+            // A framebuffer is dirty only after the guest successfully presents a
+            // new frame. Copying on every touch (including MOVE) needlessly moves
+            // 8+ MiB through the host queue; even-count throttling also delayed
+            // odd-numbered state changes. Copy each newly presented frame once.
+            let shouldCopy = frames.count > self.lastCopiedGuestFrameCount
+            let copyStarted = CACurrentMediaTime()
             let frame = shouldCopy ? self.copyFramebuffer() : nil
+            let framebufferCopyMilliseconds = Float((CACurrentMediaTime() - copyStarted) * 1_000)
             if frame != nil { self.lastCopiedGuestFrameCount = frames.count }
+
             let update = GuestFrameUpdate(
                 status: pump.status,
                 delivered: pump.delivered,
                 touchMilliseconds: pump.touchMilliseconds,
                 frameCount: frames.count,
                 fps: frames.fps,
+                pumpMilliseconds: pumpMilliseconds,
+                framebufferCopyMilliseconds: framebufferCopyMilliseconds,
+                totalMilliseconds: Float((CACurrentMediaTime() - totalStarted) * 1_000),
                 framebuffer: frame
             )
             DispatchQueue.main.async { completion(update) }

@@ -1753,13 +1753,23 @@ private struct APKDetailSheet: View {
                                             if update.delivered > 0 {
                                                 appendSessionLog("[INPUT] Delivered \(update.delivered) Android touch event(s) to the guest Activity")
                                             }
+                                            if let measured = update.touchMilliseconds {
+                                                touchResponseMilliseconds = Double(measured)
+                                            }
                                             if let frame = update.framebuffer {
                                                 guestFramebufferData = frame.data
                                                 guestFramebufferWidth = frame.width
                                                 guestFramebufferHeight = frame.height
-                                                if let measured = update.touchMilliseconds {
-                                                    touchResponseMilliseconds = Double(measured)
-                                                }
+                                            }
+                                            // Record only budget violations to keep normal session logs compact.
+                                            if update.totalMilliseconds > 15.0 {
+                                                appendSessionLog(String(
+                                                    format: "[PERF] Frame budget exceeded: pump=%.2fms framebuffer_copy=%.2fms total=%.2fms guest_frames=%llu",
+                                                    update.pumpMilliseconds,
+                                                    update.framebufferCopyMilliseconds,
+                                                    update.totalMilliseconds,
+                                                    update.frameCount
+                                                ))
                                             }
                                         } else {
                                             appendSessionLog("[ERROR] Guest input pump failed with status \(update.status)")
@@ -1769,7 +1779,7 @@ private struct APKDetailSheet: View {
                                 }
                                 frameScheduler = scheduler
                                 scheduler.start()
-                                appendSessionLog("[SESSION] Guest interpreter/render work runs asynchronously at a controlled 30 FPS ceiling; framebuffer copies are throttled")
+                                appendSessionLog("[SESSION] Guest pump targets the 60 Hz display cadence; actual guest FPS and the 15 ms frame budget are measured independently")
                                 appendSessionLog("[SESSION] RAM and performance telemetry uses live iOS process measurements")
                             } catch {
                                 guard !Task.isCancelled else { return }
