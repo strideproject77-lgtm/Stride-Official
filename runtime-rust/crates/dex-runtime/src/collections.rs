@@ -26,7 +26,7 @@ fn kind_of(hierarchy: &ClassHierarchy, class: &str) -> Option<Kind> {
     let mut current = class;
     for _ in 0..16 {
         match current {
-            "Ljava/util/HashMap;" | "Ljava/util/LinkedHashMap;" => return Some(Kind::Map),
+            "Ljava/util/HashMap;" | "Ljava/util/LinkedHashMap;" | "Ljava/util/WeakHashMap;" => return Some(Kind::Map),
             "Ljava/util/HashSet;" | "Ljava/util/LinkedHashSet;" => return Some(Kind::Set),
             _ => current = hierarchy.get_class(current)?.superclass_descriptor.as_deref()?,
         }
@@ -327,6 +327,21 @@ mod tests {
     fn run(heap: &mut ManagedHeap, declared: &str, name: &str, prototype: &str, args: &[Value]) -> Option<Value> {
         invoke(heap, &ClassHierarchy::new(), declared, name, prototype, args)
             .unwrap().unwrap_or_else(|| panic!("{name}{prototype} was not handled"))
+    }
+
+    
+    #[test]
+    fn weak_hash_map_capacity_constructor_and_map_operations_are_supported() {
+        let mut heap = ManagedHeap::default();
+        let map = Value::Object(heap.allocate_instance("Ljava/util/WeakHashMap;").unwrap());
+        run(&mut heap, "Ljava/util/WeakHashMap;", "<init>", "(I)V", &[map, Value::Int(16)]);
+        let key = Value::Object(heap.allocate_string("cache-key").unwrap());
+        let value = Value::Object(heap.allocate_string("cached-value").unwrap());
+        run(&mut heap, "Ljava/util/Map;", "put",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", &[map, key, value]);
+        assert_eq!(run(&mut heap, "Ljava/util/Map;", "get",
+            "(Ljava/lang/Object;)Ljava/lang/Object;", &[map, key]), Some(value));
+        assert_eq!(run(&mut heap, "Ljava/util/Map;", "size", "()I", &[map]), Some(Value::Int(1)));
     }
 
     #[test]
