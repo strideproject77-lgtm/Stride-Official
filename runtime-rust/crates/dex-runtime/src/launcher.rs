@@ -3213,22 +3213,27 @@ impl AndroidRuntime {
     /// outside onDraw().
     fn tick_guest_custom_views(&mut self, step_budget: usize) -> Result<bool, String> {
         let candidates = self.rendered_view_bounds.clone();
+        // Resolve only actual guest tick callbacks before exporting the method table.
+        // Most Android Views have no tick(); cloning every loaded MethodCode on every
+        // display-link pulse made an otherwise idle 2048 frame pay the full DEX cost.
+        let mut tick_methods = Vec::new();
+        for (view_id, _) in candidates {
+            let descriptor = self.heap.get(view_id)
+                .map_err(|error| format!("Guest frame View lookup failed: {:?}", error))?
+                .class_descriptor().to_owned();
+            if descriptor.starts_with("Landroid/") { continue; }
+            if let Some(method_id) = self.class_loader.find_method(&descriptor, "tick", "()V") {
+                tick_methods.push((view_id, descriptor, method_id));
+            }
+        }
+        if tick_methods.is_empty() { return Ok(false); }
         let method_map = self.class_loader.export_method_codes();
         let metadata = self.class_loader.dex_inventories.first().cloned();
         let strings = metadata.as_ref()
             .map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
         let mut ticked = false;
 
-        for (view_id, _) in candidates {
-            let descriptor = self.heap.get(view_id)
-                .map_err(|error| format!("Guest frame View lookup failed: {:?}", error))?
-                .class_descriptor().to_owned();
-            if descriptor.starts_with("Landroid/") {
-                continue;
-            }
-            let Some(method_id) = self.class_loader.find_method(&descriptor, "tick", "()V") else {
-                continue;
-            };
+        for (view_id, descriptor, method_id) in tick_methods {
             let mut vm = ArtVm::new(
                 &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                 &mut self.jni, &method_map, strings,
@@ -3281,10 +3286,6 @@ impl AndroidRuntime {
             .find_method(&activity_class, "dispatchTouchEvent", "(Landroid/view/MotionEvent;)Z");
         let on_touch_fallback_method_id = self.class_loader
             .find_method(&activity_class, "onTouchEvent", "(Landroid/view/MotionEvent;)Z");
-        let method_map = self.class_loader.export_method_codes();
-        let dex_metadata = self.class_loader.dex_inventories.first().cloned();
-        let dex_strings = dex_metadata.as_ref()
-            .map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
         let mut delivered = 0usize;
         let mut had_events = false;
         let mut first_event_enqueued_at = None;
@@ -3292,6 +3293,12 @@ impl AndroidRuntime {
         while delivered < max_events {
             let _ = self.process_pending_activity_events();
             let Some(event) = self.input_queue.poll_motion() else { break };
+            // Export the DEX method table only when there is real input to dispatch.
+            // The display-link calls this method on every frame, including idle frames.
+            let method_map = self.class_loader.export_method_codes();
+            let dex_metadata = self.class_loader.dex_inventories.first().cloned();
+            let dex_strings = dex_metadata.as_ref()
+                .map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
             self.cocos2dx_bridge.dispatch_motion_event(&event);
             first_event_enqueued_at.get_or_insert(event.host_enqueued_at);
             had_events = true;
