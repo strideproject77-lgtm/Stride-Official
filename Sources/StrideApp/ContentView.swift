@@ -1608,7 +1608,7 @@ private struct APKDetailSheet: View {
                         guard let session = executionResult?.session else { return }
                         session.setFocusedGuestTextAsync(newValue) { status in
                             if status == 4 { appendSessionLog("[INPUT] Keyboard text ignored: tap an Android EditText first") }
-                            else if status != 0 { appendSessionLog("[INPUT] Guest text injection failed (status=\\(status))") }
+                            else if status != 0 { appendSessionLog("[INPUT] Guest text injection failed (status=\(status))") }
                         }
                     }
             }
