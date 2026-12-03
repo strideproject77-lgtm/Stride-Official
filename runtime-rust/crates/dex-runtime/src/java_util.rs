@@ -300,7 +300,52 @@ fn register_view_and_file(jni: &mut JniNativeRegistry) {
     });
 }
 
+/// Android class for each documented `Context.*_SERVICE` name.
+fn system_service_class(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "window" => "Landroid/view/WindowManager;",
+        "layout_inflater" => "Landroid/view/LayoutInflater;",
+        "input_method" => "Landroid/view/inputmethod/InputMethodManager;",
+        "accessibility" => "Landroid/view/accessibility/AccessibilityManager;",
+        "audio" => "Landroid/media/AudioManager;",
+        "connectivity" => "Landroid/net/ConnectivityManager;",
+        "wifi" => "Landroid/net/wifi/WifiManager;",
+        "vibrator" => "Landroid/os/Vibrator;",
+        "power" => "Landroid/os/PowerManager;",
+        "user" => "Landroid/os/UserManager;",
+        "storage" => "Landroid/os/storage/StorageManager;",
+        "sensor" => "Landroid/hardware/SensorManager;",
+        "display" => "Landroid/hardware/display/DisplayManager;",
+        "activity" => "Landroid/app/ActivityManager;",
+        "alarm" => "Landroid/app/AlarmManager;",
+        "notification" => "Landroid/app/NotificationManager;",
+        "keyguard" => "Landroid/app/KeyguardManager;",
+        "uimode" => "Landroid/app/UiModeManager;",
+        "clipboard" => "Landroid/content/ClipboardManager;",
+        "phone" => "Landroid/telephony/TelephonyManager;",
+        "location" => "Landroid/location/LocationManager;",
+        _ => return None,
+    })
+}
+
+fn register_system_services(jni: &mut JniNativeRegistry) {
+    // Every Context subclass shares one implementation; unknown names return null
+    // exactly like Android does for a service the device does not have.
+    define!(jni, "Landroid/content/Context;", "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", |env, a| {
+        let name = env.get_string_utf(object(a, 1, "service name")?)?.to_owned();
+        match system_service_class(&name) {
+            Some(class) => env.heap.allocate_instance(class).map(|id| Some(Value::Object(id))).map_err(heap_error),
+            None => Ok(Some(Value::Null)),
+        }
+    });
+    define!(jni, "Ljava/util/Locale;", "getDefault", "()Ljava/util/Locale;", |env, a| {
+        let _ = a;
+        env.heap.allocate_instance("Ljava/util/Locale;").map(|id| Some(Value::Object(id))).map_err(heap_error)
+    });
+}
+
 pub(crate) fn register_java_util(jni: &mut JniNativeRegistry) {
+    register_system_services(jni);
     register_floating_point(jni);
     register_arrays(jni);
     register_string_construction(jni);
@@ -406,6 +451,20 @@ mod tests {
             seen.push(heap.get_string(token.as_object().unwrap()).unwrap().to_owned());
         }
         assert_eq!(seen, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn system_services_resolve_known_names_and_return_null_for_unknown_ones() {
+        let (jni, mut heap) = (registry(), ManagedHeap::default());
+        let context = heap.allocate_instance("Landroid/app/Activity;").unwrap();
+        let ask = |heap: &mut ManagedHeap, name: &str| {
+            let name = heap.allocate_string(name).unwrap();
+            call(&jni, heap, "Landroid/content/Context;", "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[Value::Object(context), Value::Object(name)]).unwrap().unwrap()
+        };
+        let window = ask(&mut heap, "window").as_object().unwrap();
+        assert_eq!(heap.get(window).unwrap().class_descriptor(), "Landroid/view/WindowManager;");
+        assert_eq!(ask(&mut heap, "no_such_service"), Value::Null);
     }
 
     #[test]
