@@ -1109,6 +1109,7 @@ private struct APKDetailSheet: View {
     @State private var showingExecutionScreen = false
     @State private var didAutoLaunch = false
     @State private var isExecutionChromeHidden = false
+    @State private var executionChromeHeight: CGFloat = 0
     @State private var launchTask: Task<Void, Never>?
     @State private var frameScheduler: GuestFrameScheduler?
     @State private var guestFramebufferData: Data?
@@ -1551,7 +1552,7 @@ private struct APKDetailSheet: View {
                                 HStack(spacing: 5) {
                                     Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
                                     Text("Close").font(.system(size: 12, weight: .semibold))
-                                }.foregroundStyle(.white)
+                                }.foregroundStyle(.white).frame(minHeight: 40).contentShape(Rectangle())
                             }.buttonStyle(.plain)
                             Circle().fill(executionStatusColor).frame(width: 7, height: 7)
                             Text(executionStatusText).font(.system(size: 10, weight: .semibold))
@@ -1560,12 +1561,14 @@ private struct APKDetailSheet: View {
                             executionMetric("FPS", value: liveFPSLabel)
                             executionMetric("TOUCH MS", value: touchLatencyLabel)
                             Button { guestInputText = ""; showingGuestKeyboard = true; guestKeyboardFocused = true } label: {
-                                Image(systemName: "keyboard").font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
+                                Image(systemName: "keyboard").font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.85)).frame(width: 40, height: 40)
+                                    .contentShape(Rectangle())
                             }.buttonStyle(.plain).accessibilityLabel("Open guest text keyboard")
                             Button { withAnimation(.easeInOut(duration: 0.18)) { isExecutionChromeHidden = true } } label: {
-                                Image(systemName: "eye.slash").font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
+                                Image(systemName: "eye.slash").font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.85)).frame(width: 40, height: 40)
+                                    .contentShape(Rectangle())
                             }.buttonStyle(.plain).accessibilityLabel("Hide execution status bar")
                         }
                         HStack(spacing: 10) {
@@ -1582,8 +1585,15 @@ private struct APKDetailSheet: View {
                         .lineLimit(1).minimumScaleFactor(0.65)
                     }
                     .padding(.horizontal, 14)
-                    .padding(.top, viewport.safeAreaInsets.top + 8)
-                    .padding(.bottom, 8)
+                    // The GeometryReader ignores safe areas, so its own inset is 0 in
+                    // portrait and the bar sat under the notch/Dynamic Island. Read
+                    // the real inset from the window instead.
+                    .padding(.top, max(viewport.safeAreaInsets.top, Self.windowTopSafeInset()) + 6)
+                    .padding(.bottom, 6)
+                    .background(GeometryReader { bar in
+                        Color.clear.onAppear { executionChromeHeight = bar.size.height }
+                            .onChange(of: bar.size.height) { executionChromeHeight = $0 }
+                    })
                     .background {
                         Rectangle()
                             .fill(.ultraThinMaterial)
@@ -1591,6 +1601,7 @@ private struct APKDetailSheet: View {
                             .ignoresSafeArea(edges: .top)
                     }
                     .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(10)
                 }
             }
             .frame(width: viewport.size.width, height: viewport.size.height)
@@ -1627,6 +1638,13 @@ private struct APKDetailSheet: View {
         .sheet(isPresented: $showingIdentitySettings) {
             DeveloperIdentitySettingsView(accent: accent, background: canvas, panel: panel, muted: muted)
         }
+    }
+
+    private static func windowTopSafeInset() -> CGFloat {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first(where: { $0.isKeyWindow })?.safeAreaInsets.top ?? 0
     }
 
     private func closeExecutionSession() {
@@ -1854,6 +1872,8 @@ private struct APKDetailSheet: View {
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .local)
                         .onChanged { value in
+                            // Taps on the status bar belong to its buttons, never the guest.
+                            if !isExecutionChromeHidden, value.startLocation.y < executionChromeHeight { return }
                             guard let point = guestSurfacePoint(
                                 value.location,
                                 container: geometry.size,
@@ -1865,6 +1885,7 @@ private struct APKDetailSheet: View {
                             measureGuestTouchDispatch(action: action, point: point)
                         }
                         .onEnded { value in
+                            if !isExecutionChromeHidden, value.startLocation.y < executionChromeHeight { return }
                             if let point = guestSurfacePoint(
                                 value.location,
                                 container: geometry.size,
