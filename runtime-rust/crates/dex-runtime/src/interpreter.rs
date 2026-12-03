@@ -358,6 +358,22 @@ impl<'a> ArtVm<'a> {
         Ok(mirror)
     }
 
+    /// Finds the enum constant named `wanted`: a static field of `descriptor`
+    /// holding an instance of that class whose `name` field matches.
+    fn find_enum_constant(&self, descriptor: &str, wanted: &str) -> Option<u32> {
+        let shared = self.shared_static_fields.as_ref().map(|fields| fields.iter());
+        shared.into_iter().flatten().chain(self.static_fields.iter())
+            .filter(|((owner, _), _)| owner == descriptor)
+            .filter_map(|(_, value)| value.as_object().filter(|id| *id != 0))
+            .find(|id| {
+                // Constants with bodies are instances of an anonymous subclass.
+                self.heap.get_instance_field(*id, "name").ok()
+                        .and_then(|name| name.as_object())
+                        .and_then(|name| self.heap.get_string(name).ok())
+                        .is_some_and(|name| name == wanted)
+            })
+    }
+
     fn represented_class_descriptor(&self, mirror: u32) -> Result<String, String> {
         if self.heap.get(mirror)
             .map_err(|error| format!("Class mirror lookup failed: {:?}", error))?
@@ -1792,6 +1808,35 @@ impl<'a> ArtVm<'a> {
                         continue;
                     }
 
+                    // Enum.valueOf(Class, String): needs the enum's initialized static
+                    // state, so it lives here rather than in the JNI registry.
+                    if target_method.is_none()
+                        && target_class == "Ljava/lang/Enum;"
+                        && target_name == "valueOf"
+                        && target_proto == "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;"
+                    {
+                        let mirror = args.first().and_then(Value::as_object).filter(|id| *id != 0)
+                            .ok_or("java.lang.NullPointerException: Enum.valueOf class".to_owned())?;
+                        let name_id = args.get(1).and_then(Value::as_object).filter(|id| *id != 0)
+                            .ok_or("java.lang.NullPointerException: Name is null".to_owned())?;
+                        let descriptor = self.represented_class_descriptor(mirror)?;
+                        let wanted = self.heap.get_string(name_id)
+                            .map_err(|error| format!("Enum.valueOf name lookup failed: {:?}", error))?.to_owned();
+                        steps += self.ensure_class_initialized(&descriptor, step_limit.saturating_sub(steps), call_depth);
+                        let constant = self.find_enum_constant(&descriptor, &wanted);
+                        match constant {
+                            Some(id) => {
+                                pending_result = Some(Value::Object(id));
+                                pc += 3;
+                                continue;
+                            }
+                            None => return Err(format!(
+                                "java.lang.IllegalArgumentException: No enum constant {}.{}",
+                                descriptor.trim_start_matches('L').trim_end_matches(';').replace('/', "."), wanted
+                            )),
+                        }
+                    }
+
                     // Framework and native references are dispatched by their complete
                     // DEX signature, only when no app-defined MethodCode exists.
                     let native_handler = if target_method.is_some() {
@@ -3174,6 +3219,24 @@ impl<'a> ArtVm<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn enum_constants_are_found_by_name_through_static_state() {
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let methods = HashMap::new();
+        let red = heap.allocate_instance("Ltest/Color;").unwrap();
+        let name = heap.allocate_string("RED").unwrap();
+        heap.set_instance_field(red, "name", Value::Object(name)).unwrap();
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        vm.static_fields.insert(("Ltest/Color;".into(), "RED".into()), Value::Object(red));
+        vm.static_fields.insert(("Ltest/Other;".into(), "RED".into()), Value::Object(red));
+        assert_eq!(vm.find_enum_constant("Ltest/Color;", "RED"), Some(red));
+        assert_eq!(vm.find_enum_constant("Ltest/Color;", "BLUE"), None);
+        assert_eq!(vm.find_enum_constant("Ltest/Missing;", "RED"), None);
+    }
+
     #[test]
     fn object_constructor_intrinsic_accepts_non_null_receiver() {
         let mut heap = ManagedHeap::default();
