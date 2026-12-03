@@ -102,6 +102,8 @@ pub struct AndroidRuntime {
     pub initial_render_summary_recorded: bool,
     /// Last laid-out managed View bounds, in guest-surface pixels, used for hit testing.
     pub rendered_view_bounds: Vec<(u32, RectF)>,
+    /// When the guest surface was last redrawn; idle frames reuse it.
+    last_surface_render: Option<std::time::Instant>,
     /// Views that have received their initial WindowInsets callback.
     pub window_insets_dispatched: HashSet<u32>,
     /// View retained for the complete Android touch sequence, including swipes outside its bounds.
@@ -985,6 +987,7 @@ impl AndroidRuntime {
             teardown_lifecycle_dispatched: false,
             initial_render_summary_recorded: false,
             rendered_view_bounds: Vec::new(),
+            last_surface_render: None,
             window_insets_dispatched: HashSet::new(),
             active_touch_view: None,
             pressed_view: None,
@@ -2274,6 +2277,12 @@ impl AndroidRuntime {
             text_color_matches_background: usize,
         }
 
+        // Clear pending invalidate() flags before drawing: this frame satisfies
+        // them, while an invalidate() issued by onDraw itself (an animation asking
+        // for its next frame) is set afterwards and survives to the next pump.
+        for (view_id, _) in &self.rendered_view_bounds {
+            let _ = self.heap.set_instance_field(*view_id, "mNeedsDraw", Value::Int(0));
+        }
         self.surface.clear(0xff000000);
         let width = self.surface.width as f32;
         let height = self.surface.height as f32;
@@ -2472,6 +2481,7 @@ impl AndroidRuntime {
         )?;
         drop(canvas);
         self.rendered_view_bounds = rendered_view_bounds;
+        self.last_surface_render = Some(std::time::Instant::now());
         let insets_dispatched = self.dispatch_window_insets()?;
         self.render_guest_custom_view_drawing()?;
         // Insets listeners may call setPadding(). Re-run layout once after the
@@ -2722,9 +2732,29 @@ impl AndroidRuntime {
             }
             self.heap.set_instance_field(canvas_id, "mStrideCommandCount", Value::Int(0))
                 .map_err(|error| format!("Offscreen Canvas queue reset failed: {:?}", error))?;
+            // Evidence for text-in-bitmap problems (e.g. 2048 tile numbers): list the
+            // text commands that were replayed into this bitmap.
+            let mut text_samples = Vec::new();
+            for index in 0..commands.min(64) {
+                let field = |suffix: &str| self.heap
+                    .get_instance_field(canvas_id, &format!("mStrideCommand{index}{suffix}")).ok();
+                if field("Type").map(|value| value.as_int()) != Some(3) { continue; }
+                let text = field("Arg0").and_then(|value| value.as_object())
+                    .and_then(|id| self.heap.get_string(id).ok().map(str::to_owned));
+                text_samples.push(format!(
+                    "{:?}@({:.0},{:.0}) size={:.1} color=#{:08X} align={}",
+                    text.as_deref().unwrap_or("<null>"),
+                    field("Arg1").map_or(0.0, |v| v.as_float()), field("Arg2").map_or(0.0, |v| v.as_float()),
+                    field("Arg4").map_or(0.0, |v| v.as_float()),
+                    field("Arg3").map_or(0, |v| v.as_int() as u32),
+                    field("Arg5").map_or(0, |v| v.as_int()),
+                ));
+            }
+            let text_note = if text_samples.is_empty() { String::new() }
+                else { format!(" text_commands={} samples={}", text_samples.len(), text_samples.join(" | ")) };
             self.diagnostics.record(
                 DiagnosticSeverity::Info, "Graphics", "OFFSCREEN_BITMAP_CANVAS_FLUSHED",
-                Some(&format!("bitmap={}x{} commands={}", width, height, commands)),
+                Some(&format!("bitmap={}x{} commands={}{}", width, height, commands, text_note)),
             );
         }
         Ok(())
@@ -3537,8 +3567,20 @@ impl AndroidRuntime {
         // without touch input. Advance guest animation/game-loop callbacks before
         // redrawing so custom Views such as 2048's MainView can update continuously.
         let runnable_callbacks_executed = self.dispatch_pending_runnables(step_budget)?;
-        let guest_frame_ticked = self.tick_guest_custom_views(step_budget)?;
-        if had_events || guest_frame_ticked || runnable_callbacks_executed {
+        // Redrawing the whole guest surface costs ~25 ms at full resolution, so an
+        // idle frame must not pay it. Views flag themselves through invalidate()/
+        // setText()/...; a slow safety refresh (5 Hz) covers state changes that
+        // never flag a View.
+        let invalidated = self.rendered_view_bounds.iter().any(|(view_id, _)| {
+            self.heap.get_instance_field(*view_id, "mNeedsDraw")
+                .map(|value| value.as_int() != 0).unwrap_or(false)
+        });
+        let refresh_due = self.last_surface_render
+            .map_or(true, |at| at.elapsed() >= std::time::Duration::from_millis(200));
+        let guest_frame_ticked = if had_events || runnable_callbacks_executed || invalidated || refresh_due {
+            self.tick_guest_custom_views(step_budget)?
+        } else { false };
+        if had_events || guest_frame_ticked || runnable_callbacks_executed || invalidated || refresh_due {
             self.render_active_activity_surface()
                 .map_err(|error| format!("Guest redraw after input/frame failed: {error}"))?;
             if let Some(enqueued_at) = first_event_enqueued_at {
