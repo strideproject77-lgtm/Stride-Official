@@ -35,11 +35,13 @@ enum AndroidAppLabelResolver {
         private static func parseLabel(in data: Data) -> Value? {
             if let text = String(data: data, encoding: .utf8),
                text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
-                let delegate = TextManifestDelegate()
-                let parser = XMLParser(data: data)
-                parser.delegate = delegate
-                guard parser.parse(), let label = delegate.label else { return nil }
-                return .string(label)
+                let pattern = #"<application\\b[^>]*\\b(?:android:)?label\\s*=\\s*(['"])(.*?)\\1"#
+                guard let expression = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else { return nil }
+                let range = NSRange(text.startIndex..<text.endIndex, in: text)
+                guard let match = expression.firstMatch(in: text, range: range),
+                      match.numberOfRanges > 2,
+                      let labelRange = Range(match.range(at: 2), in: text) else { return nil }
+                return .string(String(text[labelRange]))
             }
 
             guard AndroidAppLabelResolver.u16(data, 0) == 0x0003,
@@ -87,16 +89,6 @@ enum AndroidAppLabelResolver {
                 cursor += chunkSize
             }
             return nil
-        }
-    }
-
-    private final class TextManifestDelegate: NSObject, XMLParserDelegate {
-        var label: String?
-        func parser(_ parser: XMLParser, didStartElement elementName: String,
-                    namespaceURI: String?, qualifiedName qName: String?,
-                    attributes attributeDict: [String: String] = [:]) {
-            guard elementName == "application" else { return }
-            label = attributeDict["android:label"] ?? attributeDict["label"]
         }
     }
 
