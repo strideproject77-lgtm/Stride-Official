@@ -2273,54 +2273,6 @@ impl JniNativeRegistry {
         self.register("Landroid/util/Log;", "w", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I", log_fn);
         self.register("Landroid/util/Log;", "v", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I", log_fn);
 
-        // java.lang.StringBuilder bridges used by ordinary DEX-generated input handlers.
-        // Keep builder contents on the guest object so constructor/append/toString calls
-        // participate in the same managed heap as the app's other objects.
-        self.register("Ljava/lang/StringBuilder;", "<init>", "()V", |env, args| {
-            let receiver = args.first().and_then(|value| value.as_object())
-                .ok_or("StringBuilder constructor receiver is null")?;
-            let empty = env.new_string_utf("")?;
-            env.set_object_field(receiver, "mStrideBuilderValue", Value::Object(empty))?;
-            Ok(None)
-        });
-        self.register("Ljava/lang/StringBuilder;", "<init>", "(Ljava/lang/String;)V", |env, args| {
-            let receiver = args.first().and_then(|value| value.as_object())
-                .ok_or("StringBuilder constructor receiver is null")?;
-            let initial = args.get(1).and_then(|value| value.as_object())
-                .map(|id| env.get_string_utf(id).map(str::to_owned))
-                .transpose()?.unwrap_or_default();
-            let value = env.new_string_utf(&initial)?;
-            env.set_object_field(receiver, "mStrideBuilderValue", Value::Object(value))?;
-            Ok(None)
-        });
-        self.register("Ljava/lang/StringBuilder;", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", |env, args| {
-            let receiver = args.first().and_then(|value| value.as_object())
-                .ok_or("StringBuilder.append receiver is null")?;
-            let current = env.get_object_field(receiver, "mStrideBuilderValue")
-                .ok().and_then(|value| value.as_object())
-                .and_then(|id| env.get_string_utf(id).ok()).unwrap_or("").to_owned();
-            let suffix = args.get(1).and_then(|value| value.as_object())
-                .map(|id| env.get_string_utf(id).map(str::to_owned))
-                .transpose()?.unwrap_or_else(|| "null".to_owned());
-            let updated = env.new_string_utf(&format!("{current}{suffix}"))?;
-            env.set_object_field(receiver, "mStrideBuilderValue", Value::Object(updated))?;
-            Ok(Some(Value::Object(receiver)))
-        });
-        self.register("Ljava/lang/StringBuilder;", "append", "(I)Ljava/lang/StringBuilder;", |env, args| {
-            let receiver = args.first().and_then(|value| value.as_object())
-                .ok_or("StringBuilder.append receiver is null")?;
-            let current = env.get_object_field(receiver, "mStrideBuilderValue")
-                .ok().and_then(|value| value.as_object())
-                .and_then(|id| env.get_string_utf(id).ok()).unwrap_or("").to_owned();
-            let suffix = match args.get(1) {
-                Some(Value::Int(value)) => value.to_string(),
-                _ => return Err("StringBuilder.append(int) requires an integer argument".to_owned()),
-            };
-            let updated = env.new_string_utf(&format!("{current}{suffix}"))?;
-            env.set_object_field(receiver, "mStrideBuilderValue", Value::Object(updated))?;
-            Ok(Some(Value::Object(receiver)))
-        });
-
         // java.util.Random's specified 48-bit linear-congruential generator.
         self.register("Ljava/util/Random;", "<init>", "()V", |env, args| {
             let receiver = args.first().and_then(|value| value.as_object())
@@ -2381,15 +2333,6 @@ impl JniNativeRegistry {
             env.set_object_field(receiver, "__stride_random_seed", Value::Long(seed as i64))?;
             Ok(Some(Value::Int(result)))
         });
-        self.register("Ljava/lang/StringBuilder;", "toString", "()Ljava/lang/String;", |env, args| {
-            let receiver = args.first().and_then(|value| value.as_object())
-                .ok_or("StringBuilder.toString receiver is null")?;
-            let value = env.get_object_field(receiver, "mStrideBuilderValue")
-                .ok().and_then(|value| value.as_object())
-                .and_then(|id| env.get_string_utf(id).ok()).unwrap_or("").to_owned();
-            Ok(Some(Value::Object(env.new_string_utf(&value)?)))
-        });
-
         // Boxing and formatting are required by the calculator's equals/result path.
         self.register("Ljava/lang/Double;", "valueOf", "(D)Ljava/lang/Double;", |env, args| {
             let value = args.first().map(Value::as_double).unwrap_or(0.0);

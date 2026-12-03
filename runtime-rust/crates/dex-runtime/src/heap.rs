@@ -23,7 +23,64 @@ pub struct InstanceObject {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArrayObject {
     pub element_descriptor: String,
-    pub elements: Vec<Value>,
+    pub elements: ArrayElements,
+}
+
+/// Array storage. Integral primitive arrays (`[Z [B [C [S [I`) are stored as
+/// packed `i32`, 4 bytes per element instead of a 16-byte `Value`, because a
+/// full-screen software `Bitmap` is a multi-million element `int[]`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArrayElements {
+    Values(Vec<Value>),
+    Ints(Vec<i32>),
+}
+
+impl ArrayElements {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Values(values) => values.len(),
+            Self::Ints(ints) => ints.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, index: usize) -> Option<Value> {
+        match self {
+            Self::Values(values) => values.get(index).copied(),
+            Self::Ints(ints) => ints.get(index).map(|value| Value::Int(*value)),
+        }
+    }
+
+    /// Stores a value; integral arrays keep only its integer payload.
+    pub fn set(&mut self, index: usize, value: Value) {
+        match self {
+            Self::Values(values) => values[index] = value,
+            Self::Ints(ints) => ints[index] = value.as_int(),
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Value> + '_ {
+        (0..self.len()).filter_map(|index| self.get(index))
+    }
+
+    /// Mutable packed pixels/bytes, when this is an integral primitive array.
+    pub fn as_ints_mut(&mut self) -> Option<&mut [i32]> {
+        match self {
+            Self::Ints(ints) => Some(ints),
+            Self::Values(_) => None,
+        }
+    }
+
+    pub fn bytes_per_element(descriptor: &str) -> usize {
+        if Self::is_packed(descriptor) { 4 } else { 16 }
+    }
+
+    pub fn is_packed(descriptor: &str) -> bool {
+        matches!(descriptor, "[Z" | "[B" | "[C" | "[S" | "[I")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,7 +110,7 @@ impl HeapObject {
                 32 + inst.fields.len() * (24 + 16)
             }
             HeapObject::Array(arr) => {
-                32 + arr.elements.len() * 16
+                32 + arr.elements.len() * ArrayElements::bytes_per_element(&arr.element_descriptor)
             }
             HeapObject::String(str_obj) => {
                 32 + str_obj.content.len()
@@ -274,7 +331,7 @@ impl ManagedHeap {
         // Reject oversized arrays before allocating their backing Vec. Building
         // the Vec first could exhaust the host process even though the managed
         // heap has a strict memory limit.
-        let requested = ulen.checked_mul(16).and_then(|bytes| bytes.checked_add(32))
+        let requested = ulen.checked_mul(ArrayElements::bytes_per_element(element_descriptor)).and_then(|bytes| bytes.checked_add(32))
             .ok_or(HeapError::OutOfMemory { requested: usize::MAX, available: self.max_heap_bytes.saturating_sub(self.allocated_bytes) })?;
         let available = self.max_heap_bytes.saturating_sub(self.allocated_bytes);
         if requested > available {
@@ -291,7 +348,11 @@ impl ManagedHeap {
             "[D" => Value::Double(0.0),
             _ => Value::Null,
         };
-        let elements = vec![default_val; ulen];
+        let elements = if ArrayElements::is_packed(element_descriptor) {
+            ArrayElements::Ints(vec![0; ulen])
+        } else {
+            ArrayElements::Values(vec![default_val; ulen])
+        };
         let obj = HeapObject::Array(ArrayObject {
             element_descriptor: element_descriptor.to_owned(),
             elements,
@@ -323,7 +384,7 @@ impl ManagedHeap {
                         length: arr.elements.len(),
                     });
                 }
-                Ok(arr.elements[index as usize])
+                Ok(arr.elements.get(index as usize).expect("array bounds checked above"))
             }
             _ => Err(HeapError::TypeMismatch {
                 expected: "ArrayObject".into(),
@@ -351,7 +412,7 @@ impl ManagedHeap {
             }
         }
         let HeapObject::Array(arr) = self.get_mut(array_id)? else { unreachable!("array type checked above") };
-        arr.elements[index as usize] = value;
+        arr.elements.set(index as usize, value);
         Ok(())
     }
 
@@ -366,6 +427,21 @@ impl ManagedHeap {
         let id = self.next_handle()?;
         self.objects.insert(id, obj);
         Ok(id)
+    }
+
+    /// Replaces the text of a string that is still being constructed
+    /// (`new String(...)` allocates an empty string and `<init>` fills it in).
+    pub fn set_string_content(&mut self, string_id: u32, content: &str) -> Result<(), HeapError> {
+        match self.get_mut(string_id)? {
+            HeapObject::String(string) => {
+                string.content = content.to_owned();
+                Ok(())
+            }
+            other => Err(HeapError::TypeMismatch {
+                expected: "StringObject".into(),
+                actual: other.class_descriptor().into(),
+            }),
+        }
     }
 
     pub fn get_string(&self, string_id: u32) -> Result<&str, HeapError> {
@@ -505,8 +581,10 @@ impl ManagedHeap {
                     }
                 }
                 HeapObject::Array(array) => {
-                    for value in array.elements.iter_mut() {
-                        clear_stale_edge(value);
+                    if let ArrayElements::Values(values) = &mut array.elements {
+                        for value in values.iter_mut() {
+                            clear_stale_edge(value);
+                        }
                     }
                 }
                 HeapObject::String(_) => {}
@@ -535,7 +613,7 @@ impl ManagedHeap {
                         }
                     }
                     HeapObject::Array(arr) => {
-                        for val in &arr.elements {
+                        for val in arr.elements.iter() {
                             if let Some(child_id) = val.as_object() {
                                 if child_id != 0 && self.objects.contains_key(&child_id) && marked.insert(child_id) {
                                     queue.push(child_id);
@@ -694,7 +772,7 @@ mod tests {
             instance.fields.insert("stale".into(), Value::Object(999));
         }
         if let HeapObject::Array(array) = heap.get_mut(links).unwrap() {
-            array.elements[2] = Value::Object(1000);
+            array.elements.set(2, Value::Object(1000));
         }
 
         let report = heap.collect_garbage(&[owner]);
@@ -763,6 +841,24 @@ mod tests {
         assert_eq!(heap.get_array_element(dst, 2).unwrap(), Value::Int(4));
         assert_eq!(heap.get_array_element(dst, 3).unwrap(), Value::Int(0));
     }
+    #[test]
+    fn packed_int_arrays_cost_four_bytes_per_element_and_round_trip() {
+        let mut heap = ManagedHeap::default();
+        // The 2048 log: a 21,752,928-byte request used to fail with 5,788,744 bytes free.
+        let pixels = 1_359_558;
+        let array = heap.allocate_array("[I", pixels).unwrap();
+        assert!(heap.allocated_bytes() < pixels as usize * 5, "int[] must not cost 16 bytes per pixel");
+        heap.set_array_element(array, 7, Value::Int(0xff102030u32 as i32)).unwrap();
+        assert_eq!(heap.get_array_element(array, 7).unwrap(), Value::Int(0xff102030u32 as i32));
+        assert_eq!(heap.get_array_element(array, 8).unwrap(), Value::Int(0));
+        assert!(heap.get_array_element(array, pixels).is_err());
+        // Object arrays keep full-width slots so references stay traceable.
+        let refs = heap.allocate_array("[Ljava/lang/Object;", 4).unwrap();
+        let text = heap.allocate_string("x").unwrap();
+        heap.set_array_element(refs, 1, Value::Object(text)).unwrap();
+        assert_eq!(heap.get_array_element(refs, 1).unwrap(), Value::Object(text));
+    }
+
     #[test]
     fn garbage_collection_prunes_stale_interned_string_entries() {
         let mut heap = ManagedHeap::new(4096);

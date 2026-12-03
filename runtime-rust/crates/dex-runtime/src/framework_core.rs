@@ -12,6 +12,36 @@ static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 /// The superclass of a framework class that is not part of any application DEX.
 /// Used to resolve inherited framework methods such as `Activity.getString`.
+/// Primitive descriptor behind `Integer.TYPE`, `Void.TYPE` and the other wrapper `TYPE` fields.
+pub(crate) fn primitive_type_descriptor(class: &str, field: &str) -> Option<&'static str> {
+    if field != "TYPE" {
+        return None;
+    }
+    Some(match class {
+        "Ljava/lang/Integer;" => "I",
+        "Ljava/lang/Long;" => "J",
+        "Ljava/lang/Short;" => "S",
+        "Ljava/lang/Byte;" => "B",
+        "Ljava/lang/Character;" => "C",
+        "Ljava/lang/Boolean;" => "Z",
+        "Ljava/lang/Float;" => "F",
+        "Ljava/lang/Double;" => "D",
+        "Ljava/lang/Void;" => "V",
+        _ => return None,
+    })
+}
+
+/// The Android API level this runtime presents to guest code.
+pub(crate) const REPORTED_SDK_INT: i32 = 34;
+
+/// Read-only static fields of framework classes that are not compile-time constants.
+pub(crate) fn framework_static(class: &str, field: &str) -> Option<Value> {
+    match (class, field) {
+        ("Landroid/os/Build$VERSION;", "SDK_INT") => Some(Value::Int(REPORTED_SDK_INT)),
+        _ => None,
+    }
+}
+
 pub(crate) fn framework_superclass(class: &str) -> Option<&'static str> {
     Some(match class {
         "Ljava/lang/Exception;" | "Ljava/lang/Error;" => "Ljava/lang/Throwable;",
@@ -413,6 +443,7 @@ pub(crate) fn register_framework_core(jni: &mut JniNativeRegistry) {
     register_system(jni);
     register_thread_local(jni);
     register_throwable(jni);
+    crate::java_lang::register_java_lang(jni);
     register_context_services(jni);
     let string = "Ljava/lang/String;";
     jni.register(string, "format", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;", |env, args| {
@@ -451,6 +482,20 @@ mod tests {
         let handler = jni.find(class, name, prototype)
             .unwrap_or_else(|| panic!("{class}.{name}{prototype} is not registered")).clone();
         handler(&mut JniEnv::new(heap), args)
+    }
+
+    #[test]
+    fn wrapper_type_fields_name_primitive_classes() {
+        assert_eq!(primitive_type_descriptor("Ljava/lang/Integer;", "TYPE"), Some("I"));
+        assert_eq!(primitive_type_descriptor("Ljava/lang/Void;", "TYPE"), Some("V"));
+        assert_eq!(primitive_type_descriptor("Ljava/lang/Integer;", "MAX_VALUE"), None);
+        assert_eq!(primitive_type_descriptor("Lcom/app/Thing;", "TYPE"), None);
+    }
+
+    #[test]
+    fn build_version_reports_the_runtime_api_level() {
+        assert_eq!(framework_static("Landroid/os/Build$VERSION;", "SDK_INT"), Some(Value::Int(34)));
+        assert_eq!(framework_static("Landroid/os/Build$VERSION;", "NOPE"), None);
     }
 
     #[test]

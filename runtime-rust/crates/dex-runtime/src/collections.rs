@@ -174,6 +174,19 @@ fn elements(heap: &ManagedHeap, hierarchy: &ClassHierarchy, source: Value) -> Re
     Err(format!("Unsupported source collection {class}"))
 }
 
+/// `new ArrayList(int)`: capacity is only a hint, so the list starts empty.
+fn init_array_list(heap: &mut ManagedHeap, args: &[Value]) -> Result<bool, String> {
+    let Some(list) = args.first().and_then(Value::as_object).filter(|id| *id != 0) else { return Ok(false) };
+    if heap.get(list).map_err(heap_error)?.class_descriptor() != "Ljava/util/ArrayList;" {
+        return Ok(false);
+    }
+    if args.get(1).map(Value::as_int).unwrap_or(0) < 0 {
+        return Err("java.lang.IllegalArgumentException: Illegal Capacity".into());
+    }
+    heap.set_instance_field(list, "__stride_arraylist_size", Value::Int(0)).map_err(heap_error)?;
+    Ok(true)
+}
+
 /// Executes a collection method. `Ok(None)` means the call is not handled here.
 /// The inner option is the method's return value.
 pub(crate) fn invoke(
@@ -199,6 +212,12 @@ pub(crate) fn invoke(
     if !declared.starts_with("Ljava/") {
         return Ok(None);
     }
+    if declared == "Ljava/util/ArrayList;" && name == "<init>" && prototype == "(I)V" {
+        return Ok(init_array_list(heap, args)?.then_some(None));
+    }
+    if declared == "Ljava/util/ArrayList;" && matches!((name, prototype), ("ensureCapacity", "(I)V") | ("trimToSize", "()V")) {
+        return Ok(Some(None)); // capacity is only a hint on the managed list
+    }
     let Some(receiver) = args.first().and_then(Value::as_object).filter(|id| *id != 0) else { return Ok(None) };
     let Ok(object) = heap.get(receiver) else { return Ok(None) };
     let Some(kind) = kind_of(hierarchy, object.class_descriptor()) else { return Ok(None) };
@@ -212,7 +231,7 @@ pub(crate) fn invoke(
             heap.set_instance_field(receiver, SIZE, Value::Int(0)).map_err(heap_error)?;
             None
         }
-        (Kind::Set, "<init>", "()V") => {
+        (_, "<init>", "()V") => {
             heap.set_instance_field(receiver, SIZE, Value::Int(0)).map_err(heap_error)?;
             None
         }
@@ -220,6 +239,15 @@ pub(crate) fn invoke(
             heap.set_instance_field(receiver, SIZE, Value::Int(0)).map_err(heap_error)?;
             for item in elements(heap, hierarchy, argument(1)?)? {
                 put(heap, receiver, item, item)?;
+            }
+            None
+        }
+        (Kind::Map, "<init>", "(Ljava/util/Map;)V") => {
+            heap.set_instance_field(receiver, SIZE, Value::Int(0)).map_err(heap_error)?;
+            let source = argument(1)?.as_object().filter(|id| *id != 0)
+                .ok_or("java.lang.NullPointerException: map")?;
+            for (key, value) in entries(heap, source)? {
+                put(heap, receiver, key, value)?;
             }
             None
         }

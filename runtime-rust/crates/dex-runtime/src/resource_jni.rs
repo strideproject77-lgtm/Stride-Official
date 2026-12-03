@@ -305,6 +305,7 @@ fn register_compat_lookups(jni: &mut JniNativeRegistry, catalog: SharedResourceC
 pub(crate) fn register_resource_methods(jni: &mut JniNativeRegistry, catalog: SharedResourceCatalog) {
     register_value_methods(jni, catalog.clone());
     register_display_methods(jni, catalog.clone());
+    crate::display_jni::register_display(jni, catalog.clone());
     register_compat_lookups(jni, catalog.clone());
     register(jni, catalog);
 }

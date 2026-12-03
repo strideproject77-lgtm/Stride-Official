@@ -77,6 +77,7 @@ pub struct AndroidRuntime {
     pub shared_preferences_editors: crate::shared_prefs::EditorStore,
     /// Package-private directory backing guest SharedPreferences.
     pub shared_preferences_dir: crate::shared_prefs::PreferenceDir,
+    pub storage_root: crate::sandbox_fs::StorageRoot,
     /// Shared parsed resource catalog visible to guest Resources JNI calls.
     pub shared_resource_catalog: crate::resource_jni::SharedResourceCatalog,
     shared_assets: crate::resource_api::SharedAssets,
@@ -795,9 +796,30 @@ impl AndroidRuntime {
         Ok(handled)
     }
 
+    /// Attaches the Intent a home-screen launch delivers: `ACTION_MAIN` with
+    /// `CATEGORY_LAUNCHER`, targeted at this package's launcher Activity.
+    fn attach_launcher_intent(&mut self, activity: u32, descriptor: &str) -> Result<(), String> {
+        let class_name = descriptor.trim_start_matches('L').trim_end_matches(';').replace('/', ".");
+        let intent = self.heap.allocate_instance("Landroid/content/Intent;")
+            .map_err(|error| format!("Intent allocation failed: {error:?}"))?;
+        let mut set_text = |heap: &mut crate::heap::ManagedHeap, field: &str, value: &str| -> Result<(), String> {
+            let text = heap.allocate_string(value).map_err(|error| format!("{field} allocation failed: {error:?}"))?;
+            heap.set_instance_field(intent, field, Value::Object(text)).map_err(|error| format!("{field} store failed: {error:?}"))
+        };
+        set_text(&mut self.heap, "mAction", Intent::ACTION_MAIN)?;
+        set_text(&mut self.heap, "mPackage", &self.environment.package_name.clone())?;
+        set_text(&mut self.heap, "mClass", &class_name)?;
+        self.heap.set_instance_field(intent, "mFlags", Value::Int(0x1000_0000)) // FLAG_ACTIVITY_NEW_TASK
+            .map_err(|error| format!("flags store failed: {error:?}"))?;
+        self.heap.set_instance_field(activity, "mIntent", Value::Object(intent))
+            .map_err(|error| format!("mIntent store failed: {error:?}"))
+    }
+
     /// Configure this package's private app data directory and restore saved preferences.
     /// Must be called before guest Activity launch.
     pub fn set_storage_dir(&mut self, dir: &str) -> Result<usize, String> {
+        *self.storage_root.lock().map_err(|_| "storage root lock poisoned".to_owned())? =
+            Some(std::path::PathBuf::from(dir));
         let directory = std::path::PathBuf::from(dir).join("shared_prefs");
         std::fs::create_dir_all(&directory)
             .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
@@ -913,6 +935,7 @@ impl AndroidRuntime {
         let shared_preferences_store = Arc::new(Mutex::new(HashMap::new()));
         let shared_preferences_editors: crate::shared_prefs::EditorStore = Arc::new(Mutex::new(HashMap::new()));
         let shared_preferences_dir: crate::shared_prefs::PreferenceDir = Arc::new(Mutex::new(None));
+        let storage_root: crate::sandbox_fs::StorageRoot = Arc::new(Mutex::new(None));
         let shared_resource_catalog = Arc::new(Mutex::new(ResourceCatalog::default()));
         if let Ok(mut catalog) = shared_resource_catalog.lock() {
             catalog.set_display(crate::resources::DisplayInfo::from(&DisplayMetrics::default()));
@@ -933,6 +956,7 @@ impl AndroidRuntime {
         let mut cocos2dx_bridge = Cocos2dxEngineBridge::new();
         cocos2dx_bridge.register_jni_bridges(&mut jni);
         crate::shared_prefs::register_persistence(&mut jni, shared_preferences_store.clone(), shared_preferences_editors.clone(), shared_preferences_dir.clone());
+        crate::sandbox_fs::register_sandbox_fs(&mut jni, storage_root.clone());
 
         Self {
             class_loader: AppClassLoader::new(),
@@ -943,6 +967,7 @@ impl AndroidRuntime {
             shared_preferences_store,
             shared_preferences_editors,
             shared_preferences_dir,
+            storage_root,
             shared_resource_catalog,
             shared_assets,
             jni,
@@ -1722,6 +1747,13 @@ impl AndroidRuntime {
 
         self.active_activity_obj = Some(activity_obj);
         self.active_activity_class = Some(activity_descriptor.clone());
+        if let Err(error) = self.attach_launcher_intent(activity_obj, &activity_descriptor) {
+            self.diagnostics.record_detailed(
+                DiagnosticSeverity::Warning, "Lifecycle", "LAUNCH_INTENT_ATTACH_FAILED",
+                "The launcher MAIN Intent could not be attached to the Activity",
+                Some(&error), Some("Activity.getIntent() will fail for this launch"),
+            );
+        }
 
         // Android constructs an Activity before dispatching onCreate. Java field
         // initializers live in <init>, so skipping this callback leaves app state null.
@@ -2683,8 +2715,10 @@ impl AndroidRuntime {
                 crate::heap::HeapObject::Array(array) if array.elements.len() == pixel_count => array,
                 _ => return Err("Offscreen Bitmap pixel array changed shape during flush".into()),
             };
-            for (slot, pixel) in array.elements.iter_mut().zip(surface.pixels.into_iter()) {
-                *slot = Value::Int(pixel as i32);
+            let slots = array.elements.as_ints_mut()
+                .ok_or("Offscreen Bitmap pixel array is not a packed int[]")?;
+            for (slot, pixel) in slots.iter_mut().zip(surface.pixels.into_iter()) {
+                *slot = pixel as i32;
             }
             self.heap.set_instance_field(canvas_id, "mStrideCommandCount", Value::Int(0))
                 .map_err(|error| format!("Offscreen Canvas queue reset failed: {:?}", error))?;

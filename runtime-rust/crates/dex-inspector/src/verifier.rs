@@ -325,10 +325,9 @@ pub fn verify_method(
             0x28..=0x2a => {
                 let target = branch_target(code_units, instruction)?
                     .ok_or(VerifyError::InvalidBranch { pc, target: usize::MAX })?;
+                // goto, goto/16 and goto/32 are all unconditional: control never
+                // falls through to the next code unit (often a switch payload).
                 successors.push(target);
-                if opcode != 0x28 {
-                    successors.push(next);
-                }
             }
             0x32..=0x3d => {
                 let target = branch_target(code_units, instruction)?
@@ -370,6 +369,19 @@ mod tests {
     use super::*;
 
     fn words(values: &[u16]) -> Vec<u16> { values.to_vec() }
+
+    #[test]
+    fn goto_16_and_goto_32_do_not_fall_through_into_payload_or_end_of_method() {
+        // goto/16 +3 ; (skipped) packed-switch payload ; return-void
+        let code = words(&[0x0029, 0x0006, 0x0100, 0x0000, 0, 0, 0x000e]);
+        assert!(verify_method(&code, 1, 0, 0x0008, "()V", &[]).is_ok(), "goto/16 before a payload");
+        // goto/32 over a spare unit, then return-void
+        let code = words(&[0x002a, 0x0003, 0x0000, 0x0000, 0x000e]);
+        assert!(verify_method(&code, 1, 0, 0x0008, "()V", &[]).is_ok(), "goto/32 before dead code");
+        // A conditional branch still falls through, so it must not end the method.
+        let code = words(&[0x0038, 0x0002]);
+        assert!(matches!(verify_method(&code, 1, 0, 0x0008, "()V", &[]), Err(_)));
+    }
 
     #[test]
     fn accepts_simple_void_method() {

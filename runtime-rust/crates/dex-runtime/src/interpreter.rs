@@ -331,6 +331,7 @@ impl<'a> ArtVm<'a> {
         self.shared_static_fields.as_ref()
             .and_then(|fields| fields.get(key).copied())
             .or_else(|| self.static_fields.get(key).copied())
+            .or_else(|| crate::framework_core::framework_static(&key.0, &key.1))
             .unwrap_or(Value::Int(0))
     }
 
@@ -959,7 +960,12 @@ impl<'a> ArtVm<'a> {
                 0x22 => { // new-instance vAA, type@BBBB
                     let type_idx = code_units[pc + 1] as usize;
                     let descriptor = self.resolve_type_descriptor(type_idx, "Ljava/lang/Object;");
-                    let id = self.heap.allocate_instance(&descriptor).map_err(|e| format!("{:?}", e))?;
+                    // Strings are heap string objects: `<init>` fills this one in.
+                    let id = if descriptor == "Ljava/lang/String;" {
+                        self.heap.allocate_string("")
+                    } else {
+                        self.heap.allocate_instance(&descriptor)
+                    }.map_err(|e| format!("{:?}", e))?;
                     rf.write_object(a8, id).map_err(|e| format!("Invalid reg {}", e))?;
                     pc += 2;
                 }
@@ -1344,7 +1350,11 @@ impl<'a> ArtVm<'a> {
                     let field_name = field.map(|reference| reference.name.clone()).unwrap_or_else(|| format!("sfield_{}", field_idx));
                     let field_owner = field.map(|reference| reference.class_descriptor.clone()).unwrap_or_else(|| method_class.to_owned());
                     let key = (field_owner, field_name);
-                    let val = self.read_static_field(&key);
+                    // `Integer.TYPE` and friends are the primitive Class mirrors.
+                    let val = match crate::framework_core::primitive_type_descriptor(&key.0, &key.1) {
+                        Some(primitive) => Value::Object(self.get_or_create_class_mirror(primitive)?),
+                        None => self.read_static_field(&key),
+                    };
                     if op == 0x61 {
                         rf.write_long(a8, val.as_long()).map_err(|e| format!("Invalid reg {}", e))?;
                     } else if op == 0x62 {
@@ -1975,7 +1985,11 @@ impl<'a> ArtVm<'a> {
                         let actual_descriptor = self.heap.get(receiver)
                             .map_err(|error| format!("Array.clone receiver lookup failed at PC {}: {:?}", pc, error))?
                             .class_descriptor().to_owned();
-                        if actual_descriptor != target_class {
+                        // Reference arrays are covariant: `Object[]` is a valid owner for
+                        // any `T[]` (javac emits it for enum `$VALUES.clone()`).
+                        let covariant = target_class == "[Ljava/lang/Object;"
+                            && (actual_descriptor.starts_with("[L") || actual_descriptor.starts_with("[["));
+                        if actual_descriptor != target_class && !covariant {
                             return Err(format!(
                                 "Array.clone owner mismatch at PC {}: DEX owner {} but receiver is {}",
                                 pc, target_class, actual_descriptor
