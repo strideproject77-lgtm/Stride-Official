@@ -42,11 +42,16 @@ enum AndroidAppLabelResolver {
                 return .string(label)
             }
 
-            var cursor = 0
+            guard AndroidAppLabelResolver.u16(data, 0) == 0x0003,
+                  let rootHeaderSize = AndroidAppLabelResolver.u16(data, 2),
+                  let rootSizeRaw = AndroidAppLabelResolver.u32(data, 4),
+                  rootHeaderSize >= 8, rootSizeRaw <= UInt32(data.count) else { return nil }
+            var cursor = Int(rootHeaderSize)
+            let documentEnd = Int(rootSizeRaw)
             var strings: [String] = []
-            while cursor + 8 <= data.count {
+            while cursor + 8 <= documentEnd {
                 guard let type = AndroidAppLabelResolver.u16(data, cursor), let size = AndroidAppLabelResolver.u32(data, cursor + 4),
-                      size >= 8, Int(size) <= data.count - cursor else { return nil }
+                      size >= 8, Int(size) <= documentEnd - cursor else { return nil }
                 let chunkSize = Int(size)
                 if type == 0x0001 {
                     guard let pool = StringPool(data: data, offset: cursor) else { return nil }
