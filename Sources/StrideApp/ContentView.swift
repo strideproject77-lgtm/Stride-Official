@@ -1569,9 +1569,7 @@ private struct APKDetailSheet: View {
                             }.buttonStyle(.plain).accessibilityLabel("Hide execution status bar")
                         }
                         HStack(spacing: 10) {
-                            Text("DEVICE \(resourceMemoryLabel(liveResourceSnapshot?.totalBytes))")
-                            Text("HEADROOM \(resourceMemoryLabel(liveResourceSnapshot?.availableBytes))")
-                            Text("STRIDE \(resourceMemoryLabel(liveResourceSnapshot?.residentBytes))")
+                            Text("RAM \(resourceGigabyteValue(liveResourceSnapshot?.footprintBytes))/\(resourceGigabyteValue(liveResourceSnapshot?.memoryLimitBytes)) GB")
                             Text("CPU \(liveResourceSnapshot?.cpuPercent.map { String(format: "%.0f%%", $0) } ?? "--")")
                             Spacer(minLength: 0)
                             HStack(spacing: 4) {
@@ -1586,7 +1584,12 @@ private struct APKDetailSheet: View {
                     .padding(.horizontal, 14)
                     .padding(.top, viewport.safeAreaInsets.top + 8)
                     .padding(.bottom, 8)
-                    .background(.ultraThinMaterial).background(Color.black.opacity(0.56))
+                    .background {
+                        Rectangle()
+                            .fill(.ultraThinMaterial)
+                            .overlay(Color.black.opacity(0.56))
+                            .ignoresSafeArea(edges: .top)
+                    }
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
@@ -1898,8 +1901,8 @@ private struct APKDetailSheet: View {
 
     private var performanceStatus: StridePerformanceLevel {
         guard let metrics = liveResourceSnapshot else { return .measuring }
-        let total = max(metrics.totalBytes, 1)
-        let residentRatio = Double(metrics.residentBytes) / Double(total)
+        let total = max(metrics.memoryLimitBytes, 1)
+        let residentRatio = Double(metrics.footprintBytes) / Double(total)
         let headroomIsKnown = metrics.availableBytes > 0
         let headroom = metrics.availableBytes
         let thermal = metrics.thermalState
@@ -1938,12 +1941,9 @@ private struct APKDetailSheet: View {
         }
     }
 
-    private func resourceMemoryLabel(_ bytes: UInt64?) -> String {
+    private func resourceGigabyteValue(_ bytes: UInt64?) -> String {
         guard let bytes, bytes > 0 else { return "--" }
-        let megabytes = Double(bytes) / 1_048_576.0
-        return megabytes >= 1024
-            ? String(format: "%.1fG", megabytes / 1024.0)
-            : String(format: "%.0fM", megabytes)
+        return String(format: "%.2f", Double(bytes) / 1_073_741_824.0)
     }
 
     private var executionStatusColor: Color {
@@ -2473,34 +2473,54 @@ private enum StridePerformanceLevel {
 }
 
 private struct StrideResourceSnapshot {
-    let totalBytes: UInt64
+    let memoryLimitBytes: UInt64
     let availableBytes: UInt64
-    let residentBytes: UInt64
+    let footprintBytes: UInt64
     let processCPUTimeNanoseconds: UInt64
     var cpuPercent: Double?
     let thermalState: ProcessInfo.ThermalState
 
     static func capture() -> StrideResourceSnapshot? {
-        var info = mach_task_basic_info()
-        var count = mach_msg_type_number_t(
+        // Keep the lightweight task-basic query for cumulative CPU time.
+        var basicInfo = mach_task_basic_info()
+        var basicCount = mach_msg_type_number_t(
             MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size
         )
-        let result = withUnsafeMutablePointer(to: &info) { pointer in
-            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+        let basicResult = withUnsafeMutablePointer(to: &basicInfo) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(basicCount)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &basicCount)
             }
         }
-        guard result == KERN_SUCCESS else { return nil }
+        guard basicResult == KERN_SUCCESS else { return nil }
+
+        // phys_footprint is the memory charged to this app by iOS. Pair it
+        // with os_proc_available_memory(), which reports remaining bytes
+        // before the current process memory limit, to derive the live limit.
+        var vmInfo = task_vm_info_data_t()
+        var vmCount = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size
+        )
+        let vmResult = withUnsafeMutablePointer(to: &vmInfo) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(vmCount)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &vmCount)
+            }
+        }
+        guard vmResult == KERN_SUCCESS else { return nil }
+
+        let footprintBytes = UInt64(vmInfo.phys_footprint)
+        let availableBytes = UInt64(os_proc_available_memory())
+        let memoryLimitBytes = footprintBytes &+ availableBytes
         let userNanoseconds =
-            UInt64(max(0, Int(info.user_time.seconds))) * 1_000_000_000 +
-            UInt64(max(0, Int(info.user_time.microseconds))) * 1_000
+            UInt64(max(0, Int(basicInfo.user_time.seconds))) * 1_000_000_000 +
+            UInt64(max(0, Int(basicInfo.user_time.microseconds))) * 1_000
         let systemNanoseconds =
-            UInt64(max(0, Int(info.system_time.seconds))) * 1_000_000_000 +
-            UInt64(max(0, Int(info.system_time.microseconds))) * 1_000
+            UInt64(max(0, Int(basicInfo.system_time.seconds))) * 1_000_000_000 +
+            UInt64(max(0, Int(basicInfo.system_time.microseconds))) * 1_000
+
         return StrideResourceSnapshot(
-            totalBytes: ProcessInfo.processInfo.physicalMemory,
-            availableBytes: UInt64(os_proc_available_memory()),
-            residentBytes: UInt64(info.resident_size),
+            memoryLimitBytes: memoryLimitBytes,
+            availableBytes: availableBytes,
+            footprintBytes: footprintBytes,
             processCPUTimeNanoseconds: userNanoseconds &+ systemNanoseconds,
             cpuPercent: nil,
             thermalState: ProcessInfo.processInfo.thermalState
