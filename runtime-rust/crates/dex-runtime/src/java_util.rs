@@ -388,7 +388,8 @@ mod tests {
         heap.set_array_element(bytes, 0, Value::Int(0x68)).unwrap();
         heap.set_array_element(bytes, 1, Value::Int(0x69)).unwrap();
         call(&jni, &mut heap, "Ljava/lang/String;", "<init>", "([B)V", &[Value::Object(target), Value::Object(bytes)]).unwrap();
-        assert_eq!(heap.get_string(target).unwrap(), "hi");+    }
+        assert_eq!(heap.get_string(target).unwrap(), "hi");
+    }
 
     #[test]
     fn tokenizer_skips_runs_of_delimiters_and_counts_without_consuming() {

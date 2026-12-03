@@ -145,7 +145,8 @@ fn split(value: &[u16], separator: &[u16], limit: i32) -> Vec<Vec<u16>> {
 fn string_array(env: &mut JniEnv<'_>, items: &[String]) -> Result<Option<Value>, String> {
     let array = env.heap.allocate_array("[Ljava/lang/String;", items.len() as i32)
         .map_err(|error| format!("String[] allocation failed: {error:?}"))?;
-    for (index, item) in items.iter().enumerate() {+        let item = env.new_string_utf(item)?;
+    for (index, item) in items.iter().enumerate() {
+        let item = env.new_string_utf(item)?;
         env.heap.set_array_element(array, index as i32, Value::Object(item))
             .map_err(|error| format!("String[] write failed: {error:?}"))?;
     }
