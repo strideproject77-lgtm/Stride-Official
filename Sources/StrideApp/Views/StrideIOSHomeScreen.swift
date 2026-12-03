@@ -335,26 +335,6 @@ struct StrideIOSHomeScreen: View {
                 }
 
                 dock
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 18)
-                    .background {
-                        RoundedRectangle(cornerRadius: 31, style: .continuous)
-                            .fill(.ultraThinMaterial)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 31, style: .continuous)
-                                    .fill(LinearGradient(
-                                        colors: [Color.white.opacity(0.13), Color.white.opacity(0.035), Color.black.opacity(0.08)],
-                                        startPoint: .topLeading, endPoint: .bottomTrailing
-                                    ))
-                            }
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 31, style: .continuous)
-                                    .stroke(Color.white.opacity(0.22), lineWidth: 0.9)
-                            }
-                            .shadow(color: .black.opacity(0.24), radius: 18, y: 8)
-                    }
-                    .padding(.horizontal, 17)
-                    .padding(.bottom, 7)
             }
         }
         .overlay(alignment: .topTrailing) {
@@ -517,7 +497,7 @@ struct StrideIOSHomeScreen: View {
                 .tag(entry.offset)
             }
 
-            StrideAppLibraryScreen(
+            StrideIOSAppLibraryScreen(
                 packages: orderedPackages,
                 accent: accent,
                 onSelect: onSelect,
