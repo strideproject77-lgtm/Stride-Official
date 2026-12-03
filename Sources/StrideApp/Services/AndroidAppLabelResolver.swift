@@ -35,7 +35,7 @@ enum AndroidAppLabelResolver {
         private static func parseLabel(in data: Data) -> Value? {
             if let text = String(data: data, encoding: .utf8),
                text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
-                let pattern = #"<application\\b[^>]*\\b(?:android:)?label\\s*=\\s*(['"])(.*?)\\1"#
+                let pattern = #"<application\b[^>]*\b(?:android:)?label\s*=\s*(['"])(.*?)\1"#
                 guard let expression = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else { return nil }
                 let range = NSRange(text.startIndex..<text.endIndex, in: text)
                 guard let match = expression.firstMatch(in: text, range: range),
