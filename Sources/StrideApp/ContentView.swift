@@ -402,7 +402,7 @@ struct ContentView: View {
     }
 
     private func appIconGrid(_ items: [ImportedAPK]) -> some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3), alignment: .center, spacing: 20) {
+        StrideAppIconGrid(columns: 3, columnSpacing: 12, rowSpacing: 20, alignment: .center) {
             ForEach(items) { item in packageButton(item) }
         }
     }
