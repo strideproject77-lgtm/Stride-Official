@@ -31,8 +31,6 @@ struct StrideIOSHomeScreen: View {
     @AppStorage("stride.iosHome.pageCount") private var storedPageCount = 1
     @FocusState private var searchFocused: Bool
 
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 18), count: 4)
-
     private var orderedPackages: [ImportedAPK] {
         let paths = storedAppOrder.split(separator: "\n").map(String.init)
         let byPath = Dictionary(uniqueKeysWithValues: packages.map { ($0.packageDirectoryURL.path, $0) })
@@ -480,12 +478,12 @@ struct StrideIOSHomeScreen: View {
                     let horizontalInset: CGFloat = 18
                     let spacing: CGFloat = 18
                     let iconSize = min(largeIcons ? 66 : 60, max(largeIcons ? 60 : 56, (geometry.size.width - horizontalInset * 2 - spacing * 3) / 4))
-                    LazyVGrid(columns: columns, alignment: .center, spacing: 20) {
+                    StrideAppIconGrid(columns: 4, columnSpacing: spacing, rowSpacing: 20,
+                                      alignment: .center, horizontalPadding: horizontalInset) {
                         ForEach(entry.element) { item in
                             appIcon(item, size: iconSize, globalIndex: entry.offset * 24 + entry.element.firstIndex(of: item)!)
                         }
                     }
-                    .padding(.horizontal, horizontalInset)
                     .padding(.top, 15)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .contentShape(Rectangle())
@@ -521,7 +519,7 @@ struct StrideIOSHomeScreen: View {
                     .shadow(color: .black.opacity(0.28), radius: 5, y: 2)
                 if !largeIcons {
                     Text(item.displayName)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .truncationMode(.tail)

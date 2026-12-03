@@ -14,9 +14,6 @@ struct StrideIOSAppLibraryScreen: View {
     @State private var selectedCategory: LibraryCategory?
     @FocusState private var searchFocused: Bool
 
-    private let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
-    private let miniColumns = [GridItem(.flexible(), spacing: 5), GridItem(.flexible(), spacing: 5)]
-
     private struct LibraryCategory: Identifiable {
         let title: String
         let symbol: String
@@ -100,7 +97,7 @@ struct StrideIOSAppLibraryScreen: View {
                     } else if packages.isEmpty {
                         emptyState
                     } else {
-                        LazyVGrid(columns: columns, spacing: 13) {
+                        StrideAppIconGrid(columns: 2, columnSpacing: 12, rowSpacing: 13) {
                             ForEach(categories) { category in categoryTile(category) }
                         }
                     }
@@ -138,7 +135,7 @@ struct StrideIOSAppLibraryScreen: View {
     private func categoryTile(_ category: LibraryCategory) -> some View {
         Button { selectedCategory = category } label: {
             VStack(alignment: .leading, spacing: 9) {
-                LazyVGrid(columns: miniColumns, spacing: 7) {
+                StrideAppIconGrid(columns: 2, columnSpacing: 5, rowSpacing: 7) {
                     ForEach(Array(category.apps.prefix(4))) { item in
                         StrideLauncherIcon(data: item.iconData, accent: accent, size: 43)
                             .frame(maxWidth: .infinity)
@@ -200,7 +197,7 @@ struct StrideIOSAppLibraryScreen: View {
     private func categoryDetail(_ category: LibraryCategory) -> some View {
         NavigationView {
             ScrollView {
-                LazyVGrid(columns: columns, spacing: 22) {
+                StrideAppIconGrid(columns: 2, columnSpacing: 12, rowSpacing: 22) {
                     ForEach(category.apps) { item in
                         Button { onSelect(item) } label: {
                             VStack(spacing: 7) {

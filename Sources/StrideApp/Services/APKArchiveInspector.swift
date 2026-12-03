@@ -14,6 +14,7 @@ struct APKInspection: Equatable, Sendable {
     let nativeABIs: [String]
     let hasResourceTable: Bool
     let isValidPackage: Bool
+    let applicationLabel: String?
     let iconData: Data?
 
     var summary: String {
@@ -53,6 +54,8 @@ struct APKArchiveInspector: Sendable {
 
         var count = 0
         var hasManifest = false
+        var manifestEntry: Entry?
+        var resourceTableEntry: Entry?
         var dexEntries: [Entry] = []
         var iconEntries: [Entry] = []
         var abis = Set<String>()
@@ -63,8 +66,14 @@ struct APKArchiveInspector: Sendable {
         for entry in archive {
             count += 1
             if !seenPaths.insert(entry.path).inserted { duplicatePaths.insert(entry.path) }
-            if entry.path == "AndroidManifest.xml" { hasManifest = true }
-            if entry.path == "resources.arsc" { hasResources = true }
+            if entry.path == "AndroidManifest.xml" {
+                hasManifest = true
+                manifestEntry = entry
+            }
+            if entry.path == "resources.arsc" {
+                hasResources = true
+                resourceTableEntry = entry
+            }
             if Self.isLauncherIconCandidate(entry.path) { iconEntries.append(entry) }
             if entry.path == "classes.dex" || entry.path.range(of: #"^classes[0-9]+\.dex$"#, options: .regularExpression) != nil {
                 dexEntries.append(entry)
@@ -90,6 +99,19 @@ struct APKArchiveInspector: Sendable {
                 recovery: "Manifest-based execution cannot continue; independent archive findings were still collected")
             throw APKInspectionError.missingManifest
         }
+        let manifestData = extractEntry(manifestEntry, in: archive, maximumBytes: 4 * 1_024 * 1_024)
+        let resourceTableData = extractEntry(resourceTableEntry, in: archive, maximumBytes: 32 * 1_024 * 1_024)
+        let applicationLabel = manifestData.flatMap {
+            AndroidAppLabelResolver.resolve(manifestData: $0, resourceTableData: resourceTableData)
+        }
+        if let applicationLabel {
+            StrideDiagnostics.recordAsync(severity: "INFO", stage: "MANIFEST", code: "APPLICATION_LABEL_RESOLVED",
+                message: "Resolved Android application label: \(applicationLabel)")
+        } else {
+            StrideDiagnostics.recordAsync(severity: "WARN", stage: "MANIFEST", code: "APPLICATION_LABEL_FALLBACK",
+                message: "Android application label could not be resolved; using imported filename")
+        }
+
         if dexEntries.isEmpty {
             StrideDiagnostics.recordAsync(severity: "WARN", stage: "DEX", code: "NO_DEX_FOUND",
                 message: "No classes.dex or secondary DEX file was found",
@@ -187,6 +209,7 @@ struct APKArchiveInspector: Sendable {
             nativeABIs: abis.sorted(),
             hasResourceTable: hasResources,
             isValidPackage: true,
+            applicationLabel: applicationLabel,
             iconData: iconData
         )
     }
@@ -221,6 +244,7 @@ struct APKArchiveInspector: Sendable {
             nativeABIs: Array(Set(all.flatMap(\.nativeABIs))).sorted(),
             hasResourceTable: all.contains(where: \.hasResourceTable),
             isValidPackage: base.isValidPackage,
+            applicationLabel: base.applicationLabel,
             iconData: base.iconData ?? splitReports.compactMap(\.iconData).first
         )
         StrideDiagnostics.recordAsync(severity: "INFO", stage: "PREFLIGHT", code: "PACKAGE_SPLITS_AGGREGATED",
@@ -292,6 +316,25 @@ struct APKArchiveInspector: Sendable {
             }
         }
         return nil
+    }
+
+    private func extractEntry(_ entry: Entry?, in archive: Archive, maximumBytes: UInt64) -> Data? {
+        guard let entry, UInt64(entry.uncompressedSize) <= maximumBytes else { return nil }
+        var data = Data()
+        data.reserveCapacity(Int(entry.uncompressedSize))
+        var exceededLimit = false
+        do {
+            _ = try archive.extract(entry) { chunk in
+                guard data.count + chunk.count <= Int(maximumBytes) else {
+                    exceededLimit = true
+                    return
+                }
+                data.append(chunk)
+            }
+        } catch {
+            return nil
+        }
+        return exceededLimit ? nil : data
     }
 
     private func readIconImage(_ entry: Entry, in archive: Archive) -> Data? {

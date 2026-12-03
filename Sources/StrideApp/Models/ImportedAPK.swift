@@ -12,7 +12,11 @@ struct ImportedAPK: Identifiable, Hashable {
 
     var iconData: Data? { iconDataOverride ?? inspection.iconData }
     var displayName: String {
-        packageDirectoryURL.pathExtension.lowercased() == "apk"
+        if let label = inspection.applicationLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !label.isEmpty {
+            return label
+        }
+        return packageDirectoryURL.pathExtension.lowercased() == "apk"
             ? packageDirectoryURL.deletingPathExtension().lastPathComponent
             : packageDirectoryURL.lastPathComponent
     }

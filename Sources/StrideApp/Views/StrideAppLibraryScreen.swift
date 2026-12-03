@@ -13,9 +13,6 @@ struct StrideAppLibraryScreen: View {
     @State private var searchText = ""
     @FocusState private var searchFocused: Bool
 
-    private let twoColumns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
-    private let iconColumns = [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)]
-
     private struct LibraryCategory: Identifiable {
         let title: String
         let symbol: String
@@ -106,7 +103,7 @@ struct StrideAppLibraryScreen: View {
                                 .foregroundStyle(.white.opacity(0.62))
                                 .padding(.horizontal, 2)
 
-                            LazyVGrid(columns: twoColumns, spacing: 12) {
+                            StrideAppIconGrid(columns: 2, columnSpacing: 12, rowSpacing: 12) {
                                 ForEach(categories) { category in
                                     categoryPanel(category)
                                 }
@@ -193,7 +190,7 @@ struct StrideAppLibraryScreen: View {
                 .foregroundStyle(.white.opacity(0.92))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-            LazyVGrid(columns: iconColumns, spacing: 7) {
+            StrideAppIconGrid(columns: 2, columnSpacing: 6, rowSpacing: 7) {
                 ForEach(Array(apps.prefix(4))) { item in
                     appIconButton(item, size: 47)
                 }
@@ -213,7 +210,7 @@ struct StrideAppLibraryScreen: View {
 
     private func categoryPanel(_ category: LibraryCategory) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            LazyVGrid(columns: iconColumns, spacing: 7) {
+            StrideAppIconGrid(columns: 2, columnSpacing: 6, rowSpacing: 7) {
                 ForEach(Array(category.apps.prefix(4))) { item in
                     appIconButton(item, size: 48)
                 }
@@ -251,7 +248,7 @@ struct StrideAppLibraryScreen: View {
     private func categoryDetail(_ category: LibraryCategory) -> some View {
         NavigationView {
             ScrollView {
-                LazyVGrid(columns: twoColumns, spacing: 18) {
+                StrideAppIconGrid(columns: 2, columnSpacing: 12, rowSpacing: 18) {
                     ForEach(category.apps) { item in
                         Button { onSelect(item) } label: {
                             VStack(spacing: 7) {
