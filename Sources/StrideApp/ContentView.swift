@@ -1319,7 +1319,7 @@ private struct APKDetailSheet: View {
                         }
                         .padding(13)
                         .background(panel, in: RoundedRectangle(cornerRadius: 14))
-                        .onChange(of: selectedExecutionModeRaw) { _, newValue in
+                        .onChange(of: selectedExecutionModeRaw) { newValue in
                             if newValue == "default" {
                                 StrideExecutionPreferences.clearOverride(for: item.fileURL)
                             } else if let mode = StrideExecutionMode.fromStored(newValue) {
