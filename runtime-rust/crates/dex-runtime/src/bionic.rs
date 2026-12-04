@@ -11,6 +11,7 @@ use stride_native_loader::{materialize_native_image, plan_native_image, NativeIm
 use stride_elf_inspector::{Relocation, RelocationKind};
 use crate::types::Value;
 use crate::jni::JniEnv;
+use crate::native_exec::NativeExecutor;
 use crate::arm64_guest::{
     read_aapcs64_arguments, write_aapcs64_return, run_aarch64_with_trap_handler,
     Arm64AbiType, Arm64AbiValue, Arm64Cpu, Arm64Error, GuestMemory,
@@ -228,6 +229,7 @@ pub struct BionicEnvironment {
     cxa_callbacks: Arc<Mutex<Vec<CxaExitCallback>>>,
     clock_origin: Arc<Instant>,
     assets: Arc<Mutex<GuestAssetStore>>,
+    libc: Arc<crate::libc_shim::SharedLibcState>,
 }
 
 impl std::fmt::Debug for BionicEnvironment {
@@ -251,6 +253,7 @@ impl Default for BionicEnvironment {
             cxa_callbacks: Arc::new(Mutex::new(Vec::new())),
             clock_origin: Arc::new(Instant::now()),
             assets: Arc::new(Mutex::new(GuestAssetStore::default())),
+            libc: Arc::new(Mutex::new(crate::libc_shim::LibcState::default())),
         }
     }
 }
@@ -299,6 +302,11 @@ impl BionicEnvironment {
         Ok(id)
     }
 
+    /// Native log lines (logcat and stdout) captured from guest code, oldest first.
+    pub fn native_log_lines(&self) -> Vec<String> {
+        self.libc.lock().map(|state| state.log_lines.iter().cloned().collect()).unwrap_or_default()
+    }
+
     pub fn abi_call_id(&self, name: &str) -> Option<u16> {
         self.abi_call_names.get(name).copied()
     }
@@ -345,6 +353,12 @@ impl BionicEnvironment {
         let raw_arguments = read_aapcs64_arguments(cpu, guest_memory, argument_types)
             .map_err(|error| format!("{} argument marshalling failed: {:?}", name, error))?;
 
+        if crate::printf::handles(name) {
+            let result = crate::printf::call(name, cpu, guest_memory, &self.libc)?;
+            return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(result))
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
         if name == "__cxa_atexit" {
             let integer = |index: usize| -> Result<u64, String> {
                 match raw_arguments.get(index) {
@@ -390,12 +404,14 @@ impl BionicEnvironment {
                     callback_cpu.x[30] = 0;
                     callback_cpu.pc = callback.function;
                     callback_cpu.halted = false;
-                    run_aarch64_with_trap_handler(
+                    // Finalizer callbacks always use the interpreter executor; the trait lets a
+                    // future executor take over without touching this call.
+                    crate::native_exec::InterpreterExecutor.run(
                         &mut callback_cpu,
                         guest_memory,
                         callback.function,
                         1_000_000,
-                        |nested_id, nested_cpu, nested_memory| {
+                        &mut |nested_id, nested_cpu, nested_memory| {
                             self.invoke_abi(nested_id, nested_cpu, nested_memory).map_err(|_| {
                                 Arm64Error::UnsupportedInstruction(0xD400_0001u32 | ((nested_id as u32) << 5))
                             })
@@ -883,6 +899,16 @@ impl BionicEnvironment {
                 .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
         }
 
+        if crate::libc_shim::handles(name) {
+            let integers: Vec<u64> = raw_arguments.iter().map(|value| match value {
+                Arm64AbiValue::Integer(value) => *value,
+                _ => 0,
+            }).collect();
+            let result = crate::libc_shim::call(name, &integers, guest_memory, &self.libc)?;
+            return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(result))
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
         let handler = self.symbols.get(name)
             .ok_or_else(|| format!("Bionic ABI handler {} is not registered", name))?;
         let mut arguments = Vec::with_capacity(raw_arguments.len());
@@ -1316,6 +1342,13 @@ impl BionicEnvironment {
         self.register_guest_memory_abi("__android_log_write",
             &[Arm64AbiType::I32, Arm64AbiType::Pointer, Arm64AbiType::Pointer], Arm64AbiType::I32)
             .expect("static Bionic ABI table fits");
+
+        for (name, arguments, returns) in crate::printf::PRINTF_ABI {
+            self.register_guest_memory_abi(name, arguments, *returns).expect("static printf ABI table fits");
+        }
+        for (name, arguments, returns) in crate::libc_shim::LIBC_ABI {
+            self.register_guest_memory_abi(name, arguments, *returns).expect("static libc ABI table fits");
+        }
 
         self.register_guest_memory_abi("__cxa_atexit",
             &[Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::Pointer],
@@ -2326,6 +2359,25 @@ mod tests {
         cpu.x[0] = 0x55;
         env.invoke_abi(finalize, &mut cpu, &mut memory).unwrap();
         assert_eq!(memory.read_u64(0x1020).unwrap(), 0xABCD);
+    }
+
+    #[test]
+    fn libc_shim_functions_are_reachable_through_the_guest_abi() {
+        let env = BionicEnvironment::new();
+        let mut memory = GuestMemory::new(0x1000, 128).unwrap();
+        memory.configure_heap(4096).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        for name in ["__errno", "strdup", "strtoul", "sysconf", "memchr", "__stack_chk_fail"] {
+            assert!(env.abi_call_id(name).is_some(), "{name} must be linkable");
+        }
+        let id = env.abi_call_id("getpagesize").unwrap();
+        env.invoke_abi(id, &mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.x[0], 4096);
+        let errno = env.abi_call_id("__errno").unwrap();
+        env.invoke_abi(errno, &mut cpu, &mut memory).unwrap();
+        assert_ne!(cpu.x[0], 0);
+        let chk = env.abi_call_id("__stack_chk_fail").unwrap();
+        assert!(env.invoke_abi(chk, &mut cpu, &mut memory).is_err());
     }
 
     #[test]
