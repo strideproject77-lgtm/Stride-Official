@@ -2482,6 +2482,18 @@ impl AndroidRuntime {
         drop(canvas);
         self.rendered_view_bounds = rendered_view_bounds;
         self.last_surface_render = Some(std::time::Instant::now());
+        // Evidence for "text invisible on device": report once if the native text stack
+        // painted nothing and the built-in glyph fallback had to be used.
+        static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let fallbacks = crate::canvas::NATIVE_TEXT_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
+        if fallbacks > 0 && !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            self.diagnostics.record_detailed(
+                DiagnosticSeverity::Warning, "Graphics", "NATIVE_TEXT_PAINTED_NOTHING",
+                "CoreGraphics text drew no pixels; built-in glyph fallback is in use",
+                Some(&format!("fallback_text_draws_so_far={fallbacks}")),
+                Some("Text stays visible (blocky); the native text context needs investigation"),
+            );
+        }
         let insets_dispatched = self.dispatch_window_insets()?;
         self.render_guest_custom_view_drawing()?;
         // Insets listeners may call setPadding(). Re-run layout once after the
