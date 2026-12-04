@@ -1,6 +1,9 @@
 import Foundation
 import Darwin
 
+@_silgen_name("sys_icache_invalidate")
+private func stride_sys_icache_invalidate(_ start: UnsafeMutableRawPointer, _ length: Int)
+
 /// Real JIT capability probe. It never assumes availability: it asks the OS for an
 /// executable region, writes a two-instruction stub (`mov x0, #42; ret`) and runs it.
 /// On a stock iOS install without a JIT enabler `mmap` refuses the executable mapping,
@@ -42,7 +45,7 @@ enum JitAvailabilityProbe {
             if let base = bytes.baseAddress { memcpy(region, base, bytes.count) }
         }
         writeProtect?(1)
-        sys_icache_invalidate(region, stub.count * MemoryLayout<UInt32>.size)
+        stride_sys_icache_invalidate(region, stub.count * MemoryLayout<UInt32>.size)
 
         log("[MODE] JIT probe: running stub")
         typealias Stub = @convention(c) () -> Int
