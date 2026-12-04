@@ -1319,7 +1319,7 @@ private struct APKDetailSheet: View {
                         }
                         .padding(13)
                         .background(panel, in: RoundedRectangle(cornerRadius: 14))
-                        .onChange(of: selectedExecutionModeRaw) { newValue in
+                        .onChange(of: selectedExecutionModeRaw) { _, newValue in
                             if newValue == "default" {
                                 StrideExecutionPreferences.clearOverride(for: item.fileURL)
                             } else if let mode = StrideExecutionMode.fromStored(newValue) {
@@ -1553,7 +1553,7 @@ private struct APKDetailSheet: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Slow in JIT-less. Try JIT mode.")
                                     .font(.system(size: 12, weight: .bold)).foregroundStyle(.white)
-                                Text(String(format: "Measured %.1f FPS (%.0f ms/frame) over %d s", slow.averageFPS, slow.averageFrameMilliseconds, Int(slow.windowSeconds)))
+                                Text("Measured \\(slow.averageFPS) FPS · \\(Int(slow.averageFrameMilliseconds)) ms/frame · \\(Int(slow.windowSeconds)) s")
                                     .font(.system(size: 10, weight: .medium)).foregroundStyle(.white.opacity(0.8))
                             }
                             Spacer(minLength: 6)
