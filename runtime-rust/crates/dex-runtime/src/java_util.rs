@@ -345,6 +345,7 @@ fn register_system_services(jni: &mut JniNativeRegistry) {
 }
 
 pub(crate) fn register_java_util(jni: &mut JniNativeRegistry) {
+    crate::java_regex::register_java_regex(jni);
     register_system_services(jni);
     register_floating_point(jni);
     register_arrays(jni);
