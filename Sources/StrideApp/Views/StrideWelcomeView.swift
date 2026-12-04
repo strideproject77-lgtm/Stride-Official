@@ -8,8 +8,6 @@ struct StrideWelcomeView: View {
     let muted: Color
     let onComplete: () -> Void
 
-    @State private var showingIdentityImporter = false
-    @State private var showingP12RequiredAlert = false
 
     private var selectedMode: StrideExecutionMode {
         StrideExecutionMode(rawValue: selectedModeRaw) ?? .jitless
@@ -54,24 +52,6 @@ struct StrideWelcomeView: View {
                         .buttonStyle(.plain)
                     }
 
-                    if selectedMode == .jitlessP12 {
-                        Button {
-                            showingIdentityImporter = true
-                        } label: {
-                            Label(DeveloperIdentityStore.shared.hasStoredIdentity() ? "Manage imported P12 identity" : "Import P12 identity now", systemImage: "checkmark.shield")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity).frame(height: 46)
-                                .background(accent, in: RoundedRectangle(cornerRadius: 12))
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    if selectedMode == .externalJIT {
-                        Text("External JIT is not active yet. Stride will save your preference, but will not attempt an unauthorized JIT operation. You can switch to JIT-less mode in Settings.")
-                            .font(.system(size: 11, weight: .medium)).foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
 
                     Button(action: continueSetup) {
                         Text("Continue")
@@ -88,26 +68,9 @@ struct StrideWelcomeView: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .preferredColorScheme(.dark)
-        .sheet(isPresented: $showingIdentityImporter, onDismiss: {
-            if selectedMode == .jitlessP12 && DeveloperIdentityStore.shared.hasStoredIdentity() {
-                onComplete()
-            }
-        }) {
-            DeveloperIdentitySettingsView(accent: accent, background: background, panel: panel, muted: muted)
-        }
-        .alert("P12 identity required", isPresented: $showingP12RequiredAlert) {
-            Button("Import P12") { showingIdentityImporter = true }
-            Button("Choose another mode", role: .cancel) {}
-        } message: {
-            Text("Import and validate a P12/PFX identity before completing setup for this option.")
-        }
     }
 
     private func continueSetup() {
-        if selectedMode == .jitlessP12 && !DeveloperIdentityStore.shared.hasStoredIdentity() {
-            showingP12RequiredAlert = true
-            return
-        }
         onComplete()
     }
 }
