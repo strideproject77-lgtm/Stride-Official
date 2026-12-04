@@ -5,7 +5,7 @@ import UIKit
 
 /// The execution boundary connecting iOS application requests to the ART managed runtime.
 protocol AndroidExecutionBackend {
-    func launch(packageAt url: URL, displayWidth: Int, displayHeight: Int, onLog: @escaping (String) -> Void) async throws -> APKExecutionResult
+    func launch(packageAt url: URL, displayWidth: Int, displayHeight: Int, executionMode: StrideExecutionMode, jitAvailable: Bool, allowJitlessFallback: Bool, onLog: @escaping (String) -> Void) async throws -> APKExecutionResult
 }
 
 enum RuntimeAvailability: Equatable {
@@ -297,7 +297,7 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
         supportedAndroidAPIs: 21...34
     )
 
-    func launch(packageAt url: URL, displayWidth: Int, displayHeight: Int, onLog: @escaping (String) -> Void = { _ in }) async throws -> APKExecutionResult {
+    func launch(packageAt url: URL, displayWidth: Int, displayHeight: Int, executionMode: StrideExecutionMode = .jitless, jitAvailable: Bool = false, allowJitlessFallback: Bool = false, onLog: @escaping (String) -> Void = { _ in }) async throws -> APKExecutionResult {
         try Task.checkCancellation()
         onLog("[INFO] Launch requested for \(url.lastPathComponent)")
         onLog("[INFO] Opening APK archive")
@@ -495,6 +495,22 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
             if !runtimeOwnershipTransferred {
                 stride_runtime_destroy(runtime)
             }
+        }
+        // One runtime serves both modes; only native ARM64 execution differs. The JIT capability
+        // comes from the host probe, never from an assumption.
+        _ = stride_runtime_set_jit_available(runtime, jitAvailable ? 1 : 0)
+        guard stride_runtime_set_mode(runtime, executionMode.ffiValue, allowJitlessFallback ? 1 : 0) == 0 else {
+            onLog("[FATAL] Could not select execution mode \(executionMode.title)")
+            throw RuntimeExecutionError.runtimeInitializationFailed
+        }
+        var modeStatus = StrideModeStatus()
+        if stride_runtime_mode_status(runtime, &modeStatus) == 0 {
+            let reason = withUnsafePointer(to: &modeStatus.reason) { pointer in
+                pointer.withMemoryRebound(to: CChar.self, capacity: 160) { String(cString: $0) }
+            }
+            let backendName = ["interpreter", "block JIT", "unavailable"][min(Int(modeStatus.native_backend), 2)]
+            let effective = modeStatus.effective == 255 ? "none" : (modeStatus.effective == 1 ? "JIT" : "JIT-less")
+            onLog("[MODE] effective=\(effective) native=\(backendName) jitAvailable=\(modeStatus.jit_available != 0)" + (reason.isEmpty ? "" : " · \(reason)"))
         }
         let displayStatus = stride_runtime_set_display_size(runtime, UInt32(clamping: displayWidth), UInt32(clamping: displayHeight))
         guard displayStatus == 0 else {
