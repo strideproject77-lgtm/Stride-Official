@@ -56,6 +56,8 @@ pub mod native_execution;
 pub mod native_process_linker;
 pub mod jit;
 pub mod mode;
+pub mod native_exec;
+pub mod app_profile;
 pub mod libc_shim;
 pub mod printf;
 pub mod view;
@@ -103,6 +105,9 @@ pub use native_activity::NativeActivityLauncher;
 pub use arm64_guest::{run_aarch64, Arm64Cpu, Arm64Error, Arm64Flags, Arm64RunReport, Arm64StopReason, GuestMemory, MemoryProtection};
 pub use native_execution::{plan_guest_native_image, NativeExecutionError, NativeGuestImage, NativeGuestProcess, NativeGuestThread, NativeGuestThreadState, NativeImageReport, NativeLibraryStage, DEFAULT_GUEST_LOAD_BIAS, GUEST_NATIVE_STACK_SIZE};
 pub use native_process_linker::build_native_guest_process;
+pub use mode::{ExecutionMode, ExecutionPlan, ManagedExecutionBackend, NativeExecutionBackend, RuntimeCapabilities, UnavailableReason, BLOCK_JIT_IMPLEMENTED};
+pub use app_profile::{classify as classify_app_profile, classify_listing as classify_app_listing, AppProfile, NativeWeight};
+pub use native_exec::{default_executor, executor_for, InterpreterExecutor, NativeExecutor};
 pub use jit::{compile_dex_method, AuthorizedJitBackend, AuthorizedJitHost, CodeRegion, CompiledDexMethod, InstalledCode, InstalledDexMethod, JitArchitecture, JitArtifact, JitCompileError, JitError, JitHostCapabilities, JitPipelineError};
 
 use std::collections::{HashMap, HashSet};
