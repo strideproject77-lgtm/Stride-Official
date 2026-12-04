@@ -13,6 +13,10 @@ use std::ffi::{c_char, c_void};
 #[derive(Clone, Copy)]
 struct CGAffineTransform { a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64 }
 
+/// How many text draws had to fall back to the built-in glyphs because the native text
+/// stack painted nothing (read by diagnostics).
+pub static NATIVE_TEXT_FALLBACKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(target_os = "ios")]
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -482,10 +486,26 @@ impl<'a> Canvas<'a> {
                         // ASCII/MacRoman text uses the platform Helvetica fallback.
                         CGContextSelectFont(context, b"Helvetica\0".as_ptr().cast(), effective_text_size as f64, 1);
                     }
+                    // Region the text can touch, in surface pixels; used to prove CoreGraphics
+                    // really painted something (it can silently draw nothing).
+                    let reach = effective_text_size * (bytes.len() as f32 * 0.7 + 0.5);
+                    let region = (
+                        (draw_x - effective_text_size * 0.2).max(0.0) as usize,
+                        (draw_baseline - effective_text_size * 1.1).max(0.0) as usize,
+                        (draw_x + reach).max(0.0) as usize,
+                        (draw_baseline + effective_text_size * 0.4).max(0.0) as usize,
+                    );
+                    let before = self.copy_region(region);
                     CGContextShowTextAtPoint(context, draw_x as f64, draw_baseline as f64, bytes.as_ptr().cast(), bytes.len());
                     CGContextFlush(context);
                     if !custom_font.is_null() {
                         CGFontRelease(custom_font);
+                    }
+                    if !before.is_empty() && before == self.copy_region(region) {
+                        // CoreGraphics produced no pixels: draw with the built-in glyphs so
+                        // text is never invisible. (Counted for diagnostics.)
+                        NATIVE_TEXT_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return self.draw_builtin_glyph_text(text, x, baseline, paint);
                     }
                 }
             }
@@ -496,6 +516,23 @@ impl<'a> Canvas<'a> {
         let _ = font_data;
 
         // Non-iOS test hosts retain the deterministic fallback rasterizer.
+        self.draw_builtin_glyph_text(text, x, baseline, paint)
+    }
+
+    /// Copies the pixels of `(left, top, right, bottom)` clipped to the surface.
+    #[cfg(target_os = "ios")]
+    fn copy_region(&self, region: (usize, usize, usize, usize)) -> Vec<u32> {
+        let (width, height) = (self.surface.width as usize, self.surface.height as usize);
+        let (left, right) = (region.0.min(width), region.2.min(width));
+        let (top, bottom) = (region.1.min(height), region.3.min(height));
+        let mut out = Vec::with_capacity(right.saturating_sub(left) * bottom.saturating_sub(top));
+        for row in top..bottom { out.extend_from_slice(&self.surface.pixels[row * width + left..row * width + right]); }
+        out
+    }
+
+    /// 5x7 built-in glyphs scaled to the text size. Used on hosts without a native text
+    /// stack and as the safety net when the native one draws nothing.
+    fn draw_builtin_glyph_text(&mut self, text: &str, x: f32, baseline: f32, paint: &Paint) -> f32 {
         let scale = (paint.text_size / 7.0).max(1.0);
         let mut cursor = x;
         for ch in text.chars() {
