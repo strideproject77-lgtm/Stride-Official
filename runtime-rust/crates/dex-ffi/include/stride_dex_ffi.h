@@ -25,6 +25,23 @@ typedef struct StrideLaunchReport {
 
 typedef struct AndroidRuntime AndroidRuntime;
 
+typedef struct StrideAppProfile {
+    uint8_t native_weight;   /* 0: light, 1: medium, 2: heavy */
+    uint8_t needs_native;
+    uint8_t has_arm64;
+    uint64_t arm64_native_bytes;
+    uint8_t engines[96];     /* NUL-terminated, comma-separated */
+} StrideAppProfile;
+
+typedef struct StrideModeStatus {
+    uint8_t requested;       /* 0: JIT-less, 1: JIT */
+    uint8_t effective;       /* 0: JIT-less, 1: JIT, 255: requested mode cannot run */
+    uint8_t native_backend;  /* 0: interpreter, 1: block JIT, 2: unavailable */
+    uint8_t jit_available;
+    uint8_t fell_back;
+    uint8_t reason[160];     /* NUL-terminated blocker description */
+} StrideModeStatus;
+
 /*
  * Scan one DEX file and return class/method counts.
  */
@@ -42,6 +59,14 @@ AndroidRuntime *stride_runtime_create(const char *package_name);
 int32_t stride_runtime_set_display_size(AndroidRuntime *runtime, uint32_t width, uint32_t height);
 /* Configure the package-private app data directory before guest launch. */
 int32_t stride_runtime_set_storage_dir(AndroidRuntime *runtime, const char *path);
+/* Classify an APK from "path<TAB>size" lines. UI hint only. */
+int32_t stride_app_profile_classify(const uint8_t *listing, size_t length, StrideAppProfile *out);
+/* Select the native execution mode (0 JIT-less, 1 JIT) for the single runtime. */
+int32_t stride_runtime_set_mode(AndroidRuntime *runtime, uint8_t mode, uint8_t allow_jitless_fallback);
+/* Record the host JIT capability probe result. */
+int32_t stride_runtime_set_jit_available(AndroidRuntime *runtime, uint8_t available);
+/* Read requested/effective mode and any blocking reason. */
+int32_t stride_runtime_mode_status(const AndroidRuntime *runtime, StrideModeStatus *out);
 
 /*
  * Load a DEX binary into the active runtime.
