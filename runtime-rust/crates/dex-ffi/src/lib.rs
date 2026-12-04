@@ -4,11 +4,14 @@ use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use stride_dex_runtime::{
     AndroidRuntime, LaunchReport, LaunchStatus, ActivityLifecycleState,
     MotionEvent, PointerCoords, ACTION_DOWN, ACTION_UP, ACTION_MOVE, ACTION_CANCEL,
-    GL_COLOR_BUFFER_BIT,
+    GL_COLOR_BUFFER_BIT, ExecutionMode, RuntimeCapabilities, NativeExecutionBackend,
+    classify_app_profile,
 };
 
 /// Summary returned after a successful DEX metadata scan.
@@ -33,6 +36,143 @@ pub struct StrideLaunchReport {
     pub average_fps: f32,
     pub heap_allocated_bytes: u32,
 }
+
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StrideAppProfile {
+    pub native_weight: u8,
+    pub needs_native: u8,
+    pub has_arm64: u8,
+    pub arm64_native_bytes: u64,
+    pub engines: [u8; 96],
+}
+
+impl Default for StrideAppProfile {
+    fn default() -> Self {
+        Self { native_weight: 0, needs_native: 0, has_arm64: 0, arm64_native_bytes: 0, engines: [0; 96] }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StrideModeStatus {
+    pub requested: u8,
+    pub effective: u8,
+    pub native_backend: u8,
+    pub jit_available: u8,
+    pub fell_back: u8,
+    pub reason: [u8; 160],
+}
+
+impl Default for StrideModeStatus {
+    fn default() -> Self {
+        Self { requested: 0, effective: 0, native_backend: 0, jit_available: 0, fell_back: 0, reason: [0; 160] }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RuntimeModeState {
+    requested: ExecutionMode,
+    jit_available: bool,
+    allow_jitless_fallback: bool,
+}
+
+fn runtime_modes() -> &'static Mutex<HashMap<usize, RuntimeModeState>> {
+    static MODES: OnceLock<Mutex<HashMap<usize, RuntimeModeState>>> = OnceLock::new();
+    MODES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn write_c_string(destination: &mut [u8], value: &str) {
+    let count = value.as_bytes().len().min(destination.len().saturating_sub(1));
+    destination[..count].copy_from_slice(&value.as_bytes()[..count]);
+    if !destination.is_empty() { destination[count] = 0; }
+}
+
+/// Classifies an APK listing encoded as UTF-8 "path<TAB>size" lines.
+#[no_mangle]
+pub unsafe extern "C" fn stride_app_profile_classify(
+    listing: *const u8, length: usize, out: *mut StrideAppProfile,
+) -> i32 {
+    if listing.is_null() || out.is_null() || length > isize::MAX as usize { return 1; }
+    let bytes = unsafe { slice::from_raw_parts(listing, length) };
+    let Ok(text) = std::str::from_utf8(bytes) else { return 2; };
+    let profile = classify_app_profile(&text.lines().filter_map(|line| {
+        let (path, size) = line.split_once('\\t')?;
+        Some((path.to_owned(), size.trim().parse::<u64>().ok()?))
+    }).collect::<Vec<_>>());
+    let mut result = StrideAppProfile::default();
+    result.native_weight = match profile.weight {
+        stride_dex_runtime::NativeWeight::Light => 0,
+        stride_dex_runtime::NativeWeight::Medium => 1,
+        stride_dex_runtime::NativeWeight::Heavy => 2,
+    };
+    result.needs_native = u8::from(profile.needs_native);
+    result.has_arm64 = u8::from(profile.has_arm64);
+    result.arm64_native_bytes = profile.arm64_native_bytes;
+    write_c_string(&mut result.engines, &profile.engines.join(","));
+    unsafe { out.write(result); }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn stride_runtime_set_jit_available(runtime: *mut AndroidRuntime, available: u8) -> i32 {
+    if runtime.is_null() { return 1; }
+    let Ok(mut modes) = runtime_modes().lock() else { return 2; };
+    let state = modes.entry(runtime as usize).or_insert(RuntimeModeState {
+        requested: ExecutionMode::JitLess, jit_available: false, allow_jitless_fallback: false,
+    });
+    state.jit_available = available != 0;
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn stride_runtime_set_mode(
+    runtime: *mut AndroidRuntime, mode: u8, allow_jitless_fallback: u8,
+) -> i32 {
+    if runtime.is_null() { return 1; }
+    let Some(requested) = ExecutionMode::from_u8(mode) else { return 2; };
+    let Ok(mut modes) = runtime_modes().lock() else { return 3; };
+    let state = modes.entry(runtime as usize).or_insert(RuntimeModeState {
+        requested: ExecutionMode::JitLess, jit_available: false, allow_jitless_fallback: false,
+    });
+    state.requested = requested;
+    state.allow_jitless_fallback = allow_jitless_fallback != 0;
+    let plan = requested.resolve_allowing_fallback(
+        RuntimeCapabilities { jit_available: state.jit_available },
+        state.allow_jitless_fallback,
+    );
+    if plan.effective.is_some() { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn stride_runtime_mode_status(
+    runtime: *const AndroidRuntime, out: *mut StrideModeStatus,
+) -> i32 {
+    if runtime.is_null() || out.is_null() { return 1; }
+    let Ok(modes) = runtime_modes().lock() else { return 2; };
+    let state = modes.get(&(runtime as usize)).copied().unwrap_or(RuntimeModeState {
+        requested: ExecutionMode::JitLess, jit_available: false, allow_jitless_fallback: false,
+    });
+    let plan = state.requested.resolve_allowing_fallback(
+        RuntimeCapabilities { jit_available: state.jit_available },
+        state.allow_jitless_fallback,
+    );
+    let mut result = StrideModeStatus::default();
+    result.requested = state.requested.as_u8();
+    result.effective = plan.effective.map(ExecutionMode::as_u8).unwrap_or(u8::MAX);
+    result.native_backend = match plan.native {
+        NativeExecutionBackend::Interpreter => 0,
+        NativeExecutionBackend::BlockJit => 1,
+        NativeExecutionBackend::Unavailable { .. } => 2,
+    };
+    result.jit_available = u8::from(state.jit_available);
+    result.fell_back = u8::from(plan.fell_back);
+    if let Some(reason) = plan.blocker { write_c_string(&mut result.reason, &reason.to_string()); }
+    unsafe { out.write(result); }
+    0
+}
+
 
 /// Inspect one DEX buffer and return the total class and encoded method counts.
 #[no_mangle]
@@ -85,7 +225,11 @@ pub unsafe extern "C" fn stride_runtime_create(package_name: *const c_char) -> *
     };
 
     let runtime = Box::new(AndroidRuntime::new(pkg));
-    Box::into_raw(runtime)
+    let pointer = Box::into_raw(runtime);
+    if let Ok(mut modes) = runtime_modes().lock() {
+        modes.insert(pointer as usize, RuntimeModeState { requested: ExecutionMode::JitLess, jit_available: false, allow_jitless_fallback: false });
+    }
+    pointer
 }
 
 /// Configure the guest display surface and Android DisplayMetrics before launch.
@@ -598,6 +742,7 @@ pub unsafe extern "C" fn stride_runtime_diagnostics_export(
 #[no_mangle]
 pub unsafe extern "C" fn stride_runtime_destroy(runtime: *mut AndroidRuntime) {
     if !runtime.is_null() {
+        if let Ok(mut modes) = runtime_modes().lock() { modes.remove(&(runtime as usize)); }
         let mut runtime = unsafe { Box::from_raw(runtime) };
         if let Err(error) = runtime.dispatch_teardown_lifecycle() {
             runtime.diagnostics.record(
