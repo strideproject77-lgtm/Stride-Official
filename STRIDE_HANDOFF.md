@@ -1981,3 +1981,41 @@ Repository/branch: `strideproject77-lgtm/Stride-Official`, `main` only. Infinity
 - Added guest `Resources.getDimension/getDimensionPixelSize/getDimensionPixelOffset/getInteger/getBoolean/getDrawable/getDisplayMetrics/getConfiguration`, `Context.getDrawable/getColor`, and ContextCompat/ResourcesCompat (AndroidX and support-v4) drawable/color lookups. Dimensions convert at the runtime's real `DisplayMetrics` density, kept in sync with orientation changes.
 - Not implemented: bag resources (string/int arrays, plurals, styles), `getIdentifier`, `getQuantityString`, `getStringArray`, fractions via `getFraction`, theme attribute resolution, `getString(int, Object...)`.
 - Not claimed: no local compile or test run. Run the Rust workspace tests in CI. Guest `iget` of `DisplayMetrics.density` etc. relies on name-based instance fields and still needs device verification.
+
+
+## 2026-12-01 — Two-mode single runtime: JIT-less / JIT (source-only)
+
+- `mode.rs`: three-mode enum replaced by `ExecutionMode { JitLess, Jit }`, `RuntimeCapabilities { jit_available }`, `NativeExecutionBackend { Interpreter, BlockJit, Unavailable{reason} }`. A JIT request without capability resolves to `Unavailable` (never silently JIT-less); the explicit "Launch anyway" path uses `resolve_allowing_fallback`. `BLOCK_JIT_IMPLEMENTED = false`, so JIT stays unavailable even when executable memory exists until a translator is written.
+- `native_exec.rs`: `NativeExecutor` trait + `InterpreterExecutor` (thin wrapper over `run_aarch64_with_trap_handler`). Native image/process call sites in `native_execution.rs` and the `__cxa_finalize` callback in `bionic.rs` now go through the executor. The trait takes the existing SVC trap closure instead of the spec's `(entry, args) -> u64` because every real call site needs Bionic dispatch.
+- `AndroidRuntime`: `set_execution_mode`, `set_jit_available`, `execution_plan`; `load_native_library` fails with a reason when the plan is Unavailable. Default is JIT-less, so default behaviour is unchanged.
+- FFI: `stride_runtime_set_mode`, `stride_runtime_set_jit_available`, `stride_runtime_mode_status` (`StrideModeStatus`).
+- Swift: `StrideExecutionMode` has `.jitless`/`.jit` with migration of `jitlessP12`/`fullyJitLess`/`externalJIT`/`fullyJit`; `JitAvailabilityProbe` (mmap MAP_JIT + stub run, arm64 device only); launch warning with "Launch JIT-less anyway" (remembered per app); P12 removed from mode selection (Developer Identity settings page untouched).
+- Not done yet (plan steps 4-7): app classifier + heavy-app warning, FPS telemetry banner, unresolved-symbol coverage (Hill Climb/Beach Buggy/Subway/Dr. Driving), interpreter speed work, JitExecutor.
+- Not claimed: nothing here was compiled or run (no Rust/Xcode toolchain in the authoring environment). JIT is not claimed to work.
+
+
+## 2026-12-01 — App native-weight classifier, heavy-app warning, slow-run suggestion (source-only)
+
+- `app_profile.rs`: `classify` over `(path, size)` pairs. No arm64 libs -> Light; arm64 libs -> Medium; known engine library prefixes (unity, il2cpp, flutter, gdx, cocos, godot, UE4, monosgen) or >20 MiB arm64 native payload -> Heavy. `libmain.so` is reported but never heavy alone (needs ELF-import inspection to tell GLES apart). Other-ABI libs set `needs_native` but not `has_arm64`. Base APK and splits are classified together. FFI: `stride_app_profile_classify`.
+- Swift: `AppProfileClassifier` runs at launch (not stored at import; it only reads the zip directory). JIT-less + Heavy shows "Launch anyway / Use JIT mode / Cancel"; "Launch anyway" is remembered per app. `SlowRunMonitor` averages real guest FPS over 5 s; below 10 FPS (100 ms/frame) in JIT-less on a Medium/Heavy app shows a non-blocking banner once per session with the measured values.
+- Swift tests added: `ExecutionModeTests` (migration, classifier via FFI, monitor).
+- Not claimed: nothing was compiled or run. The classifier is a hint only.
+
+
+## 2026-12-04 — Review fixes + libc shim batch 1 (Rust tests run; Swift not compiled)
+
+- `JitAvailabilityProbe`: `pthread_jit_write_protect_np` is looked up with `dlsym` (it is unavailable in the iOS SDK), `MAP_JIT` declared locally, probe steps logged before the stub runs.
+- "Launch JIT-less anyway" is now one-shot: `allowJitlessFallback` is passed to `stride_runtime_set_mode`; the saved per-app mode is no longer overwritten.
+- `SlowRunMonitor` ignores 0-FPS loading samples (starts at the first real frame). Header comment order fixed.
+- `libc_shim.rs` (new): real guest-memory libc for 28 previously unresolved Bionic symbols (`__errno`, `__stack_chk_fail` fails closed, `memchr`, `strdup`, `strtoul/strtoull/strtoll` with ERANGE/EINVAL, fortify `__strlen_chk/__memcpy_chk/__memmove_chk`, `sysconf`, `getauxval`, `posix_memalign` up to 16-byte alignment, `wcslen/wmemchr/wmemset`, mutexattr, `sigemptyset/sigaction/sigaltstack`, no-op `syslog` family, `syscall` -> -1/ENOSYS). Wired through `BionicEnvironment::invoke_abi`.
+- Known limits: signals are accepted but never delivered; mutex kind not modelled; errno is one cell per guest memory, not per thread.
+- Unresolved after this batch (from developer-tests logs): 619 distinct symbols were missing before; this batch covers 28 of them. Next by frequency: `dl_iterate_phdr`, `vsnprintf/vfprintf/fputc` (stdio + varargs), `open/close/read/write/stat/mmap/munmap` (sandbox FS), `__sF`, locale/wide-char family.
+- Tests: `cargo test` workspace passes (dex-runtime 477). Swift/Xcode/CI builds not run. No app is claimed to run further because of this batch; effect must be seen in new device logs.
+
+
+## 2026-12-04 — printf family + native log capture (Rust tests run; nothing device-verified)
+
+- `printf.rs` (new): one C formatter for `sprintf/snprintf/vsprintf/vsnprintf/asprintf/vasprintf`, fortified `__sprintf_chk/__snprintf_chk/__vsprintf_chk/__vsnprintf_chk`, `printf/vprintf`, `__android_log_print/__android_log_vprint/__android_log_write`. Variadic args come from registers + caller stack, or from an AAPCS64 `va_list` that is advanced in guest memory. Flags `-+ #0`, width/precision incl. `*`, `hh h l ll z t j`, `d i u x X o c s p f F e E g G %`. `%n`/`%a` and unknown conversions fail closed. snprintf returns the untruncated length; fortify overflows error out.
+- Previously `printf/sprintf/snprintf` were registered as "unsupported" and `__android_log_*` validated pointers then dropped the message. Now logcat lines and stdout lines are kept in a bounded (512) native log: `BionicEnvironment::native_log_lines()`.
+- Not done: draining `native_log_lines()` into the Swift session log, `fprintf/vfprintf/fputc/fputs` (need FILE/`__sF`), `sscanf/vsscanf`, sandbox file I/O (`open/read/write/stat/mmap`), `dl_iterate_phdr`, locale/wide-char family.
+- Tests: workspace `cargo test` passes (dex-runtime 487). Swift not compiled. No app is claimed to run further.
