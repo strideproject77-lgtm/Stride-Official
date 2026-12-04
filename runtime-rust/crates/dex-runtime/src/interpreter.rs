@@ -343,6 +343,26 @@ impl<'a> ArtVm<'a> {
         }
     }
 
+    /// `Paint.Align.CENTER`, `Bitmap.Config.ARGB_8888`, `ImageView.ScaleType.FIT_XY` ...:
+    /// constants of framework nested enum classes that no app code initializes.
+    fn looks_like_framework_enum_constant(owner: &str, field: &str) -> bool {
+        (owner.starts_with("Landroid/") || owner.starts_with("Ljava/")) && owner.contains('$')
+            && !field.is_empty() && field.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    }
+
+    /// Materializes (once) an enum-like instance with `name`/`ordinal`, so guest code
+    /// that compares or reads it (and runtime handlers matching on `name`) get a stable object.
+    fn framework_enum_constant(&mut self, key: &(String, String)) -> Result<u32, String> {
+        let known = self.static_fields.keys().chain(self.shared_static_fields.iter().flat_map(|f| f.keys()))
+            .filter(|(owner, field)| owner == &key.0 && field != &key.1).count();
+        let id = self.heap.allocate_instance(&key.0).map_err(|e| format!("Enum constant allocation failed: {:?}", e))?;
+        let name = self.heap.allocate_string(&key.1).map_err(|e| format!("Enum name allocation failed: {:?}", e))?;
+        self.heap.set_instance_field(id, "name", Value::Object(name)).map_err(|e| format!("{:?}", e))?;
+        self.heap.set_instance_field(id, "ordinal", Value::Int(known as i32)).map_err(|e| format!("{:?}", e))?;
+        self.write_static_field(key.clone(), Value::Object(id));
+        Ok(id)
+    }
+
     fn get_or_create_class_mirror(&mut self, descriptor: &str) -> Result<u32, String> {
         if let Some(id) = self.class_mirrors.get(descriptor).copied() {
             if self.heap.contains(id) { return Ok(id); }
@@ -1369,7 +1389,12 @@ impl<'a> ArtVm<'a> {
                     // `Integer.TYPE` and friends are the primitive Class mirrors.
                     let val = match crate::framework_core::primitive_type_descriptor(&key.0, &key.1) {
                         Some(primitive) => Value::Object(self.get_or_create_class_mirror(primitive)?),
-                        None => self.read_static_field(&key),
+                        None => match self.read_static_field(&key) {
+                            Value::Int(0) if op == 0x62 && Self::looks_like_framework_enum_constant(&key.0, &key.1) => {
+                                Value::Object(self.framework_enum_constant(&key)?)
+                            }
+                            other => other,
+                        },
                     };
                     if op == 0x61 {
                         rf.write_long(a8, val.as_long()).map_err(|e| format!("Invalid reg {}", e))?;
@@ -3219,6 +3244,24 @@ impl<'a> ArtVm<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn framework_enum_constants_are_stable_named_objects() {
+        assert!(ArtVm::looks_like_framework_enum_constant("Landroid/graphics/Paint$Align;", "CENTER"));
+        assert!(!ArtVm::looks_like_framework_enum_constant("Landroid/os/Build;", "MODEL"));
+        assert!(!ArtVm::looks_like_framework_enum_constant("Lcom/app/Mode$Kind;", "A"));
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let methods = HashMap::new();
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        let key = ("Landroid/graphics/Paint$Align;".to_string(), "CENTER".to_string());
+        let first = vm.framework_enum_constant(&key).unwrap();
+        assert_eq!(vm.read_static_field(&key), Value::Object(first), "cached for identity comparisons");
+        let name = vm.heap.get_instance_field(first, "name").unwrap().as_object().unwrap();
+        assert_eq!(vm.heap.get_string(name).unwrap(), "CENTER");
+    }
+
     #[test]
     fn enum_constants_are_found_by_name_through_static_state() {
         let mut heap = ManagedHeap::default();
