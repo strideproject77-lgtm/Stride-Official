@@ -402,7 +402,7 @@ struct ContentView: View {
     }
 
     private func appIconGrid(_ items: [ImportedAPK]) -> some View {
-        StrideAppIconGrid(columns: 3, columnSpacing: 12, rowSpacing: 20, alignment: .center) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3), alignment: .center, spacing: 20) {
             ForEach(items) { item in packageButton(item) }
         }
     }
@@ -458,12 +458,8 @@ struct ContentView: View {
                     }
                     .pickerStyle(.menu)
                     .tint(accent)
-                    Text(StrideExecutionMode(rawValue: defaultExecutionModeRaw)?.detail ?? StrideExecutionMode.jitless.detail)
+                    Text(StrideExecutionMode.fromStored(defaultExecutionModeRaw)?.detail ?? StrideExecutionMode.jitless.detail)
                         .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
-                    if defaultExecutionModeRaw == StrideExecutionMode.jitlessP12.rawValue && !DeveloperIdentityStore.shared.hasStoredIdentity() {
-                        Button("Import required P12 identity") { showingDeveloperIdentityPage = true }
-                            .font(.system(size: 11, weight: .semibold)).foregroundStyle(accent)
-                    }
                 }
                 .padding(13)
                 .background(panel, in: RoundedRectangle(cornerRadius: 16))
@@ -1109,7 +1105,6 @@ private struct APKDetailSheet: View {
     @State private var showingExecutionScreen = false
     @State private var didAutoLaunch = false
     @State private var isExecutionChromeHidden = false
-    @State private var executionChromeHeight: CGFloat = 0
     @State private var launchTask: Task<Void, Never>?
     @State private var frameScheduler: GuestFrameScheduler?
     @State private var guestFramebufferData: Data?
@@ -1140,6 +1135,16 @@ private struct APKDetailSheet: View {
     @State private var guestDiagnosticPollTicks = 0
     @State private var lastRunLabel = "No previous launch recorded"
     @State private var selectedExecutionModeRaw = "default"
+    @State private var showingJitUnavailableAlert = false
+    @State private var jitUnavailableDetail = ""
+    /// One-shot: set by "Launch JIT-less anyway"; never changes the saved mode for the app.
+    @State private var jitlessFallbackOnce = false
+    @State private var showingHeavyAppAlert = false
+    @State private var heavyAppDetail = ""
+    @State private var appNativeProfile: AppNativeProfile?
+    @State private var activeExecutionMode: StrideExecutionMode = .jitless
+    @State private var slowRunMonitor = SlowRunMonitor()
+    @State private var slowRunAlert: SlowRunMonitor.Alert?
     @State private var showingIdentitySettings = false
     let accent: Color
     let canvas: Color
@@ -1307,21 +1312,17 @@ private struct APKDetailSheet: View {
                             }
                             .pickerStyle(.menu)
                             .tint(accent)
-                            Text(StrideExecutionMode(rawValue: selectedExecutionModeRaw)?.detail ?? StrideExecutionMode.jitless.detail)
+                            Text(StrideExecutionMode.fromStored(selectedExecutionModeRaw)?.detail ?? StrideExecutionMode.jitless.detail)
                                 .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
                             Text("This setting applies only to this app. Choose Default to follow the global setting.")
                                 .font(.system(size: 9, weight: .medium)).foregroundStyle(muted)
-                            if selectedExecutionModeRaw == StrideExecutionMode.jitlessP12.rawValue && !DeveloperIdentityStore.shared.hasStoredIdentity() {
-                                Button("Import required P12 identity") { showingIdentitySettings = true }
-                                    .font(.system(size: 11, weight: .semibold)).foregroundStyle(accent)
-                            }
                         }
                         .padding(13)
                         .background(panel, in: RoundedRectangle(cornerRadius: 14))
                         .onChange(of: selectedExecutionModeRaw) { newValue in
                             if newValue == "default" {
                                 StrideExecutionPreferences.clearOverride(for: item.fileURL)
-                            } else if let mode = StrideExecutionMode(rawValue: newValue) {
+                            } else if let mode = StrideExecutionMode.fromStored(newValue) {
                                 StrideExecutionPreferences.setOverride(mode, for: item.fileURL)
                             }
                         }
@@ -1545,6 +1546,37 @@ private struct APKDetailSheet: View {
                             .frame(width: viewport.size.width, height: viewport.size.height)
                     }
 
+                if let slow = slowRunAlert {
+                    VStack {
+                        Spacer()
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Slow in JIT-less. Try JIT mode.")
+                                    .font(.system(size: 12, weight: .bold)).foregroundStyle(.white)
+                                Text(String(format: "Measured %.1f FPS (%.0f ms/frame) over %d s", slow.averageFPS, slow.averageFrameMilliseconds, Int(slow.windowSeconds)))
+                                    .font(.system(size: 10, weight: .medium)).foregroundStyle(.white.opacity(0.8))
+                            }
+                            Spacer(minLength: 6)
+                            Button("Use JIT") {
+                                StrideExecutionPreferences.setOverride(.jit, for: item.fileURL)
+                                selectedExecutionModeRaw = StrideExecutionMode.jit.rawValue
+                                slowRunAlert = nil
+                                closeExecutionSession()
+                            }
+                            .font(.system(size: 12, weight: .bold)).foregroundStyle(.black)
+                            .padding(.horizontal, 12).frame(height: 32)
+                            .background(accent, in: Capsule())
+                            Button { slowRunAlert = nil } label: {
+                                Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundStyle(.white.opacity(0.8))
+                                    .frame(width: 32, height: 32)
+                            }
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 14))
+                        .padding(.horizontal, 12).padding(.bottom, 18)
+                    }
+                }
+
                 if !isExecutionChromeHidden {
                     VStack(spacing: 6) {
                         HStack(spacing: 10) {
@@ -1552,7 +1584,7 @@ private struct APKDetailSheet: View {
                                 HStack(spacing: 5) {
                                     Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
                                     Text("Close").font(.system(size: 12, weight: .semibold))
-                                }.foregroundStyle(.white).frame(minHeight: 40).contentShape(Rectangle())
+                                }.foregroundStyle(.white)
                             }.buttonStyle(.plain)
                             Circle().fill(executionStatusColor).frame(width: 7, height: 7)
                             Text(executionStatusText).font(.system(size: 10, weight: .semibold))
@@ -1561,18 +1593,18 @@ private struct APKDetailSheet: View {
                             executionMetric("FPS", value: liveFPSLabel)
                             executionMetric("TOUCH MS", value: touchLatencyLabel)
                             Button { guestInputText = ""; showingGuestKeyboard = true; guestKeyboardFocused = true } label: {
-                                Image(systemName: "keyboard").font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.85)).frame(width: 40, height: 40)
-                                    .contentShape(Rectangle())
+                                Image(systemName: "keyboard").font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
                             }.buttonStyle(.plain).accessibilityLabel("Open guest text keyboard")
                             Button { withAnimation(.easeInOut(duration: 0.18)) { isExecutionChromeHidden = true } } label: {
-                                Image(systemName: "eye.slash").font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.85)).frame(width: 40, height: 40)
-                                    .contentShape(Rectangle())
+                                Image(systemName: "eye.slash").font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
                             }.buttonStyle(.plain).accessibilityLabel("Hide execution status bar")
                         }
                         HStack(spacing: 10) {
-                            Text("RAM \(resourceGigabyteValue(liveResourceSnapshot?.footprintBytes))/\(resourceGigabyteValue(liveResourceSnapshot?.memoryLimitBytes)) GB")
+                            Text("DEVICE \(resourceMemoryLabel(liveResourceSnapshot?.totalBytes))")
+                            Text("HEADROOM \(resourceMemoryLabel(liveResourceSnapshot?.availableBytes))")
+                            Text("STRIDE \(resourceMemoryLabel(liveResourceSnapshot?.residentBytes))")
                             Text("CPU \(liveResourceSnapshot?.cpuPercent.map { String(format: "%.0f%%", $0) } ?? "--")")
                             Spacer(minLength: 0)
                             HStack(spacing: 4) {
@@ -1585,23 +1617,10 @@ private struct APKDetailSheet: View {
                         .lineLimit(1).minimumScaleFactor(0.65)
                     }
                     .padding(.horizontal, 14)
-                    // The GeometryReader ignores safe areas, so its own inset is 0 in
-                    // portrait and the bar sat under the notch/Dynamic Island. Read
-                    // the real inset from the window instead.
-                    .padding(.top, max(viewport.safeAreaInsets.top, Self.windowTopSafeInset()) + 6)
-                    .padding(.bottom, 6)
-                    .background(GeometryReader { bar in
-                        Color.clear.onAppear { executionChromeHeight = bar.size.height }
-                            .onChange(of: bar.size.height) { executionChromeHeight = $0 }
-                    })
-                    .background {
-                        Rectangle()
-                            .fill(.ultraThinMaterial)
-                            .overlay(Color.black.opacity(0.56))
-                            .ignoresSafeArea(edges: .top)
-                    }
+                    .padding(.top, viewport.safeAreaInsets.top + 8)
+                    .padding(.bottom, 8)
+                    .background(.ultraThinMaterial).background(Color.black.opacity(0.56))
                     .transition(.move(edge: .top).combined(with: .opacity))
-                    .zIndex(10)
                 }
             }
             .frame(width: viewport.size.width, height: viewport.size.height)
@@ -1635,16 +1654,33 @@ private struct APKDetailSheet: View {
         .preferredColorScheme(.dark)
         .onAppear { selectedExecutionModeRaw = StrideExecutionPreferences.override(for: item.fileURL)?.rawValue ?? "default" }
         .sheet(isPresented: $showingLogShare) { if let logExportURL { ActivityViewController(activityItems: [logExportURL]) } }
+        .alert("Heavy native app", isPresented: $showingHeavyAppAlert) {
+            Button("Launch anyway") {
+                StrideExecutionPreferences.acknowledgeHeavyWarning(for: item.fileURL)
+                startGame()
+            }
+            Button("Use JIT mode") {
+                StrideExecutionPreferences.setOverride(.jit, for: item.fileURL)
+                selectedExecutionModeRaw = StrideExecutionMode.jit.rawValue
+                startGame()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This app uses heavy native code. JIT-less mode may run slowly. Enable JIT for best results. \(heavyAppDetail)")
+        }
+        .alert("JIT is not enabled", isPresented: $showingJitUnavailableAlert) {
+            Button("Launch JIT-less anyway") {
+                // Only this launch falls back; the app keeps its JIT preference.
+                jitlessFallbackOnce = true
+                startGame()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Enable JIT with your JIT enabler, then retry. \(jitUnavailableDetail)")
+        }
         .sheet(isPresented: $showingIdentitySettings) {
             DeveloperIdentitySettingsView(accent: accent, background: canvas, panel: panel, muted: muted)
         }
-    }
-
-    private static func windowTopSafeInset() -> CGFloat {
-        UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .first(where: { $0.isKeyWindow })?.safeAreaInsets.top ?? 0
     }
 
     private func closeExecutionSession() {
@@ -1675,17 +1711,28 @@ private struct APKDetailSheet: View {
     private func startGame() {
                         let mode = selectedExecutionModeRaw == "default"
                             ? StrideExecutionPreferences.defaultMode
-                            : (StrideExecutionMode(rawValue: selectedExecutionModeRaw) ?? StrideExecutionPreferences.defaultMode)
-                        if mode == .externalJIT {
-                            executionError = "External JIT is selected, but Stride does not yet have a supported external JIT provider/authorization adapter on this device. Choose a JIT-less mode for now."
-                            lastRunLabel = "Blocked · external JIT provider unavailable"
+                            : (StrideExecutionMode.fromStored(selectedExecutionModeRaw) ?? StrideExecutionPreferences.defaultMode)
+                        let nativeProfile = AppProfileClassifier.classify(packageURLs: [item.fileURL] + item.splitAPKURLs)
+                        appNativeProfile = nativeProfile
+                        if mode == .jitless, nativeProfile.weight == .heavy,
+                           !StrideExecutionPreferences.heavyWarningAcknowledged(for: item.fileURL) {
+                            heavyAppDetail = nativeProfile.summary
+                            showingHeavyAppAlert = true
                             return
                         }
-                        if mode == .jitlessP12 && !DeveloperIdentityStore.shared.hasStoredIdentity() {
-                            executionError = "This app is set to JIT-less + P12, but no valid P12 identity is stored. Import it in Settings → Developer Identity first. P12 storage does not itself enable JIT or executable signing."
-                            lastRunLabel = "Blocked · P12 identity required"
+                        // Real capability probe at launch time; never assumed.
+                        let allowFallback = jitlessFallbackOnce
+                        jitlessFallbackOnce = false
+                        let jitProbe = mode == .jit ? JitAvailabilityProbe.run() : nil
+                        if mode == .jit, jitProbe?.available != true, !allowFallback {
+                            jitUnavailableDetail = jitProbe?.detail ?? ""
+                            lastRunLabel = "Blocked · JIT is not enabled"
+                            showingJitUnavailableAlert = true
                             return
                         }
+                        activeExecutionMode = (mode == .jit && jitProbe?.available != true) ? .jitless : mode
+                        slowRunMonitor.reset()
+                        slowRunAlert = nil
                         showingExecutionScreen = true
                         launchTask = Task {
                             isExecuting = true
@@ -1711,9 +1758,9 @@ private struct APKDetailSheet: View {
                             )
                             logExportURL = diagnostics.currentSessionLogURL
                             appendSessionLog("[SESSION] Force execution requested for \(item.displayName)")
-                            appendSessionLog("[MODE] \(mode.title) · backend=managed interpreter/JIT-less")
-                            if mode == .jitlessP12 {
-                                appendSessionLog("[MODE] P12 identity is stored separately; this does not activate JIT or native executable signing")
+                            appendSessionLog("[MODE] requested=\(mode.title) · managed backend=interpreter")
+                            if let jitProbe {
+                                appendSessionLog("[MODE] JIT probe: \(jitProbe.available ? "available" : "unavailable") — \(jitProbe.detail)")
                             }
                             appendSessionLog("[SESSION] Started: \(Date().formatted(date: .abbreviated, time: .standard))")
                             do {
@@ -1733,7 +1780,10 @@ private struct APKDetailSheet: View {
                                 let res = try await backend.launch(
                                     packageAt: item.fileURL,
                                     displayWidth: guestDisplayWidth,
-                                    displayHeight: guestDisplayHeight
+                                    displayHeight: guestDisplayHeight,
+                                    executionMode: mode,
+                                    jitAvailable: jitProbe?.available ?? false,
+                                    allowJitlessFallback: allowFallback
                                 ) { line in
                                     Task { @MainActor in appendSessionLog(line) }
                                 }
@@ -1791,7 +1841,16 @@ private struct APKDetailSheet: View {
                                             return
                                         }
                                         guestPumpInFlight = false
-                                        if let fps = update.fps { liveGuestFPS = fps }
+                                        if let fps = update.fps {
+                                            liveGuestFPS = fps
+                                            if activeExecutionMode == .jitless,
+                                               let profile = appNativeProfile, profile.weight != .light,
+                                               let slow = slowRunMonitor.record(fps: fps, at: ProcessInfo.processInfo.systemUptime) {
+                                                slowRunAlert = slow
+                                                appendSessionLog(String(format: "[PERF] Slow in JIT-less: average %.1f FPS (%.0f ms/frame) over %d s; suggesting JIT mode",
+                                                                        slow.averageFPS, slow.averageFrameMilliseconds, Int(slow.windowSeconds)))
+                                            }
+                                        }
                                         if update.status == 0 {
                                             if update.delivered > 0 {
                                                 appendSessionLog("[INPUT] Delivered \(update.delivered) Android touch event(s) to the guest Activity")
@@ -1872,8 +1931,6 @@ private struct APKDetailSheet: View {
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .local)
                         .onChanged { value in
-                            // Taps on the status bar belong to its buttons, never the guest.
-                            if !isExecutionChromeHidden, value.startLocation.y < executionChromeHeight { return }
                             guard let point = guestSurfacePoint(
                                 value.location,
                                 container: geometry.size,
@@ -1885,7 +1942,6 @@ private struct APKDetailSheet: View {
                             measureGuestTouchDispatch(action: action, point: point)
                         }
                         .onEnded { value in
-                            if !isExecutionChromeHidden, value.startLocation.y < executionChromeHeight { return }
                             if let point = guestSurfacePoint(
                                 value.location,
                                 container: geometry.size,
@@ -1922,8 +1978,8 @@ private struct APKDetailSheet: View {
 
     private var performanceStatus: StridePerformanceLevel {
         guard let metrics = liveResourceSnapshot else { return .measuring }
-        let total = max(metrics.memoryLimitBytes, 1)
-        let residentRatio = Double(metrics.footprintBytes) / Double(total)
+        let total = max(metrics.totalBytes, 1)
+        let residentRatio = Double(metrics.residentBytes) / Double(total)
         let headroomIsKnown = metrics.availableBytes > 0
         let headroom = metrics.availableBytes
         let thermal = metrics.thermalState
@@ -1962,9 +2018,12 @@ private struct APKDetailSheet: View {
         }
     }
 
-    private func resourceGigabyteValue(_ bytes: UInt64?) -> String {
+    private func resourceMemoryLabel(_ bytes: UInt64?) -> String {
         guard let bytes, bytes > 0 else { return "--" }
-        return String(format: "%.2f", Double(bytes) / 1_073_741_824.0)
+        let megabytes = Double(bytes) / 1_048_576.0
+        return megabytes >= 1024
+            ? String(format: "%.1fG", megabytes / 1024.0)
+            : String(format: "%.0fM", megabytes)
     }
 
     private var executionStatusColor: Color {
@@ -2494,54 +2553,34 @@ private enum StridePerformanceLevel {
 }
 
 private struct StrideResourceSnapshot {
-    let memoryLimitBytes: UInt64
+    let totalBytes: UInt64
     let availableBytes: UInt64
-    let footprintBytes: UInt64
+    let residentBytes: UInt64
     let processCPUTimeNanoseconds: UInt64
     var cpuPercent: Double?
     let thermalState: ProcessInfo.ThermalState
 
     static func capture() -> StrideResourceSnapshot? {
-        // Keep the lightweight task-basic query for cumulative CPU time.
-        var basicInfo = mach_task_basic_info()
-        var basicCount = mach_msg_type_number_t(
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(
             MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size
         )
-        let basicResult = withUnsafeMutablePointer(to: &basicInfo) { pointer in
-            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(basicCount)) {
-                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &basicCount)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
             }
         }
-        guard basicResult == KERN_SUCCESS else { return nil }
-
-        // phys_footprint is the memory charged to this app by iOS. Pair it
-        // with os_proc_available_memory(), which reports remaining bytes
-        // before the current process memory limit, to derive the live limit.
-        var vmInfo = task_vm_info_data_t()
-        var vmCount = mach_msg_type_number_t(
-            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size
-        )
-        let vmResult = withUnsafeMutablePointer(to: &vmInfo) { pointer in
-            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(vmCount)) {
-                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &vmCount)
-            }
-        }
-        guard vmResult == KERN_SUCCESS else { return nil }
-
-        let footprintBytes = UInt64(vmInfo.phys_footprint)
-        let availableBytes = UInt64(os_proc_available_memory())
-        let memoryLimitBytes = footprintBytes &+ availableBytes
+        guard result == KERN_SUCCESS else { return nil }
         let userNanoseconds =
-            UInt64(max(0, Int(basicInfo.user_time.seconds))) * 1_000_000_000 +
-            UInt64(max(0, Int(basicInfo.user_time.microseconds))) * 1_000
+            UInt64(max(0, Int(info.user_time.seconds))) * 1_000_000_000 +
+            UInt64(max(0, Int(info.user_time.microseconds))) * 1_000
         let systemNanoseconds =
-            UInt64(max(0, Int(basicInfo.system_time.seconds))) * 1_000_000_000 +
-            UInt64(max(0, Int(basicInfo.system_time.microseconds))) * 1_000
-
+            UInt64(max(0, Int(info.system_time.seconds))) * 1_000_000_000 +
+            UInt64(max(0, Int(info.system_time.microseconds))) * 1_000
         return StrideResourceSnapshot(
-            memoryLimitBytes: memoryLimitBytes,
-            availableBytes: availableBytes,
-            footprintBytes: footprintBytes,
+            totalBytes: ProcessInfo.processInfo.physicalMemory,
+            availableBytes: UInt64(os_proc_available_memory()),
+            residentBytes: UInt64(info.resident_size),
             processCPUTimeNanoseconds: userNanoseconds &+ systemNanoseconds,
             cpuPercent: nil,
             thermalState: ProcessInfo.processInfo.thermalState
