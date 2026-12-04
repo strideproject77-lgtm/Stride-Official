@@ -273,21 +273,29 @@ fn register_string(jni: &mut JniNativeRegistry) {
             text(env, args, 2, "replacement")?);
         string(env, &value.replace(&from, &to))
     });
-    define!(jni, S, "replaceAll", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", |env, args| {
-        let value = text(env, args, 0, "String receiver")?;
-        let pattern = from_units(&literal_pattern(&text(env, args, 1, "regex")?)?);
-        let replacement = text(env, args, 2, "replacement")?;
-        if replacement.contains('$') || replacement.contains('\\') {
-            return Err("java.util.regex.PatternSyntaxException: group references in replacements are not supported".into());
-        }
-        string(env, &value.replace(&pattern, &replacement))
+    for (name, all) in [("replaceAll", true), ("replaceFirst", false)] {
+        define!(jni, S, name, "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", move |env, args| {
+            let value = text(env, args, 0, "String receiver")?;
+            let regex = crate::regex::compile(&text(env, args, 1, "regex")?, 0)?;
+            let replacement = text(env, args, 2, "replacement")?;
+            string(env, &crate::regex::replace(&regex, &value, &replacement, all)?)
+        });
+    }
+    define!(jni, S, "matches", "(Ljava/lang/String;)Z", |env, args| {
+        let value: Vec<char> = text(env, args, 0, "String receiver")?.chars().collect();
+        let regex = crate::regex::compile(&text(env, args, 1, "regex")?, 0)?;
+        Ok(Some(Value::Int(i32::from(regex.match_at(&value, 0, true).is_some()))))
     });
     for proto in ["(Ljava/lang/String;)[Ljava/lang/String;", "(Ljava/lang/String;I)[Ljava/lang/String;"] {
         define!(jni, S, "split", proto, move |env, args| {
-            let value = units(&text(env, args, 0, "String receiver")?);
-            let separator = literal_pattern(&text(env, args, 1, "regex")?)?;
+            let receiver = text(env, args, 0, "String receiver")?;
+            let pattern = text(env, args, 1, "regex")?;
             let limit = if args.len() > 2 { int(args, 2) } else { 0 };
-            let parts: Vec<String> = split(&value, &separator, limit).iter().map(|part| from_units(part)).collect();
+            // Plain separators keep the exact UTF-16 fast path; real regexes use the engine.
+            let parts: Vec<String> = match literal_pattern(&pattern) {
+                Ok(separator) => split(&units(&receiver), &separator, limit).iter().map(|part| from_units(part)).collect(),
+                Err(_) => { let regex = crate::regex::compile(&pattern, 0)?; crate::regex::split(&regex, &receiver, limit) }
+            };
             string_array(env, &parts)
         });
     }
@@ -660,8 +668,9 @@ mod tests {
         assert_eq!(split(&mut heap, "1.5.2", "\\.", None), ["1", "5", "2"]);
         assert_eq!(split(&mut heap, "", ",", None), [""]);
         let (value, pattern) = (heap.allocate_string("a1b").unwrap(), heap.allocate_string("[0-9]").unwrap());
-        assert!(call(&jni, &mut heap, "Ljava/lang/String;", "split", "(Ljava/lang/String;)[Ljava/lang/String;",
-            &[Value::Object(value), Value::Object(pattern)]).is_err(), "real regex is reported, not guessed");
+        let parts = call(&jni, &mut heap, "Ljava/lang/String;", "split", "(Ljava/lang/String;)[Ljava/lang/String;",
+            &[Value::Object(value), Value::Object(pattern)]).unwrap().unwrap().as_object().unwrap();
+        assert_eq!(heap.array_length(parts).unwrap(), 2, "a1b splits on the digit class: [a, b]");
     }
 
     #[test]
