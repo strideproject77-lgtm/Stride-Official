@@ -3364,6 +3364,7 @@ impl AndroidRuntime {
             .find_method(&activity_class, "onTouchEvent", "(Landroid/view/MotionEvent;)Z");
         let mut delivered = 0usize;
         let mut had_events = false;
+        let mut needs_redraw_for_input = false;
         let mut first_event_enqueued_at = None;
 
         while delivered < max_events {
@@ -3378,6 +3379,10 @@ impl AndroidRuntime {
             self.cocos2dx_bridge.dispatch_motion_event(&event);
             first_event_enqueued_at.get_or_insert(event.host_enqueued_at);
             had_events = true;
+            // ACTION_MOVE updates gesture state but should not force a full-surface
+            // rasterization and 13 MiB framebuffer copy on every swipe sample.
+            // The View's invalidate() flag below still requests a frame when needed.
+            if event.action != ACTION_MOVE { needs_redraw_for_input = true; }
             let pointer = event.pointers.first();
             let x = pointer.map(|p| p.x).unwrap_or(0.0);
             let y = pointer.map(|p| p.y).unwrap_or(0.0);
@@ -3588,11 +3593,11 @@ impl AndroidRuntime {
                 .map(|value| value.as_int() != 0).unwrap_or(false)
         });
         let refresh_due = self.last_surface_render
-            .map_or(true, |at| at.elapsed() >= std::time::Duration::from_millis(200));
+            .map_or(true, |at| at.elapsed() >= std::time::Duration::from_millis(1_000));
         let guest_frame_ticked = if had_events || runnable_callbacks_executed || invalidated || refresh_due {
             self.tick_guest_custom_views(step_budget)?
         } else { false };
-        if had_events || guest_frame_ticked || runnable_callbacks_executed || invalidated || refresh_due {
+        if needs_redraw_for_input || guest_frame_ticked || runnable_callbacks_executed || invalidated || refresh_due {
             self.render_active_activity_surface()
                 .map_err(|error| format!("Guest redraw after input/frame failed: {error}"))?;
             if let Some(enqueued_at) = first_event_enqueued_at {

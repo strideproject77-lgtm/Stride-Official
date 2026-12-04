@@ -137,7 +137,7 @@ final class APKRuntimeSession: @unchecked Sendable {
         defer { lock.unlock() }
         guard let runtime else { return nil }
         let required = stride_runtime_diagnostics_export(runtime, nil, 0)
-        guard required > 1, required <= 1_048_576 else { return nil }
+        guard required > 1, required <= 8 * 1_048_576 else { return nil }
         var buffer = [CChar](repeating: 0, count: Int(required))
         let written = buffer.withUnsafeMutableBufferPointer { storage in
             stride_runtime_diagnostics_export(runtime, storage.baseAddress, storage.count)
