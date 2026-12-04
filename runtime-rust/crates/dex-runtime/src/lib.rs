@@ -33,6 +33,8 @@ mod framework_core;
 mod collections;
 mod java_lang;
 mod java_util;
+pub mod regex;
+mod java_regex;
 mod display_jni;
 pub mod sandbox_fs;
 mod string_builder;
