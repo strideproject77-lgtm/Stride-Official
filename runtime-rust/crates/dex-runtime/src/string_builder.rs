@@ -1,11 +1,11 @@
 //! `java.lang.StringBuilder` / `StringBuffer`. The buffer lives on the guest
-//! object (`mStrideBuilderValue`), so builders stay independent and traceable.
+//! object (`__stride_builder_value`), so builders stay independent and traceable.
 //! Indices are UTF-16 code units like Java.
 use crate::java_lang::{double_to_string, float_to_string, from_units, stringify, units};
 use crate::jni::{JniEnv, JniNativeRegistry};
 use crate::types::Value;
 
-const FIELD: &str = "mStrideBuilderValue";
+const FIELD: &str = "__stride_builder_value";
 
 /// Current contents of a builder (empty when it was never constructed).
 pub(crate) fn contents(env: &JniEnv<'_>, id: u32) -> String {
