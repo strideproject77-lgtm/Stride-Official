@@ -489,11 +489,13 @@ impl<'a> Canvas<'a> {
                     // Region the text can touch, in surface pixels; used to prove CoreGraphics
                     // really painted something (it can silently draw nothing).
                     let reach = effective_text_size * (bytes.len() as f32 * 0.7 + 0.5);
+                    let draw_x_f = draw_x as f32;
+                    let draw_baseline_f = draw_baseline as f32;
                     let region = (
-                        (draw_x - effective_text_size * 0.2).max(0.0) as usize,
-                        (draw_baseline - effective_text_size * 1.1).max(0.0) as usize,
-                        (draw_x + reach).max(0.0) as usize,
-                        (draw_baseline + effective_text_size * 0.4).max(0.0) as usize,
+                        (draw_x_f - effective_text_size * 0.2).max(0.0) as usize,
+                        (draw_baseline_f - effective_text_size * 1.1).max(0.0) as usize,
+                        (draw_x_f + reach).max(0.0) as usize,
+                        (draw_baseline_f + effective_text_size * 0.4).max(0.0) as usize,
                     );
                     let before = self.copy_region(region);
                     CGContextShowTextAtPoint(context, draw_x as f64, draw_baseline as f64, bytes.as_ptr().cast(), bytes.len());
