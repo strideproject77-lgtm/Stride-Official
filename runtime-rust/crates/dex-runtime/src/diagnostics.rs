@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum retained diagnostic events per runtime session.
-pub const DEFAULT_EVENT_CAPACITY: usize = 8192;
+pub const DEFAULT_EVENT_CAPACITY: usize = 32_768;
 /// Maximum unique unresolved symbols retained in each summary list.
 pub const DEFAULT_MISSING_SYMBOL_CAPACITY: usize = 4096;
 

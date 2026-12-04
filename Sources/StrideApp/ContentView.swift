@@ -1113,6 +1113,7 @@ private struct APKDetailSheet: View {
     @State private var guestTouchActive = false
     @State private var touchResponseMilliseconds: Double?
     @State private var liveGuestFPS: Float?
+    @State private var liveFrameMilliseconds: Float?
     @State private var guestPumpInFlight = false
     @State private var liveResourceSnapshot: StrideResourceSnapshot?
     @State private var lastGuestTouchDiagnostic = ""
@@ -1152,6 +1153,13 @@ private struct APKDetailSheet: View {
     let raised: Color
     let muted: Color
     var autoLaunchOnAppear: Bool = false
+
+    private var executionWindowSafeAreaInsets: UIEdgeInsets {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)?.safeAreaInsets ?? .zero
+    }
 
     private var packageSizeLabel: String {
         let manager = FileManager.default
@@ -1579,26 +1587,30 @@ private struct APKDetailSheet: View {
 
                 if !isExecutionChromeHidden {
                     VStack(spacing: 6) {
-                        HStack(spacing: 10) {
+                        HStack(spacing: 6) {
                             Button { closeExecutionSession() } label: {
                                 HStack(spacing: 5) {
                                     Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
                                     Text("Close").font(.system(size: 12, weight: .semibold))
                                 }.foregroundStyle(.white)
+                                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                             }.buttonStyle(.plain)
                             Circle().fill(executionStatusColor).frame(width: 7, height: 7)
                             Text(executionStatusText).font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.88)).lineLimit(1).minimumScaleFactor(0.75)
                             Spacer(minLength: 6)
                             executionMetric("FPS", value: liveFPSLabel)
+                            executionMetric("FRAME MS", value: liveFrameMillisecondsLabel)
                             executionMetric("TOUCH MS", value: touchLatencyLabel)
                             Button { guestInputText = ""; showingGuestKeyboard = true; guestKeyboardFocused = true } label: {
                                 Image(systemName: "keyboard").font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
+                                    .foregroundStyle(.white.opacity(0.85)).frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }.buttonStyle(.plain).accessibilityLabel("Open guest text keyboard")
                             Button { withAnimation(.easeInOut(duration: 0.18)) { isExecutionChromeHidden = true } } label: {
                                 Image(systemName: "eye.slash").font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.85)).frame(width: 30, height: 30)
+                                    .foregroundStyle(.white.opacity(0.85)).frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }.buttonStyle(.plain).accessibilityLabel("Hide execution status bar")
                         }
                         HStack(spacing: 10) {
@@ -1616,10 +1628,13 @@ private struct APKDetailSheet: View {
                         .foregroundStyle(.white.opacity(0.78))
                         .lineLimit(1).minimumScaleFactor(0.65)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.top, viewport.safeAreaInsets.top + 8)
+                    .padding(.horizontal, max(executionWindowSafeAreaInsets.left, executionWindowSafeAreaInsets.right) + 14)
+                    .padding(.top, executionWindowSafeAreaInsets.top + 8)
                     .padding(.bottom, 8)
                     .background(.ultraThinMaterial).background(Color.black.opacity(0.56))
+                    .contentShape(Rectangle())
+                    .allowsHitTesting(true)
+                    .zIndex(20)
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
@@ -1695,6 +1710,7 @@ private struct APKDetailSheet: View {
         liveResourceSnapshot = nil
         touchResponseMilliseconds = nil
         liveGuestFPS = nil
+        liveFrameMilliseconds = nil
         showingGuestKeyboard = false
         guestKeyboardFocused = false
         guestFramebufferData = nil
@@ -1813,6 +1829,8 @@ private struct APKDetailSheet: View {
                                 lastRunLabel = "Runtime retained · \(Date().formatted(date: .abbreviated, time: .shortened))"
                                 var lastResourceSampleAt = CACurrentMediaTime()
                                 var previousResourceSample: StrideResourceSnapshot? = liveResourceSnapshot
+                                var lastTelemetrySampleAt = CACurrentMediaTime()
+                                var previousTelemetryFrameCount = res.session.guestFrameStats().count
                                 let scheduler = GuestFrameScheduler { _ in
                                     guestDiagnosticPollTicks += 1
                                     if guestDiagnosticPollTicks >= 120 {
@@ -1820,6 +1838,17 @@ private struct APKDetailSheet: View {
                                         captureRuntimeDiagnosticDeltaAsync(res.session)
                                     }
                                     let now = CACurrentMediaTime()
+                                    if now - lastTelemetrySampleAt >= 1.0 {
+                                        let elapsed = max(0.001, now - lastTelemetrySampleAt)
+                                        let frameStats = res.session.guestFrameStats()
+                                        let producedFrames = frameStats.count >= previousTelemetryFrameCount
+                                            ? frameStats.count - previousTelemetryFrameCount : 0
+                                        liveGuestFPS = Float(producedFrames) / Float(elapsed)
+                                        liveFrameMilliseconds = producedFrames > 0
+                                            ? Float(elapsed * 1_000) / Float(producedFrames) : nil
+                                        previousTelemetryFrameCount = frameStats.count
+                                        lastTelemetrySampleAt = now
+                                    }
                                     if now - lastResourceSampleAt >= 1.0 {
                                         if var sample = StrideResourceSnapshot.capture() {
                                             if let previous = previousResourceSample {
@@ -1843,6 +1872,7 @@ private struct APKDetailSheet: View {
                                         guestPumpInFlight = false
                                         if let fps = update.fps {
                                             liveGuestFPS = fps
+                                            liveFrameMilliseconds = fps > 0 ? 1_000 / fps : nil
                                             if activeExecutionMode == .jitless,
                                                let profile = appNativeProfile, profile.weight != .light,
                                                let slow = slowRunMonitor.record(fps: fps, at: ProcessInfo.processInfo.systemUptime) {
@@ -2043,6 +2073,11 @@ private struct APKDetailSheet: View {
         return String(format: "%.0f", fps)
     }
 
+    private var liveFrameMillisecondsLabel: String {
+        guard let value = liveFrameMilliseconds, value.isFinite, value > 0 else { return "--" }
+        return String(format: "%.1f", value)
+    }
+
     // Per-input sample from Rust: queue enqueue -> guest callback processing -> guest surface redraw.
     // No touch or no guest response means no fabricated value is displayed.
     private var touchLatencyLabel: String {
@@ -2232,8 +2267,8 @@ private struct APKDetailSheet: View {
     private func appendSessionLog(_ message: String) {
         let stamp = ISO8601DateFormatter().string(from: Date())
         sessionLogLines.append("[\(stamp)] \(message)")
-        if sessionLogLines.count > 2_000 {
-            sessionLogLines.removeFirst(sessionLogLines.count - 2_000)
+        if sessionLogLines.count > 32_768 {
+            sessionLogLines.removeFirst(sessionLogLines.count - 32_768)
         }
         let upper = message.uppercased()
         let isNativeCrash = upper.contains("FATAL SIGNAL") || upper.contains("SIGSEGV") ||

@@ -53,7 +53,7 @@ final class StrideDiagnostics: ObservableObject {
     private var lastSessionAPKName: String?
     private let flushBatchSize = 16
     private var sequence: UInt64 = 0
-    private let capacity = 8192
+    private let capacity = 32_768
     private var sessionStartedAt = Date()
     private var sessionIsActive = false
     private var lifecycleObservers: [NSObjectProtocol] = []
