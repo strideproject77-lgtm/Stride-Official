@@ -98,7 +98,7 @@ pub unsafe extern "C" fn stride_app_profile_classify(
     let bytes = unsafe { slice::from_raw_parts(listing, length) };
     let Ok(text) = std::str::from_utf8(bytes) else { return 2; };
     let profile = classify_app_profile(&text.lines().filter_map(|line| {
-        let (path, size) = line.split_once('\\t')?;
+        let (path, size) = line.split_once('\t')?;
         Some((path.to_owned(), size.trim().parse::<u64>().ok()?))
     }).collect::<Vec<_>>());
     let mut result = StrideAppProfile::default();
