@@ -307,6 +307,18 @@ impl BionicEnvironment {
         self.libc.lock().map(|state| state.log_lines.iter().cloned().collect()).unwrap_or_default()
     }
 
+    /// Removes and returns native log lines produced since the last call (oldest first).
+    pub fn drain_native_log_lines(&self) -> Vec<String> {
+        self.libc.lock().map(|mut state| state.log_lines.drain(..).collect()).unwrap_or_default()
+    }
+
+    /// Points native file I/O at the app's private storage. Without it every path is refused.
+    pub fn set_sandbox(&self, root: crate::sandbox_fs::StorageRoot, package: &str) {
+        if let Ok(mut state) = self.libc.lock() {
+            state.fs.sandbox = Some(crate::libc_fs::Sandbox { root, package: package.to_owned() });
+        }
+    }
+
     pub fn abi_call_id(&self, name: &str) -> Option<u16> {
         self.abi_call_names.get(name).copied()
     }
@@ -1345,6 +1357,9 @@ impl BionicEnvironment {
 
         for (name, arguments, returns) in crate::printf::PRINTF_ABI {
             self.register_guest_memory_abi(name, arguments, *returns).expect("static printf ABI table fits");
+        }
+        for (name, arguments, returns) in crate::libc_fs::LIBC_FS_ABI {
+            self.register_guest_memory_abi(name, arguments, *returns).expect("static libc fs ABI table fits");
         }
         for (name, arguments, returns) in crate::libc_shim::LIBC_ABI {
             self.register_guest_memory_abi(name, arguments, *returns).expect("static libc ABI table fits");
