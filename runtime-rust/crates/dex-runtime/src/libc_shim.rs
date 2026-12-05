@@ -55,7 +55,7 @@ pub const LIBC_ABI: &[(&str, &[T], T)] = &[
 
 /// Names handled here, for dispatch.
 pub fn handles(name: &str) -> bool {
-    LIBC_ABI.iter().any(|(candidate, _, _)| *candidate == name)
+    LIBC_ABI.iter().any(|(candidate, _, _)| *candidate == name) || crate::libc_fs::handles(name)
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +66,25 @@ pub struct LibcState {
     pub log_lines: std::collections::VecDeque<String>,
     /// Bytes written with `printf` that have not yet formed a full line.
     pub stdout_pending: Vec<u8>,
+    pub stderr_pending: Vec<u8>,
+    /// Sandboxed file descriptors, mappings and directory handles.
+    pub fs: crate::libc_fs::FsState,
+}
+
+impl LibcState {
+    /// Appends to the bounded native log.
+    pub fn push_log(&mut self, line: String) {
+        const MAX_LINES: usize = 512;
+        if self.log_lines.len() >= MAX_LINES {
+            self.log_lines.pop_front();
+        }
+        self.log_lines.push_back(line);
+    }
+}
+
+/// Sets errno from other native shim modules.
+pub fn set_errno_pub(state: &mut LibcState, memory: &mut GuestMemory, value: u64) -> Result<(), String> {
+    set_errno(state, memory, value)
 }
 
 pub type SharedLibcState = Mutex<LibcState>;
@@ -155,6 +174,9 @@ pub fn call(
 ) -> Result<u64, String> {
     let arg = |index: usize| -> u64 { args.get(index).copied().unwrap_or(0) };
     let mut state = state.lock().map_err(|_| "libc state lock poisoned".to_string())?;
+    if crate::libc_fs::handles(name) {
+        return crate::libc_fs::call(name, args, memory, &mut state);
+    }
     match name {
         "__errno" => errno_cell(&mut state, memory),
         "__stack_chk_fail" => Err("stack smashing detected: guest called __stack_chk_fail".into()),
