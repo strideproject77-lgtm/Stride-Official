@@ -321,7 +321,11 @@ struct ContentView: View {
                     Text("\(filteredPackages.count) GAMES").font(.system(size: 10, weight: .bold)).foregroundStyle(muted)
                 }
                 if filteredPackages.isEmpty {
-                    if library.packages.isEmpty { emptyState } else { homeEmptyState }
+                    if library.packages.isEmpty {
+                        if library.isLoading {
+                            ProgressView().tint(accent).frame(maxWidth: .infinity).padding(.top, 40)
+                        } else { emptyState }
+                    } else { homeEmptyState }
                 } else { appIconGrid(filteredPackages) }
             }
             .padding(.horizontal, 20)
@@ -1141,6 +1145,7 @@ private struct APKDetailSheet: View {
     /// One-shot: set by "Launch JIT-less anyway"; never changes the saved mode for the app.
     @State private var jitlessFallbackOnce = false
     @State private var showingHeavyAppAlert = false
+    @State private var isPreparingLaunch = false
     @State private var heavyAppDetail = ""
     @State private var appNativeProfile: AppNativeProfile?
     @State private var activeExecutionMode: StrideExecutionMode = .jitless
@@ -1229,7 +1234,7 @@ private struct APKDetailSheet: View {
                             .lineLimit(1)
                             Button { startGame() } label: {
                                 HStack(spacing: 8) {
-                                    if isExecuting {
+                                    if isExecuting || isPreparingLaunch {
                                         ProgressView().tint(.black)
                                         Text("Preparing…")
                                     } else {
@@ -1668,7 +1673,7 @@ private struct APKDetailSheet: View {
         .preferredColorScheme(.dark)
         .onAppear { selectedExecutionModeRaw = StrideExecutionPreferences.override(for: item.fileURL)?.rawValue ?? "default" }
         .sheet(isPresented: $showingLogShare) { if let logExportURL { ActivityViewController(activityItems: [logExportURL]) } }
-        .alert("Heavy native app", isPresented: $showingHeavyAppAlert) {
+        .background(Color.clear.alert("Heavy native app", isPresented: $showingHeavyAppAlert) {
             Button("Launch anyway") {
                 StrideExecutionPreferences.acknowledgeHeavyWarning(for: item.fileURL)
                 startGame()
@@ -1681,8 +1686,8 @@ private struct APKDetailSheet: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This app uses heavy native code. JIT-less mode may run slowly. Enable JIT for best results. \(heavyAppDetail)")
-        }
-        .alert("JIT is not enabled", isPresented: $showingJitUnavailableAlert) {
+        })
+        .background(Color.clear.alert("JIT is not enabled", isPresented: $showingJitUnavailableAlert) {
             Button("Launch JIT-less anyway") {
                 // Only this launch falls back; the app keeps its JIT preference.
                 jitlessFallbackOnce = true
@@ -1691,7 +1696,7 @@ private struct APKDetailSheet: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Enable JIT with your JIT enabler, then retry. \(jitUnavailableDetail)")
-        }
+        })
         .sheet(isPresented: $showingIdentitySettings) {
             DeveloperIdentitySettingsView(accent: accent, background: canvas, panel: panel, muted: muted)
         }
@@ -1724,14 +1729,30 @@ private struct APKDetailSheet: View {
     }
 
     private func startGame() {
-                        let mode = selectedExecutionModeRaw == "default"
-                            ? StrideExecutionPreferences.defaultMode
-                            : (StrideExecutionMode.fromStored(selectedExecutionModeRaw) ?? StrideExecutionPreferences.defaultMode)
-                        let nativeProfile = AppProfileClassifier.classify(packageURLs: [item.fileURL] + item.splitAPKURLs)
+        guard !isPreparingLaunch, !isExecuting else { return }
+        isPreparingLaunch = true
+        lastRunLabel = "Preparing…"
+        let mode = selectedExecutionModeRaw == "default"
+            ? StrideExecutionPreferences.defaultMode
+            : (StrideExecutionMode.fromStored(selectedExecutionModeRaw) ?? StrideExecutionPreferences.defaultMode)
+        let packageURLs = [item.fileURL] + item.splitAPKURLs
+        // Scanning the ZIP directories of a 200+ MB package must never run on the main thread:
+        // it froze the Launch button and made large games look like they ignored the tap.
+        Task {
+            let profile = await Task.detached(priority: .userInitiated) {
+                AppProfileClassifier.classify(packageURLs: packageURLs)
+            }.value
+            isPreparingLaunch = false
+            beginLaunch(mode: mode, nativeProfile: profile)
+        }
+    }
+
+    private func beginLaunch(mode: StrideExecutionMode, nativeProfile: AppNativeProfile) {
                         appNativeProfile = nativeProfile
                         if mode == .jitless, nativeProfile.weight == .heavy,
                            !StrideExecutionPreferences.heavyWarningAcknowledged(for: item.fileURL) {
                             heavyAppDetail = nativeProfile.summary
+                            lastRunLabel = "Waiting for heavy-app confirmation"
                             showingHeavyAppAlert = true
                             return
                         }
