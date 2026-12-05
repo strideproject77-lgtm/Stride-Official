@@ -1829,7 +1829,6 @@ private struct APKDetailSheet: View {
                                 var lastResourceSampleAt = CACurrentMediaTime()
                                 var previousResourceSample: StrideResourceSnapshot? = liveResourceSnapshot
                                 var lastTelemetrySampleAt = CACurrentMediaTime()
-                                var previousTelemetryFrameCount = res.session.guestFrameStats().count
                                 // Real per-frame cost (pump + framebuffer copy) accumulated between one-second samples,
                                 // so MS refreshes every second whether or not the screen is touched.
                                 var windowFrameCostMilliseconds = 0.0
@@ -1843,16 +1842,15 @@ private struct APKDetailSheet: View {
                                     let now = CACurrentMediaTime()
                                     if now - lastTelemetrySampleAt >= 1.0 {
                                         let elapsed = max(0.001, now - lastTelemetrySampleAt)
-                                        let frameStats = res.session.guestFrameStats()
-                                        let producedFrames = frameStats.count >= previousTelemetryFrameCount
-                                            ? frameStats.count - previousTelemetryFrameCount : 0
-                                        let measuredFPS = Float(producedFrames) / Float(elapsed)
+                                        // Like an emulator: FPS is how many guest frame cycles completed this second, even when
+                                        // the picture is unchanged. It drops to 0 only when the guest stops completing cycles
+                                        // (hung or blocked), not when the scene is static.
+                                        let measuredFPS = Float(windowFrameCostSamples) / Float(elapsed)
                                         liveGuestFPS = measuredFPS
                                         liveFrameMilliseconds = windowFrameCostSamples > 0
                                             ? Float(windowFrameCostMilliseconds / Double(windowFrameCostSamples)) : nil
                                         windowFrameCostMilliseconds = 0
                                         windowFrameCostSamples = 0
-                                        previousTelemetryFrameCount = frameStats.count
                                         lastTelemetrySampleAt = now
                                         if activeExecutionMode == .jitless,
                                            let profile = appNativeProfile, profile.weight != .light,
@@ -2070,8 +2068,8 @@ private struct APKDetailSheet: View {
         return .secondary
     }
 
-    // FPS is sourced only from successful guest GL swaps or managed Canvas presentations.
-    // Host CADisplayLink ticks and framebuffer polling never count as guest frames.
+    // FPS counts completed guest frame cycles (pump + render decision) per second, as emulators do:
+    // a static image still shows the live rate, and 0 means the guest is not completing cycles.
     private var liveFPSLabel: String {
         guard let fps = liveGuestFPS else { return "--" }
         return String(format: "%.0f", fps)
