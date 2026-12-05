@@ -822,6 +822,8 @@ impl AndroidRuntime {
     pub fn set_storage_dir(&mut self, dir: &str) -> Result<usize, String> {
         *self.storage_root.lock().map_err(|_| "storage root lock poisoned".to_owned())? =
             Some(std::path::PathBuf::from(dir));
+        // Native file I/O (`open`, `mmap`, `opendir`...) is confined to the same directory.
+        self.native_linker.bionic.set_sandbox(self.storage_root.clone(), &self.environment.package_name);
         let directory = std::path::PathBuf::from(dir).join("shared_prefs");
         std::fs::create_dir_all(&directory)
             .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
@@ -3350,6 +3352,11 @@ impl AndroidRuntime {
     /// Activity touch overrides run first; when they do not consume the gesture,
     /// ordinary View.setOnClickListener callbacks receive matching down/up taps.
     pub fn pump_guest_events(&mut self, max_events: usize, step_budget: usize) -> Result<usize, String> {
+        for line in self.native_linker.bionic.drain_native_log_lines() {
+            self.diagnostics.record_detailed(
+                DiagnosticSeverity::Info, "NativeLog", "NATIVE_LOG", &line, None, None,
+            );
+        }
         let activity_obj = self.active_activity_obj
             .ok_or_else(|| "No resumed Android Activity is active".to_string())?;
         let activity_class = self.active_activity_class.clone()
