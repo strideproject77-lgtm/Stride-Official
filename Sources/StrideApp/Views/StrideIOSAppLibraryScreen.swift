@@ -1,7 +1,9 @@
 import SwiftUI
 import UIKit
 
-/// iPhone-only App Library. Kept separate from Stride's own Library screen.
+/// iPhone-style App Library (iOS 27 look). It is drawn over the Home Screen wallpaper with a
+/// blur, shows category tiles with a 2x2 icon grid, and switches to an A-Z list while searching.
+/// Kept separate from Stride's own Library screen.
 struct StrideIOSAppLibraryScreen: View {
     let packages: [ImportedAPK]
     let accent: Color
@@ -21,10 +23,18 @@ struct StrideIOSAppLibraryScreen: View {
         var id: String { title }
     }
 
+    private struct AlphabetSection: Identifiable {
+        let letter: String
+        let apps: [ImportedAPK]
+        var id: String { letter }
+    }
+
+    private var isSearching: Bool { searchFocused || !searchText.isEmpty }
+
+    // MARK: Data
+
     private var categories: [LibraryCategory] {
         let rules: [(String, String, [String])] = [
-            ("Suggestions", "sparkles", []),
-            ("Recently Added", "clock", []),
             ("Utilities", "wrench.and.screwdriver.fill", ["tool", "file", "calculator", "clock", "settings", "browser", "vpn"]),
             ("Creativity", "paintpalette.fill", ["camera", "photo", "draw", "editor", "design", "paint"]),
             ("Social", "person.2.fill", ["chat", "social", "message", "telegram", "discord", "whatsapp", "instagram", "facebook"]),
@@ -40,15 +50,15 @@ struct StrideIOSAppLibraryScreen: View {
             let a = (try? $0.packageDirectoryURL.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
             let b = (try? $1.packageDirectoryURL.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
             return a > b
-        }.prefix(4))
+        }.prefix(8))
         let suggested = Array(packages.sorted {
             let a = UserDefaults.standard.object(forKey: lastPlayedKey(for: $0)) as? Date ?? .distantPast
             let b = UserDefaults.standard.object(forKey: lastPlayedKey(for: $1)) as? Date ?? .distantPast
             return a > b
-        }.prefix(4))
+        }.prefix(8))
         if !suggested.isEmpty { output.append(LibraryCategory(title: "Suggestions", symbol: "sparkles", apps: suggested)) }
         if !recent.isEmpty { output.append(LibraryCategory(title: "Recently Added", symbol: "clock", apps: recent)) }
-        for (name, symbol, terms) in rules where !terms.isEmpty {
+        for (name, symbol, terms) in rules {
             let matches = sorted.filter { item in
                 let key = item.packageDirectoryURL.standardizedFileURL.path
                 guard !assigned.contains(key), terms.contains(where: { item.displayName.localizedCaseInsensitiveContains($0) }) else { return false }
@@ -68,175 +78,357 @@ struct StrideIOSAppLibraryScreen: View {
             .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
     }
 
+    private var alphabetSections: [AlphabetSection] {
+        var buckets: [String: [ImportedAPK]] = [:]
+        for item in matchingApps {
+            buckets[sectionLetter(for: item.displayName), default: []].append(item)
+        }
+        let letters = buckets.keys.sorted { lhs, rhs in
+            if lhs == "#" { return false }
+            if rhs == "#" { return true }
+            return lhs < rhs
+        }
+        return letters.map { AlphabetSection(letter: $0, apps: buckets[$0] ?? []) }
+    }
+
+    private func sectionLetter(for name: String) -> String {
+        guard let first = name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().first,
+              first.isLetter else { return "#" }
+        return String(first)
+    }
+
     private func lastPlayedKey(for item: ImportedAPK) -> String {
         "stride.lastPlayed.\(item.packageDirectoryURL.standardizedFileURL.path)"
     }
 
+    // MARK: Body
+
     var body: some View {
         ZStack {
-            Color(uiColor: .systemBackground).ignoresSafeArea()
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 20) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("App Library")
-                            .font(.system(size: 31, weight: .bold, design: .rounded))
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        Button(action: onImport) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .frame(width: 32, height: 32)
-                                .background(.thinMaterial, in: Circle())
+            // The Home Screen wallpaper stays visible behind this page; blur and dim it the way
+            // iOS does for the App Library.
+            Rectangle().fill(.ultraThinMaterial).ignoresSafeArea()
+            Color.black.opacity(0.18).ignoresSafeArea()
+
+            ScrollViewReader { proxy in
+                ZStack(alignment: .trailing) {
+                    ScrollView(showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 18) {
+                            topBar
+                            if isSearching {
+                                searchResults
+                            } else if packages.isEmpty {
+                                emptyState
+                            } else {
+                                categoryGrid
+                            }
                         }
-                        .accessibilityLabel("Add app")
+                        .padding(.horizontal, 18)
+                        .padding(.top, 10)
+                        .padding(.bottom, 40)
                     }
-                    searchBar
-                    if searchFocused || !searchText.isEmpty {
-                        searchResults
-                    } else if packages.isEmpty {
-                        emptyState
-                    } else {
-                        StrideAppIconGrid(columns: 2, columnSpacing: 12, rowSpacing: 13) {
-                            ForEach(categories) { category in categoryTile(category) }
-                        }
+                    if isSearching && !alphabetSections.isEmpty {
+                        indexRail(proxy: proxy)
+                            .padding(.trailing, 3)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 36)
+            }
+
+            if let category = selectedCategory {
+                categoryOverlay(category)
+                    .transition(.opacity)
             }
         }
         .preferredColorScheme(.dark)
-        .sheet(item: $selectedCategory) { categoryDetail($0) }
+        .animation(.easeInOut(duration: 0.2), value: selectedCategory?.id)
+        .animation(.easeInOut(duration: 0.18), value: isSearching)
     }
 
-    private var searchBar: some View {
-        HStack(spacing: 9) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("App Library", text: $searchText)
-                .focused($searchFocused)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-                .foregroundStyle(.primary)
-            if !searchText.isEmpty {
-                Button { searchText = "" } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+    // MARK: Top bar
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.62))
+                TextField("App Library", text: $searchText)
+                    .focused($searchFocused)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .submitLabel(.search)
+                    .foregroundStyle(.white)
+                    .tint(.white)
+                if !searchText.isEmpty {
+                    Button { searchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.white.opacity(0.55))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .font(.system(size: 16))
+            .padding(.horizontal, 14)
+            .frame(height: 44)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.7))
+
+            if isSearching {
+                Button("Cancel") {
+                    searchText = ""
+                    searchFocused = false
+                }
+                .font(.system(size: 16))
+                .foregroundStyle(.white)
+            } else {
+                Button(action: onImport) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
+                        .background(.regularMaterial, in: Circle())
+                        .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 0.7))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Add app")
             }
         }
-        .font(.system(size: 16))
-        .padding(.horizontal, 14)
-        .frame(height: 43)
-        .background(.regularMaterial, in: Capsule())
+    }
+
+    // MARK: Category tiles
+
+    private var categoryGrid: some View {
+        StrideAppIconGrid(columns: 2, columnSpacing: 16, rowSpacing: 18) {
+            ForEach(categories) { category in categoryTile(category) }
+        }
     }
 
     private func categoryTile(_ category: LibraryCategory) -> some View {
-        Button { selectedCategory = category } label: {
-            VStack(alignment: .leading, spacing: 9) {
-                StrideAppIconGrid(columns: 2, columnSpacing: 5, rowSpacing: 7) {
-                    ForEach(Array(category.apps.prefix(4))) { item in
-                        StrideLauncherIcon(data: item.iconData, accent: accent, size: 43)
-                            .frame(maxWidth: .infinity)
+        VStack(alignment: .leading, spacing: 7) {
+            GeometryReader { geometry in
+                let gap: CGFloat = 12
+                let pad: CGFloat = 13
+                let icon = max(30, (geometry.size.width - pad * 2 - gap) / 2)
+                let apps = category.apps
+                let direct = apps.count > 4 ? Array(apps.prefix(3)) : Array(apps.prefix(4))
+                let overflow = apps.count > 4 ? Array(apps.dropFirst(3).prefix(4)) : []
+                let slots = direct.count + (overflow.isEmpty ? 0 : 1)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 26, style: .continuous)
+                        .fill(.regularMaterial)
+                    RoundedRectangle(cornerRadius: 26, style: .continuous)
+                        .stroke(LinearGradient(colors: [.white.opacity(0.26), .white.opacity(0.05)],
+                                               startPoint: .top, endPoint: .bottom), lineWidth: 0.8)
+                    VStack(spacing: gap) {
+                        HStack(spacing: gap) {
+                            tileSlot(index: 0, direct: direct, overflow: overflow, category: category, size: icon)
+                            tileSlot(index: 1, direct: direct, overflow: overflow, category: category, size: icon)
+                        }
+                        HStack(spacing: gap) {
+                            tileSlot(index: 2, direct: direct, overflow: overflow, category: category, size: icon)
+                            tileSlot(index: 3, direct: direct, overflow: overflow, category: category, size: icon)
+                        }
                     }
-                    ForEach(0..<max(0, 4 - min(4, category.apps.count)), id: \.self) { _ in
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.primary.opacity(0.055))
-                            .frame(width: 43, height: 43)
-                            .frame(maxWidth: .infinity)
-                    }
+                    .padding(pad)
+                    .opacity(slots == 0 ? 0 : 1)
                 }
-                HStack(spacing: 5) {
-                    Text(category.title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    Text("\(category.apps.count)")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-                .foregroundStyle(.primary)
             }
-            .padding(11)
-            .frame(maxWidth: .infinity, minHeight: 126, alignment: .topLeading)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 21, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 21, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.7))
+            .aspectRatio(1, contentMode: .fit)
+
+            Text(category.title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.white.opacity(0.92))
+                .lineLimit(1)
+                .padding(.leading, 4)
         }
-        .buttonStyle(.plain)
     }
+
+    /// Slot `index` of the 2x2 tile: a launchable icon, the mini-folder cluster, or empty space.
+    @ViewBuilder
+    private func tileSlot(index: Int, direct: [ImportedAPK], overflow: [ImportedAPK],
+                          category: LibraryCategory, size: CGFloat) -> some View {
+        if index < direct.count {
+            let item = direct[index]
+            Button { onSelect(item) } label: {
+                StrideLauncherIcon(data: item.iconData, accent: accent, size: size)
+                    .shadow(color: .black.opacity(0.22), radius: 3, y: 1)
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                Button { onQuickLaunch(item) } label: { Label("Open", systemImage: "play.fill") }
+                Button(role: .destructive) { onDelete(item) } label: { Label("Delete", systemImage: "trash") }
+            }
+            .accessibilityLabel(item.displayName)
+        } else if index == direct.count && !overflow.isEmpty {
+            Button { selectedCategory = category } label: {
+                let mini = (size - 5) / 2
+                VStack(spacing: 5) {
+                    HStack(spacing: 5) { miniIcon(overflow, 0, mini); miniIcon(overflow, 1, mini) }
+                    HStack(spacing: 5) { miniIcon(overflow, 2, mini); miniIcon(overflow, 3, mini) }
+                }
+                .frame(width: size, height: size)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(category.title), \(category.apps.count) apps")
+        } else {
+            Color.clear.frame(width: size, height: size)
+        }
+    }
+
+    @ViewBuilder
+    private func miniIcon(_ apps: [ImportedAPK], _ index: Int, _ size: CGFloat) -> some View {
+        if index < apps.count {
+            StrideLauncherIcon(data: apps[index].iconData, accent: accent, size: size)
+        } else {
+            Color.clear.frame(width: size, height: size)
+        }
+    }
+
+    // MARK: Expanded category
+
+    private func categoryOverlay(_ category: LibraryCategory) -> some View {
+        ZStack {
+            Color.black.opacity(0.38)
+                .ignoresSafeArea()
+                .onTapGesture { selectedCategory = nil }
+            VStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: category.symbol)
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(category.title)
+                        .font(.system(size: 17, weight: .semibold))
+                    Spacer()
+                    Button { selectedCategory = nil } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .bold))
+                            .frame(width: 28, height: 28)
+                            .background(Color.white.opacity(0.16), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close")
+                }
+                .foregroundStyle(.white)
+                ScrollView(showsIndicators: false) {
+                    StrideAppIconGrid(columns: 4, columnSpacing: 12, rowSpacing: 18) {
+                        ForEach(category.apps) { item in
+                            Button { onSelect(item) } label: {
+                                VStack(spacing: 5) {
+                                    StrideLauncherIcon(data: item.iconData, accent: accent, size: 58)
+                                    Text(item.displayName)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.center)
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button { onQuickLaunch(item) } label: { Label("Open", systemImage: "play.fill") }
+                                Button(role: .destructive) { onDelete(item) } label: { Label("Delete", systemImage: "trash") }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .frame(maxHeight: 420)
+            }
+            .padding(18)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 34, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 34, style: .continuous)
+                .stroke(LinearGradient(colors: [.white.opacity(0.30), .white.opacity(0.06)],
+                                       startPoint: .top, endPoint: .bottom), lineWidth: 0.9))
+            .padding(.horizontal, 22)
+            .shadow(color: .black.opacity(0.3), radius: 24, y: 10)
+        }
+    }
+
+    // MARK: Search list (A-Z)
 
     private var searchResults: some View {
-        VStack(spacing: 0) {
-            ForEach(matchingApps) { item in
-                Button { onSelect(item) } label: {
-                    HStack(spacing: 12) {
-                        StrideLauncherIcon(data: item.iconData, accent: accent, size: 40)
-                        Text(item.displayName).font(.system(size: 15, weight: .medium)).foregroundStyle(.primary)
-                        Spacer()
-                        Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.tertiary)
-                    }
-                    .padding(.vertical, 9)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .contextMenu {
-                    Button { onQuickLaunch(item) } label: { Label("Open", systemImage: "play.fill") }
-                    Button(role: .destructive) { onDelete(item) } label: { Label("Delete", systemImage: "trash") }
-                }
-                if item.id != matchingApps.last?.id { Divider().opacity(0.45) }
-            }
-            if matchingApps.isEmpty {
-                Text("No apps found").font(.system(size: 14)).foregroundStyle(.secondary).padding(22)
-            }
-        }
-        .padding(.horizontal, 13)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 19, style: .continuous))
-    }
-
-    private func categoryDetail(_ category: LibraryCategory) -> some View {
-        NavigationView {
-            ScrollView {
-                StrideAppIconGrid(columns: 2, columnSpacing: 12, rowSpacing: 22) {
-                    ForEach(category.apps) { item in
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(alphabetSections) { section in
+                Text(section.letter)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.62))
+                    .padding(.top, 14)
+                    .padding(.bottom, 4)
+                    .padding(.leading, 4)
+                    .id("section-\(section.letter)")
+                VStack(spacing: 0) {
+                    ForEach(section.apps) { item in
                         Button { onSelect(item) } label: {
-                            VStack(spacing: 7) {
-                                StrideLauncherIcon(data: item.iconData, accent: accent, size: 58)
+                            HStack(spacing: 12) {
+                                StrideLauncherIcon(data: item.iconData, accent: accent, size: 42)
                                 Text(item.displayName)
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.center)
+                                    .font(.system(size: 16, weight: .regular))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Spacer()
                             }
-                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .padding(.horizontal, 12)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .contextMenu {
                             Button { onQuickLaunch(item) } label: { Label("Open", systemImage: "play.fill") }
                             Button(role: .destructive) { onDelete(item) } label: { Label("Delete", systemImage: "trash") }
                         }
+                        if item.id != section.apps.last?.id {
+                            Divider().overlay(Color.white.opacity(0.10)).padding(.leading, 66)
+                        }
                     }
                 }
-                .padding(18)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .padding(.trailing, 14)
             }
-            .background(Color(uiColor: .systemBackground))
-            .navigationTitle(category.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Done") { selectedCategory = nil }
-                }
+            if matchingApps.isEmpty {
+                Text("No apps found")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 40)
             }
         }
-        .preferredColorScheme(.dark)
+    }
+
+    private func indexRail(proxy: ScrollViewProxy) -> some View {
+        VStack(spacing: 1) {
+            ForEach(alphabetSections) { section in
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        proxy.scrollTo("section-\(section.letter)", anchor: .top)
+                    }
+                } label: {
+                    Text(section.letter)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .frame(width: 18, height: 15)
+                }
+                .buttonStyle(.plain)
+            }
+        }
     }
 
     private var emptyState: some View {
         VStack(spacing: 12) {
-            Image(systemName: "square.grid.2x2").font(.system(size: 34, weight: .light)).foregroundStyle(.secondary)
-            Text("Your App Library is empty").font(.system(size: 17, weight: .semibold))
-            Text("Imported Android apps will appear here.").font(.system(size: 13)).foregroundStyle(.secondary)
-            Button(action: onImport) { Label("Import App", systemImage: "plus").font(.system(size: 14, weight: .semibold)).padding(.horizontal, 18).padding(.vertical, 11).background(accent, in: Capsule()).foregroundStyle(.white) }
+            Image(systemName: "square.grid.2x2")
+                .font(.system(size: 34, weight: .light))
+                .foregroundStyle(.white.opacity(0.7))
+            Text("Your App Library is empty")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.white)
+            Text("Imported Android apps will appear here.")
+                .font(.system(size: 13))
+                .foregroundStyle(.white.opacity(0.7))
+            Button(action: onImport) {
+                Label("Import App", systemImage: "plus")
+                    .font(.system(size: 14, weight: .semibold))
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 11)
+                    .background(accent, in: Capsule())
+                    .foregroundStyle(.white)
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 55)
