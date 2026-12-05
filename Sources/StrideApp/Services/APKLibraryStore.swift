@@ -21,11 +21,13 @@ enum APKLibraryImportError: LocalizedError {
 @MainActor
 final class APKLibraryStore: ObservableObject {
     @Published private(set) var packages: [ImportedAPK] = []
+    @Published private(set) var isLoading = true
+    private var removedPaths = Set<String>()
     private let inspector = APKArchiveInspector()
     private let packageImporter = AndroidPackageImporter()
     private let fileManager = FileManager.default
 
-    init() { reload() }
+    init() { startReload() }
 
     func importPackage(from sourceURL: URL) throws {
         StrideDiagnostics.shared.record(.info, stage: "IMPORT", code: "IMPORT_START", "Starting Android package import: \(sourceURL.lastPathComponent)")
@@ -35,6 +37,9 @@ final class APKLibraryStore: ObservableObject {
             let item = ImportedAPK(fileURL: prepared.baseAPKURL, packageDirectoryURL: prepared.packageDirectoryURL,
                 packageFormat: prepared.format, splitAPKURLs: prepared.splitAPKURLs, components: prepared.components, inspection: report,
                 iconDataOverride: packageIconData(in: prepared.packageDirectoryURL))
+            APKLibraryScanner.writeCache(report, base: prepared.baseAPKURL, splits: prepared.splitAPKURLs,
+                                         in: prepared.packageDirectoryURL)
+            removedPaths.remove(prepared.packageDirectoryURL.path)
             packages.removeAll { $0.packageDirectoryURL == prepared.packageDirectoryURL }
             packages.insert(item, at: 0)
             StrideDiagnostics.shared.record(.info, stage: "IMPORT", code: "IMPORT_COMPLETE",
@@ -58,6 +63,9 @@ final class APKLibraryStore: ObservableObject {
             let item = ImportedAPK(fileURL: prepared.baseAPKURL, packageDirectoryURL: prepared.packageDirectoryURL,
                 packageFormat: prepared.format, splitAPKURLs: prepared.splitAPKURLs, components: prepared.components, inspection: report,
                 iconDataOverride: packageIconData(in: prepared.packageDirectoryURL))
+            APKLibraryScanner.writeCache(report, base: prepared.baseAPKURL, splits: prepared.splitAPKURLs,
+                                         in: prepared.packageDirectoryURL)
+            removedPaths.remove(prepared.packageDirectoryURL.path)
             packages.removeAll { $0.packageDirectoryURL == prepared.packageDirectoryURL }
             packages.insert(item, at: 0)
             StrideDiagnostics.shared.record(.info, stage: "IMPORT", code: "IMPORT_COMPLETE",
@@ -72,6 +80,7 @@ final class APKLibraryStore: ObservableObject {
 
     func deletePackage(_ package: ImportedAPK) throws {
         try fileManager.removeItem(at: package.packageDirectoryURL)
+        removedPaths.insert(package.packageDirectoryURL.path)
         packages.removeAll { $0.id == package.id || $0.packageDirectoryURL == package.packageDirectoryURL }
         StrideDiagnostics.shared.record(.info, stage: "LIBRARY", code: "PACKAGE_DELETED",
             "Removed \(package.displayName) and its package components")
@@ -90,42 +99,29 @@ final class APKLibraryStore: ObservableObject {
         }.value
     }
 
-    private func reload() {
-        guard let folder = try? libraryFolder(),
-              let children = try? fileManager.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
-        var restored: [ImportedAPK] = []
-        for child in children {
-            let isDirectory = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            let base = isDirectory ? child.appendingPathComponent("base.apk") : child
-            guard base.pathExtension.lowercased() == "apk", fileManager.fileExists(atPath: base.path) else { continue }
-            let components = child.appendingPathComponent("components", isDirectory: true)
-            let splits: [URL] = {
-                guard let enumerator = fileManager.enumerator(at: components,
-                    includingPropertiesForKeys: [.isRegularFileKey],
-                    options: [.skipsHiddenFiles]) else { return [] }
-                var found: [URL] = []
-                for case let url as URL in enumerator where url.pathExtension.lowercased() == "apk" {
-                    let isFile = (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
-                    if isFile { found.append(url) }
-                }
-                return found.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
-            }()
-            guard let report = try? inspector.inspect(base, including: splits) else { continue }
-            let componentIndexURL = child.appendingPathComponent("components.json")
-            let storedComponents = (try? Data(contentsOf: componentIndexURL))
-                .flatMap { try? JSONDecoder().decode([AndroidPackageComponent].self, from: $0) } ?? []
-            let format: AndroidPackageFormat = {
-                guard isDirectory,
-                      let source = (try? fileManager.contentsOfDirectory(at: child, includingPropertiesForKeys: nil))?
-                        .first(where: { $0.lastPathComponent.hasPrefix("source.") }),
-                      let value = AndroidPackageFormat(rawValue: source.pathExtension.lowercased()) else { return .apk }
-                return value
-            }()
-            restored.append(ImportedAPK(fileURL: base, packageDirectoryURL: isDirectory ? child : base,
-                packageFormat: format, splitAPKURLs: splits, components: storedComponents, inspection: report,
-                iconDataOverride: packageIconData(in: child)))
+    /// Restores the library without blocking app start. Each package is inspected once; the result
+    /// is cached next to the package so later launches only read a small file instead of
+    /// re-extracting and re-parsing every DEX of every installed game.
+    private func startReload() {
+        Task { [weak self] in
+            let scanner = APKLibraryScanner()
+            guard let folder = try? self?.libraryFolder() else { self?.isLoading = false; return }
+            let children = await Task.detached(priority: .userInitiated) { scanner.candidates(in: folder) }.value
+            for child in children {
+                let item = await Task.detached(priority: .userInitiated) { scanner.load(child) }.value
+                if let item { self?.merge(item) }
+            }
+            self?.isLoading = false
         }
-        packages = restored.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+
+    private func merge(_ item: ImportedAPK) {
+        guard !removedPaths.contains(item.packageDirectoryURL.path),
+              !packages.contains(where: { $0.packageDirectoryURL == item.packageDirectoryURL }) else { return }
+        let index = packages.firstIndex {
+            $0.displayName.localizedCaseInsensitiveCompare(item.displayName) == .orderedDescending
+        } ?? packages.count
+        packages.insert(item, at: index)
     }
 
     private func packageIconData(in directory: URL) -> Data? {
@@ -137,5 +133,87 @@ final class APKLibraryStore: ObservableObject {
         let folder = documents.appendingPathComponent("APKs", isDirectory: true)
         try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder
+    }
+}
+
+
+/// Background-safe loader for library entries. Holds no UI state.
+struct APKLibraryScanner: Sendable {
+    private static let cacheName = "inspection-cache.plist"
+    /// Bump when `APKInspection` fields or inspection rules change so stale caches are rebuilt.
+    private static let cacheVersion = "v1"
+
+    private struct CacheFile: Codable {
+        let signature: String
+        let inspection: APKInspection
+    }
+
+    func candidates(in folder: URL) -> [URL] {
+        (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+    }
+
+    func load(_ child: URL) -> ImportedAPK? {
+        let fileManager = FileManager.default
+        let isDirectory = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        let base = isDirectory ? child.appendingPathComponent("base.apk") : child
+        guard base.pathExtension.lowercased() == "apk", fileManager.fileExists(atPath: base.path) else { return nil }
+        let components = child.appendingPathComponent("components", isDirectory: true)
+        var splits: [URL] = []
+        if let enumerator = fileManager.enumerator(at: components, includingPropertiesForKeys: [.isRegularFileKey],
+                                                   options: [.skipsHiddenFiles]) {
+            for case let url as URL in enumerator where url.pathExtension.lowercased() == "apk" {
+                if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false { splits.append(url) }
+            }
+        }
+        splits.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+
+        let report: APKInspection
+        if isDirectory, let cached = Self.readCache(base: base, splits: splits, in: child) {
+            report = cached
+        } else {
+            guard let fresh = try? APKArchiveInspector().inspect(base, including: splits) else { return nil }
+            report = fresh
+            if isDirectory { Self.writeCache(fresh, base: base, splits: splits, in: child) }
+        }
+
+        let storedComponents = (try? Data(contentsOf: child.appendingPathComponent("components.json")))
+            .flatMap { try? JSONDecoder().decode([AndroidPackageComponent].self, from: $0) } ?? []
+        let format: AndroidPackageFormat = {
+            guard isDirectory,
+                  let source = (try? fileManager.contentsOfDirectory(at: child, includingPropertiesForKeys: nil))?
+                    .first(where: { $0.lastPathComponent.hasPrefix("source.") }),
+                  let value = AndroidPackageFormat(rawValue: source.pathExtension.lowercased()) else { return .apk }
+            return value
+        }()
+        let icon = try? Data(contentsOf: child.appendingPathComponent("launcher-icon.bin"))
+        return ImportedAPK(fileURL: base, packageDirectoryURL: isDirectory ? child : base,
+                           packageFormat: format, splitAPKURLs: splits, components: storedComponents,
+                           inspection: report, iconDataOverride: icon)
+    }
+
+    /// Size + modification time of every component. A replaced or edited APK changes it.
+    private static func signature(base: URL, splits: [URL]) -> String {
+        ([base] + splits).map { url -> String in
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = values?.fileSize ?? -1
+            let time = Int((values?.contentModificationDate ?? .distantPast).timeIntervalSince1970)
+            return "\(url.lastPathComponent):\(size):\(time)"
+        }.joined(separator: "|") + "#" + cacheVersion
+    }
+
+    static func readCache(base: URL, splits: [URL], in directory: URL) -> APKInspection? {
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent(cacheName)),
+              let file = try? PropertyListDecoder().decode(CacheFile.self, from: data),
+              file.signature == signature(base: base, splits: splits) else { return nil }
+        return file.inspection
+    }
+
+    static func writeCache(_ inspection: APKInspection, base: URL, splits: [URL], in directory: URL) {
+        let file = CacheFile(signature: signature(base: base, splits: splits), inspection: inspection)
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        if let data = try? encoder.encode(file) {
+            try? data.write(to: directory.appendingPathComponent(cacheName), options: .atomic)
+        }
     }
 }
