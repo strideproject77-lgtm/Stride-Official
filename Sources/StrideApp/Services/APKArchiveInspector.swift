@@ -2,7 +2,7 @@ import Foundation
 import UIKit
 import ZIPFoundation
 
-struct APKInspection: Equatable, Sendable {
+struct APKInspection: Equatable, Sendable, Codable {
     let archiveEntryCount: Int
     let hasAndroidManifest: Bool
     let hasDEX: Bool
