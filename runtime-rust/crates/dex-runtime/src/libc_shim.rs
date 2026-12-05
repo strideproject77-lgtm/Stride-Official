@@ -51,6 +51,45 @@ pub const LIBC_ABI: &[(&str, &[T], T)] = &[
     ("sigemptyset", &[T::Pointer], T::I32),
     ("sigaction", &[T::I32, T::Pointer, T::Pointer], T::I32),
     ("sigaltstack", &[T::Pointer, T::Pointer], T::I32),
+    ("strerror", &[T::I32], T::Pointer),
+    ("strerror_r", &[T::I32, T::Pointer, T::U64], T::I32),
+    ("strtok_r", &[T::Pointer, T::Pointer, T::Pointer], T::Pointer),
+    ("__strchr_chk", &[T::Pointer, T::I32, T::U64], T::Pointer),
+    ("atoll", &[T::Pointer], T::I64),
+    ("getcwd", &[T::Pointer, T::U64], T::Pointer),
+    ("sched_yield", &[], T::I32),
+    ("__assert2", &[T::Pointer, T::I32, T::Pointer, T::Pointer], T::U64),
+    ("_exit", &[T::I32], T::U64),
+    ("setlocale", &[T::I32, T::Pointer], T::Pointer),
+    ("newlocale", &[T::I32, T::Pointer, T::Pointer], T::Pointer),
+    ("freelocale", &[T::Pointer], T::U64),
+    ("uselocale", &[T::Pointer], T::Pointer),
+    ("__ctype_get_mb_cur_max", &[], T::U64),
+    ("isdigit_l", &[T::I32, T::Pointer], T::I32),
+    ("isxdigit_l", &[T::I32, T::Pointer], T::I32),
+    ("isupper_l", &[T::I32, T::Pointer], T::I32),
+    ("islower_l", &[T::I32, T::Pointer], T::I32),
+    ("toupper_l", &[T::I32, T::Pointer], T::I32),
+    ("tolower_l", &[T::I32, T::Pointer], T::I32),
+    ("iswdigit_l", &[T::I32, T::Pointer], T::I32),
+    ("iswxdigit_l", &[T::I32, T::Pointer], T::I32),
+    ("iswupper_l", &[T::I32, T::Pointer], T::I32),
+    ("iswlower_l", &[T::I32, T::Pointer], T::I32),
+    ("iswalpha_l", &[T::I32, T::Pointer], T::I32),
+    ("iswspace_l", &[T::I32, T::Pointer], T::I32),
+    ("iswpunct_l", &[T::I32, T::Pointer], T::I32),
+    ("iswprint_l", &[T::I32, T::Pointer], T::I32),
+    ("iswcntrl_l", &[T::I32, T::Pointer], T::I32),
+    ("iswblank_l", &[T::I32, T::Pointer], T::I32),
+    ("towupper_l", &[T::I32, T::Pointer], T::I32),
+    ("towlower_l", &[T::I32, T::Pointer], T::I32),
+    ("wmemcpy", &[T::Pointer, T::Pointer, T::U64], T::Pointer),
+    ("wmemmove", &[T::Pointer, T::Pointer, T::U64], T::Pointer),
+    ("wmemcmp", &[T::Pointer, T::Pointer, T::U64], T::I32),
+    ("btowc", &[T::I32], T::I32),
+    ("wctob", &[T::I32], T::I32),
+    ("wcrtomb", &[T::Pointer, T::I32, T::Pointer], T::U64),
+    ("mbrtowc", &[T::Pointer, T::Pointer, T::U64, T::Pointer], T::U64),
 ];
 
 /// Names handled here, for dispatch.
@@ -62,6 +101,10 @@ pub fn handles(name: &str) -> bool {
 pub struct LibcState {
     errno_cell: u64,
     pub abort_message: Option<String>,
+    /// Guest-heap copies of static strings handed out by `strerror`/`setlocale`.
+    guest_strings: std::collections::HashMap<String, u64>,
+    /// Current thread locale handle (`LC_GLOBAL_LOCALE` until `uselocale` changes it).
+    locale: u64,
     /// Bounded native log (logcat + stdout lines) for runtime diagnostics.
     pub log_lines: std::collections::VecDeque<String>,
     /// Bytes written with `printf` that have not yet formed a full line.
@@ -163,6 +206,54 @@ fn parse_integer(text: &[u8], mut base: u32) -> (u64, bool, usize, bool) {
 
 fn read_text(memory: &GuestMemory, address: u64, name: &str) -> Result<Vec<u8>, String> {
     memory.read_c_string(address, 4096).map_err(|e| mem_error(name, e))
+}
+
+
+fn guest_static(state: &mut LibcState, memory: &mut GuestMemory, text: &str) -> Result<u64, String> {
+    if let Some(address) = state.guest_strings.get(text).copied() {
+        if memory.read_u8(address).is_ok() { return Ok(address); }
+    }
+    let address = memory.heap_allocate(text.len() + 1).map_err(|e| mem_error("static string", e))?;
+    memory.write_bytes(address, text.as_bytes()).map_err(|e| mem_error("static string", e))?;
+    memory.write_u8(address + text.len() as u64, 0).map_err(|e| mem_error("static string", e))?;
+    state.guest_strings.insert(text.to_string(), address);
+    Ok(address)
+}
+
+/// Bionic/Linux errno text for the codes guests commonly see.
+pub fn errno_message(code: i32) -> String {
+    match code {
+        0 => "Success", 1 => "Operation not permitted", 2 => "No such file or directory",
+        4 => "Interrupted system call", 5 => "I/O error", 9 => "Bad file descriptor",
+        11 => "Try again", 12 => "Out of memory", 13 => "Permission denied",
+        17 => "File exists", 20 => "Not a directory", 21 => "Is a directory",
+        22 => "Invalid argument", 24 => "Too many open files", 28 => "No space left on device",
+        32 => "Broken pipe", 34 => "Math result not representable", 38 => "Function not implemented",
+        95 => "Operation not supported", 110 => "Connection timed out",
+        _ => return format!("Unknown error {code}"),
+    }
+    .to_string()
+}
+
+fn ascii_class(name: &str, c: u32) -> bool {
+    let Some(byte) = u8::try_from(c).ok().filter(|b| b.is_ascii()) else { return false };
+    match name {
+        "digit" => byte.is_ascii_digit(),
+        "xdigit" => byte.is_ascii_hexdigit(),
+        "upper" => byte.is_ascii_uppercase(),
+        "lower" => byte.is_ascii_lowercase(),
+        "alpha" => byte.is_ascii_alphabetic(),
+        "space" => matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'),
+        "punct" => byte.is_ascii_punctuation(),
+        "print" => (0x20..0x7f).contains(&byte),
+        "cntrl" => byte < 0x20 || byte == 0x7f,
+        "blank" => byte == b' ' || byte == b'\t',
+        _ => false,
+    }
+}
+
+fn utf8_encode(code: u32) -> Option<Vec<u8>> {
+    char::from_u32(code).map(|c| c.to_string().into_bytes())
 }
 
 /// Executes one libc call. `args` are the raw AAPCS64 integer arguments.
@@ -343,6 +434,184 @@ pub fn call(
             }
             Ok(0)
         }
+        "strerror" => guest_static(&mut state, memory, &errno_message(arg(0) as i32)),
+        "strerror_r" => {
+            let message = errno_message(arg(0) as i32);
+            if (message.len() as u64) + 1 > arg(2) {
+                return Ok(ERANGE);
+            }
+            memory.write_bytes(arg(1), message.as_bytes()).map_err(|e| mem_error(name, e))?;
+            memory.write_u8(arg(1) + message.len() as u64, 0).map_err(|e| mem_error(name, e))?;
+            Ok(0)
+        }
+        "strtok_r" => {
+            let (mut cursor, delimiters_at, save) = (arg(0), arg(1), arg(2));
+            let delimiters = read_text(memory, delimiters_at, name)?;
+            if cursor == 0 {
+                cursor = memory.read_u64(save).map_err(|e| mem_error(name, e))?;
+            }
+            if cursor == 0 { return Ok(0); }
+            while memory.read_u8(cursor).map_err(|e| mem_error(name, e))? != 0
+                && delimiters.contains(&memory.read_u8(cursor).map_err(|e| mem_error(name, e))?)
+            {
+                cursor += 1;
+            }
+            if memory.read_u8(cursor).map_err(|e| mem_error(name, e))? == 0 {
+                memory.write_u64(save, 0).map_err(|e| mem_error(name, e))?;
+                return Ok(0);
+            }
+            let token = cursor;
+            loop {
+                let byte = memory.read_u8(cursor).map_err(|e| mem_error(name, e))?;
+                if byte == 0 {
+                    memory.write_u64(save, 0).map_err(|e| mem_error(name, e))?;
+                    break;
+                }
+                if delimiters.contains(&byte) {
+                    memory.write_u8(cursor, 0).map_err(|e| mem_error(name, e))?;
+                    memory.write_u64(save, cursor + 1).map_err(|e| mem_error(name, e))?;
+                    break;
+                }
+                cursor += 1;
+            }
+            Ok(token)
+        }
+        "__strchr_chk" => {
+            let (start, wanted, size) = (arg(0), arg(1) as u8, arg(2));
+            for offset in 0..size {
+                let byte = memory.read_u8(start + offset).map_err(|e| mem_error(name, e))?;
+                if byte == wanted { return Ok(start + offset); }
+                if byte == 0 { return Ok(0); }
+            }
+            Err("FORTIFY: strchr read ran past the end of its object".into())
+        }
+        "atoll" => {
+            let text = read_text(memory, arg(0), name)?;
+            let (magnitude, negative, _, overflow) = parse_integer(&text, 10);
+            Ok(if overflow { if negative { i64::MIN as u64 } else { i64::MAX as u64 } }
+               else if negative { (magnitude as i64).wrapping_neg() as u64 } else { magnitude })
+        }
+        "getcwd" => {
+            let Some(package) = state.fs.sandbox.as_ref().map(|s| s.package.clone()) else {
+                set_errno(&mut state, memory, ENOENT)?;
+                return Ok(0);
+            };
+            let path = format!("/data/data/{package}");
+            if path.len() as u64 + 1 > arg(1) {
+                set_errno(&mut state, memory, ERANGE)?;
+                return Ok(0);
+            }
+            memory.write_bytes(arg(0), path.as_bytes()).map_err(|e| mem_error(name, e))?;
+            memory.write_u8(arg(0) + path.len() as u64, 0).map_err(|e| mem_error(name, e))?;
+            Ok(arg(0))
+        }
+        // Guest threads are scheduled by the runtime; yielding has no observable effect to give up.
+        "sched_yield" => Ok(0),
+        "__assert2" => {
+            let file = read_text(memory, arg(0), name).unwrap_or_default();
+            let function = if arg(2) != 0 { read_text(memory, arg(2), name).unwrap_or_default() } else { Vec::new() };
+            let expression = read_text(memory, arg(3), name).unwrap_or_default();
+            Err(format!(
+                "assertion failed: {} ({}:{} {})",
+                String::from_utf8_lossy(&expression), String::from_utf8_lossy(&file), arg(1) as i32,
+                String::from_utf8_lossy(&function)
+            ))
+        }
+        "_exit" => Err(format!("guest called _exit({})", arg(0) as i32)),
+        "setlocale" => {
+            // Only the "C"/"POSIX" locale exists. Querying (NULL) or selecting it succeeds; other names fail like libc.
+            if arg(1) == 0 {
+                return guest_static(&mut state, memory, "C");
+            }
+            let requested = read_text(memory, arg(1), name)?;
+            if requested.is_empty() || requested == b"C" || requested == b"POSIX" || requested == b"C.UTF-8" {
+                guest_static(&mut state, memory, "C")
+            } else {
+                Ok(0)
+            }
+        }
+        "newlocale" => memory.heap_allocate(16).map_err(|e| mem_error(name, e)),
+        "freelocale" => Ok(0),
+        "uselocale" => {
+            let previous = if state.locale == 0 { u64::MAX } else { state.locale };
+            if arg(0) != 0 { state.locale = arg(0); }
+            Ok(previous)
+        }
+        "__ctype_get_mb_cur_max" => Ok(4),
+        "isdigit_l" | "isxdigit_l" | "isupper_l" | "islower_l" => {
+            let class = name.trim_start_matches("is").trim_end_matches("_l");
+            Ok(u64::from(ascii_class(class, arg(0) as u32)))
+        }
+        "iswdigit_l" | "iswxdigit_l" | "iswupper_l" | "iswlower_l" | "iswalpha_l" | "iswspace_l"
+        | "iswpunct_l" | "iswprint_l" | "iswcntrl_l" | "iswblank_l" => {
+            let class = name.trim_start_matches("isw").trim_end_matches("_l");
+            let code = arg(0) as u32;
+            // Beyond ASCII, defer to Unicode properties for the alphabetic/space classes.
+            let unicode = char::from_u32(code).map_or(false, |c| match class {
+                "alpha" => c.is_alphabetic(),
+                "upper" => c.is_uppercase(),
+                "lower" => c.is_lowercase(),
+                "space" => c.is_whitespace(),
+                "digit" => false,
+                _ => false,
+            });
+            Ok(u64::from(ascii_class(class, code) || (code > 0x7f && unicode)))
+        }
+        "toupper_l" | "tolower_l" | "towupper_l" | "towlower_l" => {
+            let code = arg(0) as u32;
+            let upper = name.contains("upper");
+            let wide = name.starts_with("tow");
+            let mapped = match char::from_u32(code) {
+                Some(c) if wide || c.is_ascii() => {
+                    let mut it = if upper { c.to_uppercase().collect::<Vec<_>>() } else { c.to_lowercase().collect::<Vec<_>>() };
+                    if it.len() == 1 { it.remove(0) as u32 } else { code }
+                }
+                _ => code,
+            };
+            Ok(u64::from(mapped))
+        }
+        "wmemcpy" | "wmemmove" => {
+            let length = arg(2).checked_mul(4).and_then(|n| usize::try_from(n).ok()).ok_or("wide copy length overflow")?;
+            memory.copy(arg(0), arg(1), length).map_err(|e| mem_error(name, e))?;
+            Ok(arg(0))
+        }
+        "wmemcmp" => {
+            for index in 0..arg(2) {
+                let a = memory.read_u32(arg(0) + index * 4).map_err(|e| mem_error(name, e))?;
+                let b = memory.read_u32(arg(1) + index * 4).map_err(|e| mem_error(name, e))?;
+                if a != b { return Ok(if a < b { u64::MAX } else { 1 }); }
+            }
+            Ok(0)
+        }
+        "btowc" => Ok(if (arg(0) as i32) >= 0 && (arg(0) as u32) < 0x80 { arg(0) as u32 as u64 } else { 0xFFFF_FFFF }),
+        "wctob" => Ok(if (arg(0) as u32) < 0x80 { arg(0) as u32 as u64 } else { 0xFFFF_FFFF }),
+        "wcrtomb" => {
+            if arg(0) == 0 { return Ok(1); }
+            match utf8_encode(arg(1) as u32) {
+                Some(bytes) => {
+                    memory.write_bytes(arg(0), &bytes).map_err(|e| mem_error(name, e))?;
+                    Ok(bytes.len() as u64)
+                }
+                None => { set_errno(&mut state, memory, 84)?; Ok(u64::MAX) } // EILSEQ
+            }
+        }
+        "mbrtowc" => {
+            let (out, source, count) = (arg(0), arg(1), arg(2) as usize);
+            if source == 0 { return Ok(0); }
+            if count == 0 { return Ok(u64::MAX - 1); } // (size_t)-2: incomplete
+            let first = memory.read_u8(source).map_err(|e| mem_error(name, e))?;
+            let width = match first { 0..=0x7f => 1, 0xc2..=0xdf => 2, 0xe0..=0xef => 3, 0xf0..=0xf4 => 4, _ => 0 };
+            if width == 0 { set_errno(&mut state, memory, 84)?; return Ok(u64::MAX); }
+            if count < width { return Ok(u64::MAX - 1); }
+            let bytes = memory.read_bytes(source, width).map_err(|e| mem_error(name, e))?;
+            match std::str::from_utf8(&bytes).ok().and_then(|text| text.chars().next()) {
+                Some(character) => {
+                    if out != 0 { memory.write_u32(out, character as u32).map_err(|e| mem_error(name, e))?; }
+                    Ok(if character == '\0' { 0 } else { width as u64 })
+                }
+                None => { set_errno(&mut state, memory, 84)?; Ok(u64::MAX) }
+            }
+        }
         other => Err(format!("{other} is not a libc_shim function")),
     }
 }
@@ -483,5 +752,84 @@ mod tests {
         let message = put(&mut memory, "boom");
         call("android_set_abort_message", &[message], &mut memory, &state).unwrap();
         assert_eq!(state.lock().unwrap().abort_message.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn strerror_strtok_and_locale_behave_like_libc() {
+        let (mut memory, state) = setup();
+        let message = call("strerror", &[2], &mut memory, &state).unwrap();
+        assert_eq!(memory.read_c_string(message, 64).unwrap(), b"No such file or directory");
+        assert_eq!(call("strerror", &[2], &mut memory, &state).unwrap(), message, "cached");
+        let unknown = call("strerror", &[9999], &mut memory, &state).unwrap();
+        assert_eq!(memory.read_c_string(unknown, 64).unwrap(), b"Unknown error 9999");
+        let small = memory.heap_allocate(4).unwrap();
+        assert_eq!(call("strerror_r", &[2, small, 4], &mut memory, &state).unwrap(), ERANGE);
+
+        let text = put(&mut memory, "  a,b;;c ");
+        let delimiters = put(&mut memory, " ,;");
+        let save = memory.heap_allocate(8).unwrap();
+        let mut tokens = Vec::new();
+        let mut first = text;
+        loop {
+            let token = call("strtok_r", &[first, delimiters, save], &mut memory, &state).unwrap();
+            if token == 0 { break; }
+            tokens.push(String::from_utf8(memory.read_c_string(token, 8).unwrap()).unwrap());
+            first = 0;
+        }
+        assert_eq!(tokens, vec!["a", "b", "c"]);
+
+        let c = put(&mut memory, "C");
+        let fr = put(&mut memory, "fr_FR");
+        assert_ne!(call("setlocale", &[6, c], &mut memory, &state).unwrap(), 0);
+        assert_eq!(call("setlocale", &[6, fr], &mut memory, &state).unwrap(), 0, "only the C locale exists");
+        assert_eq!(call("uselocale", &[0], &mut memory, &state).unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn ctype_and_wide_character_helpers_follow_the_c_locale() {
+        let (mut memory, state) = setup();
+        assert_eq!(call("isdigit_l", &[b'7' as u64, 0], &mut memory, &state).unwrap(), 1);
+        assert_eq!(call("isxdigit_l", &[b'g' as u64, 0], &mut memory, &state).unwrap(), 0);
+        assert_eq!(call("toupper_l", &[b'a' as u64, 0], &mut memory, &state).unwrap(), b'A' as u64);
+        assert_eq!(call("towlower_l", &[0xC9, 0], &mut memory, &state).unwrap(), 0xE9);
+        assert_eq!(call("iswalpha_l", &[0xE9, 0], &mut memory, &state).unwrap(), 1);
+        assert_eq!(call("iswspace_l", &[b' ' as u64, 0], &mut memory, &state).unwrap(), 1);
+
+        let out = memory.heap_allocate(8).unwrap();
+        assert_eq!(call("wcrtomb", &[out, 0x20AC, 0], &mut memory, &state).unwrap(), 3);
+        assert_eq!(memory.read_bytes(out, 3).unwrap(), "€".as_bytes());
+        let euro = put(&mut memory, "€");
+        let wide = memory.heap_allocate(4).unwrap();
+        assert_eq!(call("mbrtowc", &[wide, euro, 3, 0], &mut memory, &state).unwrap(), 3);
+        assert_eq!(memory.read_u32(wide).unwrap(), 0x20AC);
+        assert_eq!(call("mbrtowc", &[wide, euro, 2, 0], &mut memory, &state).unwrap(), u64::MAX - 1, "incomplete sequence");
+        let bad = memory.heap_allocate(2).unwrap();
+        memory.write_u8(bad, 0x80).unwrap(); // a continuation byte cannot start a sequence
+        assert_eq!(call("mbrtowc", &[wide, bad, 1, 0], &mut memory, &state).unwrap(), u64::MAX);
+        assert_eq!(call("btowc", &[0xE9], &mut memory, &state).unwrap(), 0xFFFF_FFFF);
+        let a = memory.heap_allocate(16).unwrap();
+        let b = memory.heap_allocate(16).unwrap();
+        call("wmemset", &[a, 5, 4], &mut memory, &state).unwrap();
+        call("wmemcpy", &[b, a, 4], &mut memory, &state).unwrap();
+        assert_eq!(call("wmemcmp", &[a, b, 4], &mut memory, &state).unwrap(), 0);
+        memory.write_u32(b + 8, 9).unwrap();
+        assert_eq!(call("wmemcmp", &[a, b, 4], &mut memory, &state).unwrap() as i64, -1);
+    }
+
+    #[test]
+    fn assert_and_exit_fail_closed_with_a_readable_reason() {
+        let (mut memory, state) = setup();
+        let file = put(&mut memory, "game.c");
+        let function = put(&mut memory, "update");
+        let expression = put(&mut memory, "hp > 0");
+        let error = call("__assert2", &[file, 42, function, expression], &mut memory, &state).unwrap_err();
+        assert_eq!(error, "assertion failed: hp > 0 (game.c:42 update)");
+        assert!(call("_exit", &[3], &mut memory, &state).unwrap_err().contains("_exit(3)"));
+        assert_eq!(call("sched_yield", &[], &mut memory, &state).unwrap(), 0);
+        let big = put(&mut memory, "-9223372036854775808");
+        assert_eq!(call("atoll", &[big], &mut memory, &state).unwrap() as i64, i64::MIN);
+        let hay = put(&mut memory, "abc");
+        assert_eq!(call("__strchr_chk", &[hay, b'c' as u64, 4], &mut memory, &state).unwrap(), hay + 2);
+        assert_eq!(call("__strchr_chk", &[hay, b'z' as u64, 4], &mut memory, &state).unwrap(), 0);
     }
 }
