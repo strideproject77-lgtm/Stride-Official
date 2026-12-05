@@ -29,6 +29,17 @@ struct StrideIOSAppLibraryScreen: View {
         var id: String { letter }
     }
 
+    private static var creationDates: [String: Date] = [:]
+
+    /// File-system lookups are cached; the category list is rebuilt on every keystroke.
+    private static func creationDate(of item: ImportedAPK) -> Date {
+        let path = item.packageDirectoryURL.path
+        if let cached = creationDates[path] { return cached }
+        let date = (try? item.packageDirectoryURL.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+        creationDates[path] = date
+        return date
+    }
+
     private var isSearching: Bool { searchFocused || !searchText.isEmpty }
 
     // MARK: Data
@@ -47,9 +58,7 @@ struct StrideIOSAppLibraryScreen: View {
         var output: [LibraryCategory] = []
         let sorted = packages.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
         let recent = Array(packages.sorted {
-            let a = (try? $0.packageDirectoryURL.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-            let b = (try? $1.packageDirectoryURL.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-            return a > b
+            Self.creationDate(of: $0) > Self.creationDate(of: $1)
         }.prefix(8))
         let suggested = Array(packages.sorted {
             let a = UserDefaults.standard.object(forKey: lastPlayedKey(for: $0)) as? Date ?? .distantPast
