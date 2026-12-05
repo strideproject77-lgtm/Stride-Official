@@ -271,6 +271,23 @@ impl GuestMemory {
     }
 
     /// Fill a complete guest range after validating its mapping and write permission.
+    /// Copies `length` guest bytes out. Fails if any byte is unmapped or unreadable.
+    pub fn read_bytes(&self, address: u64, length: usize) -> Result<Vec<u8>, Arm64Error> {
+        if length == 0 { return Ok(Vec::new()); }
+        self.check_permission(address, length, false, false)?;
+        let range = self.range(address, length)?;
+        Ok(self.bytes[range].to_vec())
+    }
+
+    /// Copies `data` into guest memory. Fails if any byte is unmapped or unwritable.
+    pub fn write_bytes(&mut self, address: u64, data: &[u8]) -> Result<(), Arm64Error> {
+        if data.is_empty() { return Ok(()); }
+        self.check_permission(address, data.len(), false, true)?;
+        let range = self.range(address, data.len())?;
+        self.bytes[range].copy_from_slice(data);
+        Ok(())
+    }
+
     pub fn fill(&mut self, address: u64, length: usize, value: u8) -> Result<(), Arm64Error> {
         if length == 0 { return Ok(()); }
         self.check_permission(address, length, false, true)?;
