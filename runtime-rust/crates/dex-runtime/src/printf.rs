@@ -401,11 +401,7 @@ pub fn format_c(
 }
 
 fn push_log_line(state: &mut LibcState, line: String) {
-    const MAX_LINES: usize = 512;
-    if state.log_lines.len() >= MAX_LINES {
-        state.log_lines.pop_front();
-    }
-    state.log_lines.push_back(line);
+    state.push_log(line);
 }
 
 /// Writes `text` into `buffer` as `snprintf` does (`capacity` bytes including the NUL) and
