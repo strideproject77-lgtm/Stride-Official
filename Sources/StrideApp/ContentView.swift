@@ -1561,7 +1561,7 @@ private struct APKDetailSheet: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Slow in JIT-less. Try JIT mode.")
                                     .font(.system(size: 12, weight: .bold)).foregroundStyle(.white)
-                                Text("Measured \\(slow.averageFPS) FPS · \\(Int(slow.averageFrameMilliseconds)) ms/frame · \\(Int(slow.windowSeconds)) s")
+                                Text(String(format: "Measured %.1f FPS · %.0f ms/frame · %d s", slow.averageFPS, slow.averageFrameMilliseconds, Int(slow.windowSeconds)))
                                     .font(.system(size: 10, weight: .medium)).foregroundStyle(.white.opacity(0.8))
                             }
                             Spacer(minLength: 6)
@@ -1600,8 +1600,7 @@ private struct APKDetailSheet: View {
                                 .foregroundStyle(.white.opacity(0.88)).lineLimit(1).minimumScaleFactor(0.75)
                             Spacer(minLength: 6)
                             executionMetric("FPS", value: liveFPSLabel)
-                            executionMetric("FRAME MS", value: liveFrameMillisecondsLabel)
-                            executionMetric("TOUCH MS", value: touchLatencyLabel)
+                            executionMetric("MS", value: liveFrameMillisecondsLabel)
                             Button { guestInputText = ""; showingGuestKeyboard = true; guestKeyboardFocused = true } label: {
                                 Image(systemName: "keyboard").font(.system(size: 14, weight: .medium))
                                     .foregroundStyle(.white.opacity(0.85)).frame(minWidth: 44, minHeight: 44)
@@ -1831,6 +1830,10 @@ private struct APKDetailSheet: View {
                                 var previousResourceSample: StrideResourceSnapshot? = liveResourceSnapshot
                                 var lastTelemetrySampleAt = CACurrentMediaTime()
                                 var previousTelemetryFrameCount = res.session.guestFrameStats().count
+                                // Real per-frame cost (pump + framebuffer copy) accumulated between one-second samples,
+                                // so MS refreshes every second whether or not the screen is touched.
+                                var windowFrameCostMilliseconds = 0.0
+                                var windowFrameCostSamples = 0
                                 let scheduler = GuestFrameScheduler { _ in
                                     guestDiagnosticPollTicks += 1
                                     if guestDiagnosticPollTicks >= 120 {
@@ -1843,11 +1846,21 @@ private struct APKDetailSheet: View {
                                         let frameStats = res.session.guestFrameStats()
                                         let producedFrames = frameStats.count >= previousTelemetryFrameCount
                                             ? frameStats.count - previousTelemetryFrameCount : 0
-                                        liveGuestFPS = Float(producedFrames) / Float(elapsed)
-                                        liveFrameMilliseconds = producedFrames > 0
-                                            ? Float(elapsed * 1_000) / Float(producedFrames) : nil
+                                        let measuredFPS = Float(producedFrames) / Float(elapsed)
+                                        liveGuestFPS = measuredFPS
+                                        liveFrameMilliseconds = windowFrameCostSamples > 0
+                                            ? Float(windowFrameCostMilliseconds / Double(windowFrameCostSamples)) : nil
+                                        windowFrameCostMilliseconds = 0
+                                        windowFrameCostSamples = 0
                                         previousTelemetryFrameCount = frameStats.count
                                         lastTelemetrySampleAt = now
+                                        if activeExecutionMode == .jitless,
+                                           let profile = appNativeProfile, profile.weight != .light,
+                                           let slow = slowRunMonitor.record(fps: measuredFPS, at: ProcessInfo.processInfo.systemUptime) {
+                                            slowRunAlert = slow
+                                            appendSessionLog(String(format: "[PERF] Slow in JIT-less: average %.1f FPS (%.0f ms/frame) over %d s; suggesting JIT mode",
+                                                                    slow.averageFPS, slow.averageFrameMilliseconds, Int(slow.windowSeconds)))
+                                        }
                                     }
                                     if now - lastResourceSampleAt >= 1.0 {
                                         if var sample = StrideResourceSnapshot.capture() {
@@ -1870,18 +1883,9 @@ private struct APKDetailSheet: View {
                                             return
                                         }
                                         guestPumpInFlight = false
-                                        if let fps = update.fps {
-                                            liveGuestFPS = fps
-                                            liveFrameMilliseconds = fps > 0 ? 1_000 / fps : nil
-                                            if activeExecutionMode == .jitless,
-                                               let profile = appNativeProfile, profile.weight != .light,
-                                               let slow = slowRunMonitor.record(fps: fps, at: ProcessInfo.processInfo.systemUptime) {
-                                                slowRunAlert = slow
-                                                appendSessionLog(String(format: "[PERF] Slow in JIT-less: average %.1f FPS (%.0f ms/frame) over %d s; suggesting JIT mode",
-                                                                        slow.averageFPS, slow.averageFrameMilliseconds, Int(slow.windowSeconds)))
-                                            }
-                                        }
                                         if update.status == 0 {
+                                            windowFrameCostMilliseconds += Double(update.totalMilliseconds)
+                                            windowFrameCostSamples += 1
                                             if update.delivered > 0 {
                                                 appendSessionLog("[INPUT] Delivered \(update.delivered) Android touch event(s) to the guest Activity")
                                             }
@@ -2076,13 +2080,6 @@ private struct APKDetailSheet: View {
     private var liveFrameMillisecondsLabel: String {
         guard let value = liveFrameMilliseconds, value.isFinite, value > 0 else { return "--" }
         return String(format: "%.1f", value)
-    }
-
-    // Per-input sample from Rust: queue enqueue -> guest callback processing -> guest surface redraw.
-    // No touch or no guest response means no fabricated value is displayed.
-    private var touchLatencyLabel: String {
-        guard let value = touchResponseMilliseconds else { return "--" }
-        return String(format: "%.2f", value)
     }
 
     private func measureGuestTouchDispatch(action: Int32, point: CGPoint) {
