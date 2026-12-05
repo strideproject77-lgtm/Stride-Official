@@ -2019,3 +2019,27 @@ Repository/branch: `strideproject77-lgtm/Stride-Official`, `main` only. Infinity
 - Previously `printf/sprintf/snprintf` were registered as "unsupported" and `__android_log_*` validated pointers then dropped the message. Now logcat lines and stdout lines are kept in a bounded (512) native log: `BionicEnvironment::native_log_lines()`.
 - Not done: draining `native_log_lines()` into the Swift session log, `fprintf/vfprintf/fputc/fputs` (need FILE/`__sF`), `sscanf/vsscanf`, sandbox file I/O (`open/read/write/stat/mmap`), `dl_iterate_phdr`, locale/wide-char family.
 - Tests: workspace `cargo test` passes (dex-runtime 487). Swift not compiled. No app is claimed to run further.
+
+
+## 2026-12-04 — Sandboxed native file I/O, mmap, native log to diagnostics (Rust tests run; nothing device-verified)
+
+- `libc_fs.rs` (new): real descriptors for `open/open64/__open_2/close/read/__read_chk/write/lseek/lseek64/fstat/stat/lstat/ftruncate/mkdir/rmdir/unlink/rename/access/fcntl/opendir/readdir/closedir/mmap/munmap`. Paths map into the app's private storage (`set_storage_dir`) through the same `host_path` check as `java.io.File`; other paths and `..` give `ENOENT`. Relative paths resolve against `/data/data/<package>`. fd 0/1/2: stdin EOF, stdout/stderr lines go to the native log.
+- `mmap`: page-aligned guest-heap block; file mappings are a private copy (no write-back); `MAP_SHARED`+`PROT_WRITE` and `MAP_FIXED` return `MAP_FAILED`/`ENOTSUP`; `munmap` frees the whole mapping only (partial unmap -> `EINVAL`).
+- Not modelled: symlinks, permissions, `openat`, `dup`, `poll/select`, sockets, `/proc` and `/system` paths (refused).
+- `GuestMemory::read_bytes/write_bytes` added. `BionicEnvironment::set_sandbox` is called from `set_storage_dir`; `pump_guest_events` drains the native log into diagnostics as `NativeLog / NATIVE_LOG` Info entries (logcat + stdout/stderr from guest native code).
+- Tests: workspace `cargo test` passes (dex-runtime 495). Swift not compiled. No app claimed to run further.
+
+
+## 2026-12-05 — libc batch 3: libm float, strerror/strtok_r, C locale, ctype `_l`, wide-char basics (Rust tests run; nothing device-verified)
+
+- `bionic.rs`: `tanf logf log10f asinf acosf atanf exp2f expf powf atan2f fmodf` (Rust f32 libm).
+- `libc_shim.rs`: `strerror/strerror_r` (cached guest strings, bionic errno texts), `strtok_r`, `__strchr_chk`, `atoll`, `getcwd` (= `/data/data/<package>`), `sched_yield` (0), `__assert2` and `_exit` (fail closed with the message), `setlocale/newlocale/freelocale/uselocale` (only the C/POSIX/C.UTF-8 locale exists; others return NULL like libc), `__ctype_get_mb_cur_max` (4), ASCII/Unicode `is*_l`, `isw*_l`, `tow*_l`, `wmemcpy/wmemmove/wmemcmp`, `btowc/wctob`, UTF-8 `wcrtomb/mbrtowc` (incomplete -> -2, invalid -> -1/EILSEQ).
+- Not done: `fprintf/vfprintf/fputc/fputs/fgets/fdopen/__sF` (FILE objects), `sscanf/vsscanf`, `qsort` (needs guest callbacks), `dl_iterate_phdr/dladdr`, sockets/`poll/select`, `mprotect`, `strftime/mktime/localtime_r`, `modf/sincosf` (need pointer outputs with float args), `pthread_*` extras (`pthread_key_delete`, `cond_timedwait`, attrs), `setjmp/longjmp`, zlib `inflate`.
+- Tests: workspace `cargo test` passes (591). Swift not compiled. No app is claimed to run further.
+
+## Update 20 — interpreter memory-permission speed-up
+- `GuestMemory::check_permission` ab sorted protected ranges par binary search (`partition_point`) karta hai aur har kind (data/exec) ke liye last-hit range cache rakhta hai (`last_range`, `map_protection` mein reset).
+- Behaviour same hai (exact bounds, straddling access reject, unmapped hole reject); naya test `protection_checks_stay_exact_with_many_ranges_and_cached_lookups`.
+- Ignored benchmark `bench_probe::interpreter_speed_probe` (x86 release, strict protections, 64+ ranges): 18.9 -> 121.7 MIPS. Device par measure NAHI kiya.
+- Dono modes (JIT-less/JIT) ke liye shared interpreter mein hai. Block JIT abhi bhi NOT implemented (`BLOCK_JIT_IMPLEMENTED=false`).
+- Workspace tests: 592 passed / 0 failed.
