@@ -1200,6 +1200,27 @@ impl BionicEnvironment {
             Ok(Value::Float(x.sqrt()))
         }).expect("unique Bionic ABI registration");
 
+        // More single-precision libm. Rust's f32 methods are the correctly-rounded libm results.
+        for (name, function) in [
+            ("tanf", f32::tan as fn(f32) -> f32), ("logf", f32::ln), ("log10f", f32::log10),
+            ("asinf", f32::asin), ("acosf", f32::acos), ("atanf", f32::atan),
+            ("exp2f", f32::exp2), ("expf", f32::exp),
+        ] {
+            self.register_abi(name, &[Arm64AbiType::F32], Arm64AbiType::F32, move |args| {
+                Ok(Value::Float(function(args.first().map(|v| v.as_float()).unwrap_or(0.0))))
+            }).expect("unique Bionic ABI registration");
+        }
+        for (name, function) in [
+            ("powf", f32::powf as fn(f32, f32) -> f32), ("atan2f", f32::atan2),
+            ("fmodf", |x: f32, y: f32| x % y),
+        ] {
+            self.register_abi(name, &[Arm64AbiType::F32, Arm64AbiType::F32], Arm64AbiType::F32, move |args| {
+                let x = args.first().map(|v| v.as_float()).unwrap_or(0.0);
+                let y = args.get(1).map(|v| v.as_float()).unwrap_or(0.0);
+                Ok(Value::Float(function(x, y)))
+            }).expect("unique Bionic ABI registration");
+        }
+
         // --- libc time ---
 
         self.register("nanosleep", unsupported_symbol("nanosleep"));
