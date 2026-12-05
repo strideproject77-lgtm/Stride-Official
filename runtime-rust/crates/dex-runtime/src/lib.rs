@@ -60,6 +60,7 @@ pub mod native_exec;
 pub mod app_profile;
 pub mod libc_shim;
 pub mod printf;
+pub mod libc_fs;
 pub mod view;
 pub mod layout;
 pub mod resources;
