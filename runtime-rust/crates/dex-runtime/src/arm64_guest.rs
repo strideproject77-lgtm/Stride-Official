@@ -82,6 +82,9 @@ pub struct GuestMemory {
     base: u64,
     bytes: Vec<u8>,
     protected_ranges: Vec<ProtectedRange>,
+    /// Index of the range that satisfied the previous check (instruction fetch / data access kept apart);
+    /// hot loops hit it again almost always.
+    last_range: [std::cell::Cell<usize>; 2],
     strict_protections: bool,
     heap_range: Option<(u64, u64)>,
     heap_next: u64,
@@ -96,13 +99,13 @@ impl GuestMemory {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size).map_err(|_| Arm64Error::MemoryLimit)?;
         bytes.resize(size, 0);
-        Ok(Self { base, bytes, protected_ranges: Vec::new(), strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new() })
+        Ok(Self { base, bytes, protected_ranges: Vec::new(), last_range: [std::cell::Cell::new(0), std::cell::Cell::new(0)], strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new() })
     }
 
     pub fn from_bytes(base: u64, bytes: Vec<u8>) -> Result<Self, Arm64Error> {
         if bytes.len() > MAX_GUEST_MEMORY { return Err(Arm64Error::MemoryLimit); }
         base.checked_add(bytes.len() as u64).ok_or(Arm64Error::AddressOverflow)?;
-        Ok(Self { base, bytes, protected_ranges: Vec::new(), strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new() })
+        Ok(Self { base, bytes, protected_ranges: Vec::new(), last_range: [std::cell::Cell::new(0), std::cell::Cell::new(0)], strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new() })
     }
 
     pub fn base(&self) -> u64 { self.base }
@@ -193,14 +196,29 @@ impl GuestMemory {
         }
         self.protected_ranges.push(ProtectedRange { start: address, end, protection });
         self.protected_ranges.sort_by_key(|region| region.start);
+        self.last_range[0].set(0);
+        self.last_range[1].set(0);
         Ok(())
     }
 
     fn check_permission(&self, address: u64, width: usize, executable: bool, write: bool) -> Result<(), Arm64Error> {
         if !self.strict_protections { return Ok(()); }
         let end = address.checked_add(width as u64).ok_or(Arm64Error::AddressOverflow)?;
-        let region = self.protected_ranges.iter().find(|region| address >= region.start && end <= region.end)
-            .ok_or(Arm64Error::MemoryOutOfBounds)?;
+        // Ranges are kept sorted and non-overlapping, so the only candidate is the last range that
+        // starts at or before `address` (binary search instead of scanning every module).
+        let cached = self.protected_ranges.get(self.last_range[executable as usize].get())
+            .filter(|region| address >= region.start && end <= region.end);
+        let region = match cached {
+            Some(region) => region,
+            None => {
+                let index = self.protected_ranges.partition_point(|region| region.start <= address);
+                let candidate = index.checked_sub(1).ok_or(Arm64Error::MemoryOutOfBounds)?;
+                let region = &self.protected_ranges[candidate];
+                if !(address >= region.start && end <= region.end) { return Err(Arm64Error::MemoryOutOfBounds); }
+                self.last_range[executable as usize].set(candidate);
+                region
+            }
+        };
         let allowed = if executable { region.protection.executable } else if write { region.protection.writable } else { region.protection.readable };
         if allowed { Ok(()) } else { Err(Arm64Error::MemoryOutOfBounds) }
     }
@@ -1347,6 +1365,33 @@ mod tests {
     }
 
     #[test]
+    fn protection_checks_stay_exact_with_many_ranges_and_cached_lookups() {
+        let mut memory = GuestMemory::from_bytes(0x1000, vec![0u8; 0x20000]).unwrap();
+        let rw = MemoryProtection { readable: true, writable: true, executable: false };
+        let ro = MemoryProtection { readable: true, writable: false, executable: false };
+        let rx = MemoryProtection { readable: true, writable: false, executable: true };
+        // Leave a hole at page 3 and map out of order so sorting matters.
+        memory.map_protection(0x5000, 0x1000, ro).unwrap();
+        memory.map_protection(0x1000, 0x1000, rx).unwrap();
+        memory.map_protection(0x2000, 0x1000, rw).unwrap();
+        memory.map_protection(0x4000, 0x1000, rw).unwrap();
+        memory.enable_strict_protections();
+        for _ in 0..3 {
+            // Repeated hits exercise the cached range, alternating regions exercises invalidation.
+            assert!(memory.write_u32(0x2000, 7).is_ok());
+            assert_eq!(memory.read_u32(0x2000).unwrap(), 7);
+            assert!(memory.read_u32(0x5000).is_ok());
+            assert!(memory.write_u32(0x5000, 1).is_err(), "read-only page");
+            assert!(memory.read_u32(0x3000).is_err(), "unmapped hole");
+            assert!(memory.fetch_instruction(0x1000).is_ok());
+            assert!(memory.fetch_instruction(0x2000).is_err(), "data page is not executable");
+            assert!(memory.fetch_instruction(0x4000).is_err());
+            assert!(memory.read_u32(0x2ffe).is_err(), "access straddling the end of a range");
+            assert!(memory.read_u32(0x0ffc).is_err(), "below every range");
+        }
+    }
+
+    #[test]
     fn executes_movz_add_and_return() {
         // MOVZ X0, #7; ADD X0, X0, #5; RET X30 (zero halts).
         let mut memory = words(0x1000, &[0xD28000E0, 0x91001400, 0xD65F03C0]);
@@ -1569,4 +1614,36 @@ mod tests {
         assert_eq!(store_memory.read_u64(0x1818).unwrap(), 0xAABB_CCDD_EEFF_0011);
     }
 
+}
+
+#[cfg(test)]
+mod bench_probe {
+    use super::*;
+
+    /// Run with `cargo test --release -- --ignored --nocapture interpreter_speed_probe`.
+    #[test]
+    #[ignore]
+    fn interpreter_speed_probe() {
+        // LDR x2,[x3] ; ADD x2,x2,#1 ; STR x2,[x3] ; MUL x4,x2,x2 ; EOR x5,x4,x2 ; SUBS x0,x0,#1 ; B.NE ; RET
+        let code = [0xF9400062u32, 0x91000442, 0xF9000062, 0x9B027C44, 0xCA0200A5, 0xF1000400, 0x54FFFF41, 0xD65F03C0];
+        let base = 0x1000u64;
+        let mut bytes = vec![0u8; 0x44000];
+        for (i, w) in code.iter().enumerate() { bytes[0x40000 + i * 4..0x40000 + i * 4 + 4].copy_from_slice(&w.to_le_bytes()); }
+        let mut memory = GuestMemory::from_bytes(base, bytes).unwrap();
+        let rw = MemoryProtection { readable: true, writable: true, executable: false };
+        let rx = MemoryProtection { readable: true, writable: false, executable: true };
+        // 64 module-like ranges in front of the hot code, as in a real multi-library process.
+        for page in 0..64u64 { memory.map_protection(base + page * 0x1000, 0x1000, rw).unwrap(); }
+        memory.map_protection(0x41000, 0x1000, rx).unwrap();
+        memory.map_protection(0x42000, 0x1000, rw).unwrap();
+        memory.enable_strict_protections();
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[3] = 0x42000;
+        cpu.x[0] = 1_000_000;
+        let start = std::time::Instant::now();
+        let report = run_aarch64(&mut cpu, &mut memory, 0x41000, 9_000_000)
+            .unwrap_or_else(|e| panic!("{e:?} pc={:#x}", cpu.pc));
+        let secs = start.elapsed().as_secs_f64();
+        eprintln!("PROBE {} instructions in {:.3}s = {:.1} MIPS", report.instructions_executed, secs, report.instructions_executed as f64 / secs / 1e6);
+    }
 }
