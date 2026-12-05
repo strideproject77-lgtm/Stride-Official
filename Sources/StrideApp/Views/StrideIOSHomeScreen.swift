@@ -29,7 +29,12 @@ struct StrideIOSHomeScreen: View {
     @State private var draggedPackagePath: String?
     @AppStorage("stride.iosHome.appOrder") private var storedAppOrder = ""
     @AppStorage("stride.iosHome.pageCount") private var storedPageCount = 1
+    @State private var undoStack: [String] = []
+    @State private var redoStack: [String] = []
+    @State private var pendingRemoval: ImportedAPK?
     @FocusState private var searchFocused: Bool
+
+    private var isOnLibraryPage: Bool { selectedPage >= pages.count }
 
     private var orderedPackages: [ImportedAPK] {
         let paths = storedAppOrder.split(separator: "\n").map(String.init)
@@ -58,7 +63,24 @@ struct StrideIOSHomeScreen: View {
     }
 
     private func persistOrder(_ values: [ImportedAPK]) {
-        storedAppOrder = values.map { $0.packageDirectoryURL.path }.joined(separator: "\n")
+        let updated = values.map { $0.packageDirectoryURL.path }.joined(separator: "\n")
+        guard updated != storedAppOrder else { return }
+        undoStack.append(storedAppOrder)
+        if undoStack.count > 40 { undoStack.removeFirst() }
+        redoStack.removeAll()
+        storedAppOrder = updated
+    }
+
+    private func undoLayout() {
+        guard let previous = undoStack.popLast() else { return }
+        redoStack.append(storedAppOrder)
+        storedAppOrder = previous
+    }
+
+    private func redoLayout() {
+        guard let next = redoStack.popLast() else { return }
+        undoStack.append(storedAppOrder)
+        storedAppOrder = next
     }
 
     private func addHomeScreenPage() {
@@ -80,6 +102,8 @@ struct StrideIOSHomeScreen: View {
         isEditingIcons = false
         isJiggling = false
         draggedPackagePath = nil
+        undoStack.removeAll()
+        redoStack.removeAll()
     }
 
     private var wallpaperBackground: some View {
@@ -129,48 +153,18 @@ struct StrideIOSHomeScreen: View {
             .clipped()
             .contentShape(Rectangle())
             .onLongPressGesture(minimumDuration: 0.55) {
-                isEditingIcons = true
-                showWallpaperGallery = true
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isEditingIcons = true
+                    isJiggling = true
+                }
             }
         }
         .ignoresSafeArea()
     }
 
-    private func wallpaperPalette(_ name: String) -> [Color] {
-        switch name {
-        case "ocean": return [Color(red: 0.015, green: 0.35, blue: 0.48), Color(red: 0.008, green: 0.055, blue: 0.20)]
-        case "sunset": return [Color(red: 0.98, green: 0.42, blue: 0.34), Color(red: 0.28, green: 0.08, blue: 0.34)]
-        case "cosmic": return [Color(red: 0.025, green: 0.035, blue: 0.16), Color(red: 0.20, green: 0.08, blue: 0.38)]
-        case "dunes": return [Color(red: 0.78, green: 0.52, blue: 0.34), Color(red: 0.24, green: 0.12, blue: 0.20)]
-        case "midnight": return [Color(red: 0.015, green: 0.025, blue: 0.075), Color(red: 0.035, green: 0.12, blue: 0.22)]
-        case "black": return [.black, .black]
-        default: return [Color(red: 0.015, green: 0.23, blue: 0.28), Color(red: 0.12, green: 0.055, blue: 0.32)]
-        }
-    }
-
-    private func wallpaperGlow(_ name: String) -> Color {
-        switch name {
-        case "ocean": return Color.cyan
-        case "sunset": return Color.orange
-        case "cosmic": return Color.purple
-        case "dunes": return Color(red: 1, green: 0.76, blue: 0.48)
-        case "midnight": return Color.blue
-        case "black": return .black
-        default: return Color(red: 0.18, green: 0.92, blue: 0.74)
-        }
-    }
-
-    private func wallpaperAccent(_ name: String) -> Color {
-        switch name {
-        case "ocean": return Color(red: 0.12, green: 0.66, blue: 0.82)
-        case "sunset": return Color.pink
-        case "cosmic": return Color(red: 0.55, green: 0.30, blue: 1)
-        case "dunes": return Color(red: 0.90, green: 0.42, blue: 0.28)
-        case "midnight": return Color(red: 0.10, green: 0.38, blue: 0.62)
-        case "black": return .black
-        default: return Color(red: 0.32, green: 0.48, blue: 1)
-        }
-    }
+    private func wallpaperPalette(_ name: String) -> [Color] { StrideWallpaperCatalog.spec(name).palette }
+    private func wallpaperGlow(_ name: String) -> Color { StrideWallpaperCatalog.spec(name).glow }
+    private func wallpaperAccent(_ name: String) -> Color { StrideWallpaperCatalog.spec(name).accent }
 
     private func wallpaperPreview(_ name: String) -> some View {
         ZStack {
@@ -202,7 +196,7 @@ struct StrideIOSHomeScreen: View {
         NavigationView {
             ScrollView {
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 14) {
-                    ForEach(["aurora", "ocean", "sunset", "cosmic", "dunes", "midnight", "black"], id: \.self) { name in
+                    ForEach(StrideWallpaperCatalog.names, id: \.self) { name in
                         Button {
                             wallpaper = name
                             customWallpaperPath = ""
@@ -210,7 +204,7 @@ struct StrideIOSHomeScreen: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 7) {
                                 wallpaperPreview(name)
-                                Text(name.capitalized)
+                                Text(StrideWallpaperCatalog.spec(name).title)
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(.primary)
                             }
@@ -310,7 +304,11 @@ struct StrideIOSHomeScreen: View {
                     .padding(.top, 4)
                     .frame(maxHeight: .infinity)
 
-                if isSearchPresented {
+                if isOnLibraryPage {
+                    // Like iOS, the App Library page shows neither the Dock nor the Search pill.
+                    pageControls
+                        .padding(.bottom, 14)
+                } else if isSearchPresented {
                     activeSearchBar
                         .padding(.horizontal, 22)
                         .padding(.bottom, 9)
@@ -321,7 +319,9 @@ struct StrideIOSHomeScreen: View {
                         .transition(.opacity)
                 }
 
-                if !searchText.isEmpty {
+                if isOnLibraryPage {
+                    EmptyView()
+                } else if !searchText.isEmpty {
                     Text("\(filteredPackages.count) RESULTS")
                         .font(.system(size: 9, weight: .bold, design: .rounded))
                         .tracking(1.1)
@@ -332,10 +332,25 @@ struct StrideIOSHomeScreen: View {
                         .padding(.bottom, 9)
                 }
 
-                dock
+                if !isOnLibraryPage { dock }
             }
         }
+        .overlay(alignment: .top) {
+            if isEditingIcons { editingBar.transition(.opacity) }
+        }
+        .confirmationDialog(
+            pendingRemoval.map { "Remove “\($0.displayName)” from Stride?" } ?? "Remove app?",
+            isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Remove App", role: .destructive) {
+                if let item = pendingRemoval { onDelete(item) }
+                pendingRemoval = nil
+            }
+            Button("Cancel", role: .cancel) { pendingRemoval = nil }
+        }
         .overlay(alignment: .topTrailing) {
+            if !isEditingIcons {
             // Overlay the return menu in the status-bar safe area so it does not
             // push the first icon row down from the native iPhone layout.
             Menu {
@@ -374,6 +389,7 @@ struct StrideIOSHomeScreen: View {
             .accessibilityLabel("Home Screen options")
             .padding(.trailing, 14)
             .padding(.top, 2)
+            }
         }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showWallpaperGallery) { wallpaperGallery }
@@ -513,10 +529,28 @@ struct StrideIOSHomeScreen: View {
     }
 
     private func appIcon(_ item: ImportedAPK, size: CGFloat, globalIndex: Int) -> some View {
-        Button { onSelect(item) } label: {
+        Button {
+            if isEditingIcons { return }
+            onSelect(item)
+        } label: {
             VStack(spacing: largeIcons ? 0 : 5) {
                 StrideLauncherIcon(data: item.iconData, accent: accent, size: size, appearance: iconAppearance)
                     .shadow(color: .black.opacity(0.28), radius: 5, y: 2)
+                    .overlay(alignment: .topLeading) {
+                        if isEditingIcons {
+                            Button { pendingRemoval = item } label: {
+                                Image(systemName: "minus")
+                                    .font(.system(size: 11, weight: .heavy))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 22, height: 22)
+                                    .background(Color(white: 0.30).opacity(0.92), in: Circle())
+                                    .overlay(Circle().stroke(Color.white.opacity(0.35), lineWidth: 0.6))
+                            }
+                            .buttonStyle(.plain)
+                            .offset(x: -7, y: -7)
+                            .accessibilityLabel("Remove \(item.displayName)")
+                        }
+                    }
                 if !largeIcons {
                     Text(item.displayName)
                         .font(.system(size: 12, weight: .medium))
@@ -530,12 +564,13 @@ struct StrideIOSHomeScreen: View {
             .contentShape(Rectangle())
         }
         .rotationEffect(.degrees(isJiggling ? (globalIndex.isMultiple(of: 2) ? 1.7 : -1.7) : 0))
-        .animation(.easeInOut(duration: 0.13).repeatForever(autoreverses: true), value: isJiggling)
-        .gesture(LongPressGesture(minimumDuration: 0.38).onChanged { _ in
-            guard !isJiggling else { return }
-            isJiggling = true
-        }.onEnded { _ in
-            isEditingIcons = true
+        .animation(isJiggling ? .easeInOut(duration: 0.13).repeatForever(autoreverses: true) : .default,
+                   value: isJiggling)
+        .simultaneousGesture(LongPressGesture(minimumDuration: 0.38).onEnded { _ in
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isEditingIcons = true
+                isJiggling = true
+            }
         })
         .onDrag {
             draggedPackagePath = item.packageDirectoryURL.path
@@ -567,15 +602,24 @@ struct StrideIOSHomeScreen: View {
         HStack(spacing: 12) {
             HStack(spacing: 7) {
                 ForEach(0...pages.count, id: \.self) { index in
-                    Capsule()
+                    Circle()
                         .fill(index == selectedPage ? Color.white : Color.white.opacity(0.38))
-                        .frame(width: index == selectedPage ? 17 : 6, height: 6)
+                        .frame(width: 7, height: 7)
+                        .scaleEffect(index == selectedPage ? 1.0 : 0.86)
                         .contentShape(Rectangle().inset(by: -8))
                         .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { selectedPage = index } }
                         .onDrop(of: ["public.text"], delegate: StrideHomeItemDropDelegate(
                             destinationIndex: min(index, pages.count - 1) * 24,
                             onDrop: movePackage
                         ))
+                }
+            }
+            .padding(.horizontal, isEditingIcons ? 12 : 0)
+            .frame(height: 24)
+            .background {
+                if isEditingIcons {
+                    Capsule().fill(.ultraThinMaterial)
+                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.7))
                 }
             }
             .accessibilityLabel(selectedPage == pages.count
@@ -594,12 +638,47 @@ struct StrideIOSHomeScreen: View {
                 .accessibilityLabel("Add Home Screen page")
             }
 
-            if isEditingIcons {
-                Button("Done", action: finishIconEditing)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
         }
+    }
+
+    /// iOS 27 style edit chrome: Add and Undo/Redo on the left, Done on the right.
+    private var editingBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 0) {
+                editChromeButton("plus", label: "Add app", enabled: true, action: onImport)
+                editChromeButton("arrow.uturn.backward", label: "Undo", enabled: !undoStack.isEmpty, action: undoLayout)
+                editChromeButton("arrow.uturn.forward", label: "Redo", enabled: !redoStack.isEmpty, action: redoLayout)
+                editChromeButton("slider.horizontal.3", label: "Customize", enabled: true) { showHomeCustomization = true }
+            }
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.7))
+            Spacer()
+            Button(action: finishIconEditing) {
+                Text("Done")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .frame(height: 34)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 2)
+    }
+
+    private func editChromeButton(_ symbol: String, label: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white.opacity(enabled ? 1 : 0.35))
+                .frame(width: 40, height: 34)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(label)
     }
 
     private var dock: some View {
@@ -635,16 +714,20 @@ struct StrideIOSHomeScreen: View {
         // automatically adjusts blur, luminance and tint instead of using a
         // fixed glass color. This keeps the dock visually adaptive per wallpaper.
         .background {
-            RoundedRectangle(cornerRadius: 30, style: .continuous)
+            RoundedRectangle(cornerRadius: 36, style: .continuous)
                 .fill(.ultraThinMaterial)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 30, style: .continuous)
+                    RoundedRectangle(cornerRadius: 36, style: .continuous)
                         .fill(Color.primary.opacity(wallpaper == "black" ? 0.055 : 0.025))
                         .blendMode(.softLight)
                 }
                 .overlay {
-                    RoundedRectangle(cornerRadius: 30, style: .continuous)
-                        .strokeBorder(.white.opacity(wallpaper == "black" ? 0.14 : 0.23), lineWidth: 0.8)
+                    RoundedRectangle(cornerRadius: 36, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(colors: [.white.opacity(wallpaper == "black" ? 0.22 : 0.36),
+                                                    .white.opacity(0.06)],
+                                           startPoint: .top, endPoint: .bottom),
+                            lineWidth: 0.9)
                 }
                 .shadow(color: .black.opacity(0.22), radius: 18, y: 8)
         }
