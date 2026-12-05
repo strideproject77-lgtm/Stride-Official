@@ -810,8 +810,23 @@ struct StrideLauncherIcon: View {
     /// Removes transparent padding from APK launcher images before placing them
     /// into the fixed iOS icon cell. This keeps artwork optically consistent even
     /// when Android resources include oversized transparent canvases.
+    private static let imageCache = NSCache<NSNumber, UIImage>()
+
+    /// Trimming scans every pixel, so the result is cached per icon payload instead of being
+    /// recomputed on each SwiftUI render (that made large libraries slow to draw and scroll).
     private var normalizedImage: UIImage? {
-        guard let data, let source = UIImage(data: data), let cgImage = source.cgImage else { return nil }
+        guard let data else { return nil }
+        var hasher = Hasher()
+        hasher.combine(data)
+        let key = NSNumber(value: hasher.finalize())
+        if let cached = Self.imageCache.object(forKey: key) { return cached }
+        guard let image = computeNormalizedImage(from: data) else { return nil }
+        Self.imageCache.setObject(image, forKey: key)
+        return image
+    }
+
+    private func computeNormalizedImage(from data: Data) -> UIImage? {
+        guard let source = UIImage(data: data), let cgImage = source.cgImage else { return nil }
         let width = cgImage.width
         let height = cgImage.height
         let (pixelCount, overflow) = width.multipliedReportingOverflow(by: height)
