@@ -65,7 +65,7 @@ pub const EXTRA_ABI: &[(&str, &[T], T)] = &[
     ("labs", &[L], L), ("llabs", &[L], L), ("div", &[I, I], L), ("atol", &[P], L),
     ("strtof", &[P, P], F),
     ("rand_r", &[P], I), ("srandom", &[T::U32], U), ("srand48", &[L], U),
-    ("lrand48", &[], L), ("mrand48", &[], L), ("drand48", &[], D), ("erand48", &[P], D),
+    ("lrand48", &[], L), ("rand", &[], I), ("srand", &[T::U32], U), ("mrand48", &[], L), ("drand48", &[], D), ("erand48", &[P], D),
     // --- libm ---
     ("exp2", &[D], D), ("expm1", &[D], D), ("log1p", &[D], D), ("trunc", &[D], D),
     ("cosh", &[D], D), ("tanh", &[D], D), ("nearbyint", &[D], D),
@@ -98,17 +98,17 @@ pub fn handles(name: &str) -> bool {
     EXTRA_ABI.iter().any(|(candidate, _, _)| *candidate == name)
 }
 
-fn err<E: std::fmt::Debug>(what: &'static str) -> impl FnOnce(E) -> String {
+pub(crate) fn err<E: std::fmt::Debug>(what: &'static str) -> impl FnOnce(E) -> String {
     move |e| format!("{what} failed: {e:?}")
 }
 
-fn read_cstr(memory: &GuestMemory, address: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn read_cstr(memory: &GuestMemory, address: u64) -> Result<Vec<u8>, String> {
     let length = memory.c_string_length(address).map_err(err("string read"))?;
     if length > 16 * 1024 * 1024 { return Err("string longer than 16 MiB".into()); }
     (0..length as u64).map(|o| memory.read_u8(address + o).map_err(err("string read"))).collect()
 }
 
-fn write_bytes(memory: &mut GuestMemory, address: u64, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_bytes(memory: &mut GuestMemory, address: u64, bytes: &[u8]) -> Result<(), String> {
     for (offset, byte) in bytes.iter().enumerate() {
         memory.write_u8(address + offset as u64, *byte).map_err(err("memory write"))?;
     }
@@ -617,20 +617,20 @@ pub fn call(
             memory.write_u32(int(0), next).map_err(err("rand_r"))?;
             ok(result as u64)
         }
-        "srandom" | "srand48" => {
+        "srandom" | "srand48" | "srand" => {
             let mut s = libc.lock().map_err(|_| "libc lock poisoned")?;
             let seed = int(0) as u32 as u64;
             s.rand48 = (seed << 16) | 0x330E;
             s.rand48_seeded = true;
             ok(0)
         }
-        "lrand48" | "mrand48" | "drand48" => {
+        "lrand48" | "mrand48" | "drand48" | "rand" => {
             let mut s = libc.lock().map_err(|_| "libc lock poisoned")?;
             rand48_seed(&mut s);
             rand48_step(&mut s.rand48);
             let state = s.rand48;
             match name {
-                "lrand48" => ok(state >> 17),
+                "lrand48" | "rand" => ok(state >> 17),
                 "mrand48" => ok((state >> 16) as u32 as i32 as i64 as u64),
                 _ => Ok(Ret::F64(state as f64 / (1u64 << 48) as f64)),
             }
