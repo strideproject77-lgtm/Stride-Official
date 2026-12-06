@@ -119,6 +119,8 @@ pub struct LibcState {
     pub rand48_seeded: bool,
     /// Guest-heap `struct tm` handed out by `localtime`/`gmtime`.
     pub tm_buffer: u64,
+    /// TLS keys, `dlerror` state and other process-level state for `libc_sys`.
+    pub sys: crate::libc_sys::SysState,
 }
 
 impl LibcState {
