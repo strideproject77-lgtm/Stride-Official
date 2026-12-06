@@ -83,14 +83,15 @@ struct ContentView: View {
                                 onExitHomeScreen: { homeExperience = "classic"; selectedTab = 0 }
                             )
                         } else {
-                            home
+                            home.transition(.opacity)
                         }
                     } else if selectedTab == 1 {
-                        libraryView
+                        libraryView.transition(.opacity)
                     } else {
-                        settingsView
+                        settingsView.transition(.opacity)
                     }
                 }
+                .animation(.easeInOut(duration: 0.22), value: selectedTab)
                 .fullScreenCover(item: $selectedPackage, onDismiss: { quickLaunchPackagePath = nil }) { item in
                     APKDetailSheet(item: item, accent: accent, canvas: background, panel: panel, raised: raised, muted: muted, autoLaunchOnAppear: quickLaunchPackagePath == item.packageDirectoryURL.standardizedFileURL.path)
                         .interactiveDismissDisabled(true)
@@ -748,12 +749,17 @@ struct ContentView: View {
     }
 
     private func tab(_ symbol: String, title: String, index: Int) -> some View {
-        Button { selectedTab = index } label: {
+        Button {
+            guard selectedTab != index else { return }
+            UISelectionFeedbackGenerator().selectionChanged()
+            withAnimation(.easeInOut(duration: 0.22)) { selectedTab = index }
+        } label: {
             VStack(spacing: 5) {
                 Image(systemName: symbol).font(.system(size: 17, weight: .semibold))
                 Text(title).font(.system(size: 10, weight: .semibold))
             }
             .foregroundStyle(selectedTab == index ? accent : muted)
+            .animation(.easeInOut(duration: 0.18), value: selectedTab)
             .frame(maxWidth: .infinity)
             .frame(height: 43)
             .contentShape(Rectangle())
@@ -2389,36 +2395,15 @@ private struct FlowABIList: View {
     }
 }
 
+/// Thin wrapper: Stride Home now uses exactly the same icon pipeline as the iOS Home Screen.
 private struct APKIconView: View {
     let data: Data?
     let accent: Color
     let size: CGFloat
 
     var body: some View {
-        Group {
-            if let data, let image = UIImage(data: data) {
-                Image(uiImage: image)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .background(Color(red: 0.12, green: 0.12, blue: 0.14))
-            } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: size * 0.25)
-                        .fill(LinearGradient(
-                            colors: [accent.opacity(0.18), accent.opacity(0.05)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ))
-                    Image(systemName: "square.stack.3d.up.fill")
-                        .font(.system(size: size * 0.40, weight: .medium))
-                        .foregroundStyle(accent)
-                }
-            }
-        }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
-        .accessibilityHidden(true)
+        StrideLauncherIcon(data: data, accent: accent, size: size)
+            .accessibilityHidden(true)
     }
 }
 
