@@ -352,6 +352,67 @@ impl BionicEnvironment {
         Ok(id)
     }
 
+    /// Calls a guest function from inside a Bionic call (e.g. a `qsort` comparator) on a nested
+    /// interpreter run. The caller's registers are untouched; the callee gets a fresh frame below
+    /// the caller's stack pointer and returns through the halting `ret` to address 0.
+    pub fn call_guest(
+        &self,
+        caller: &Arm64Cpu,
+        memory: &mut GuestMemory,
+        target: u64,
+        arguments: &[u64],
+        budget: u64,
+    ) -> Result<u64, String> {
+        if arguments.len() > 8 { return Err("guest callback supports at most 8 arguments".into()); }
+        if target == 0 || target & 3 != 0 { return Err(format!("guest callback target {target:#x} is not a valid function")); }
+        let mut cpu = caller.clone();
+        cpu.halted = false;
+        cpu.pc = target;
+        cpu.x[30] = 0;
+        // 512-byte gap keeps clear of the caller's red zone; AAPCS64 needs 16-byte alignment.
+        cpu.sp = caller.sp.checked_sub(512).ok_or("guest stack exhausted")? & !0xF;
+        for (index, value) in arguments.iter().enumerate() { cpu.x[index] = *value; }
+        let report = crate::arm64_guest::run_aarch64_with_trap_handler(
+            &mut cpu, memory, target, budget,
+            |call_id, guest_cpu, guest_memory| {
+                self.invoke_abi(call_id, guest_cpu, guest_memory)
+                    .map_err(|_| Arm64Error::UnsupportedInstruction(0xD400_0001u32 | ((call_id as u32) << 5)))
+            },
+        ).map_err(|error| format!("guest callback at {target:#x} failed: {error:?}"))?;
+        if report.stop_reason != crate::arm64_guest::Arm64StopReason::Halted {
+            return Err(format!("guest callback at {target:#x} exceeded its {budget} instruction budget"));
+        }
+        Ok(cpu.x[0])
+    }
+
+    fn run_callback_function(
+        &self,
+        name: &str,
+        cpu: &Arm64Cpu,
+        memory: &mut GuestMemory,
+    ) -> Result<u64, String> {
+        const PER_COMPARE_BUDGET: u64 = 200_000;
+        let x = |index: usize| cpu.x[index];
+        match name {
+            "qsort" => {
+                let comparator = x(3);
+                let mut compare = |m: &mut GuestMemory, a: u64, b: u64| -> Result<i32, String> {
+                    Ok(self.call_guest(cpu, m, comparator, &[a, b], PER_COMPARE_BUDGET)? as u32 as i32)
+                };
+                crate::libc_callback::qsort(memory, x(0), x(1), x(2), &mut compare)?;
+                Ok(0)
+            }
+            "bsearch" => {
+                let comparator = x(4);
+                let mut compare = |m: &mut GuestMemory, a: u64, b: u64| -> Result<i32, String> {
+                    Ok(self.call_guest(cpu, m, comparator, &[a, b], PER_COMPARE_BUDGET)? as u32 as i32)
+                };
+                crate::libc_callback::bsearch(memory, x(0), x(1), x(2), x(3), &mut compare)
+            }
+            other => Err(format!("{other} is not a guest-callback function")),
+        }
+    }
+
     /// Dispatch a runtime-owned SVC ID using AAPCS64 marshalling. Pointer-based
     /// memory functions operate on the active guest image, never host pointers.
     pub fn invoke_abi(
@@ -368,6 +429,23 @@ impl BionicEnvironment {
         if crate::printf::handles(name) {
             let result = crate::printf::call(name, cpu, guest_memory, &self.libc)?;
             return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(result))
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
+        if crate::libc_callback::handles(name) {
+            let result = self.run_callback_function(name, cpu, guest_memory)?;
+            return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(result))
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
+        if crate::libc_extra::handles(name) {
+            let result = crate::libc_extra::call(name, cpu, &raw_arguments, guest_memory, &self.libc)?;
+            let value = match result {
+                crate::libc_extra::Ret::Int(v) => Arm64AbiValue::Integer(v),
+                crate::libc_extra::Ret::F32(v) => Arm64AbiValue::Float32(v),
+                crate::libc_extra::Ret::F64(v) => Arm64AbiValue::Float64(v),
+            };
+            return write_aapcs64_return(cpu, *return_type, value)
                 .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
         }
 
@@ -1384,6 +1462,12 @@ impl BionicEnvironment {
 
         for (name, arguments, returns) in crate::printf::PRINTF_ABI {
             self.register_guest_memory_abi(name, arguments, *returns).expect("static printf ABI table fits");
+        }
+        for (name, arguments, returns) in crate::libc_callback::CALLBACK_ABI {
+            self.register_guest_memory_abi(name, arguments, *returns).expect("static callback ABI table fits");
+        }
+        for (name, arguments, returns) in crate::libc_extra::EXTRA_ABI {
+            self.register_guest_memory_abi(name, arguments, *returns).expect("static libc extra ABI table fits");
         }
         for (name, arguments, returns) in crate::scanf::SCANF_ABI {
             self.register_guest_memory_abi(name, arguments, *returns).expect("static scanf ABI table fits");
@@ -2944,6 +3028,38 @@ mod bionic_string_abi_tests {
         let id = env.abi_call_id(name).unwrap();
         env.invoke_abi(id, &mut cpu, memory).unwrap();
         cpu.x[0]
+    }
+
+    #[test]
+    fn qsort_and_bsearch_run_a_real_guest_comparator() {
+        let env = BionicEnvironment::new();
+        let mut memory = GuestMemory::new(0x1000, 0x2000).unwrap();
+        // int cmp(const int *a, const int *b) { return *a - *b; }  (ldr w0,[x0]; ldr w1,[x1]; sub w0,w0,w1; ret)
+        for (i, word) in [0xB940_0000u32, 0xB940_0021, 0x4B01_0000, 0xD65F_03C0].iter().enumerate() {
+            memory.write_u32(0x1000 + i as u64 * 4, *word).unwrap();
+        }
+        let values = [9i32, -4, 7, 7, 0, 100, -50, 3];
+        for (i, v) in values.iter().enumerate() { memory.write_u32(0x1800 + i as u64 * 4, *v as u32).unwrap(); }
+        let id = env.abi_call_id("qsort").unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.sp = 0x2F00;
+        cpu.x[0] = 0x1800; cpu.x[1] = 8; cpu.x[2] = 4; cpu.x[3] = 0x1000;
+        env.invoke_abi(id, &mut cpu, &mut memory).unwrap();
+        let mut expected = values; expected.sort();
+        let sorted: Vec<i32> = (0..8).map(|i| memory.read_u32(0x1800 + i * 4).unwrap() as i32).collect();
+        assert_eq!(sorted, expected);
+
+        memory.write_u32(0x1900, 100).unwrap();
+        let id = env.abi_call_id("bsearch").unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.sp = 0x2F00;
+        cpu.x[0] = 0x1900; cpu.x[1] = 0x1800; cpu.x[2] = 8; cpu.x[3] = 4; cpu.x[4] = 0x1000;
+        env.invoke_abi(id, &mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.x[0], 0x1800 + 7 * 4);
+        memory.write_u32(0x1900, 55).unwrap();
+        cpu.x[0] = 0x1900; cpu.x[1] = 0x1800; cpu.x[2] = 8; cpu.x[3] = 4; cpu.x[4] = 0x1000;
+        env.invoke_abi(id, &mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.x[0], 0);
     }
 
     #[test]
