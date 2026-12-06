@@ -409,6 +409,16 @@ impl BionicEnvironment {
                 };
                 crate::libc_callback::bsearch(memory, x(0), x(1), x(2), x(3), &mut compare)
             }
+            "pthread_once" => {
+                // pthread_once_t is a 32-bit word: 0 = not run. Mark it before running so a
+                // recursive call from inside the initializer does not run it twice.
+                let control = x(0);
+                if memory.read_u32(control).map_err(|e| format!("pthread_once read failed: {e:?}"))? == 0 {
+                    memory.write_u32(control, 1).map_err(|e| format!("pthread_once write failed: {e:?}"))?;
+                    self.call_guest(cpu, memory, x(1), &[], 2_000_000)?;
+                }
+                Ok(0)
+            }
             other => Err(format!("{other} is not a guest-callback function")),
         }
     }
@@ -440,6 +450,17 @@ impl BionicEnvironment {
 
         if crate::libc_extra::handles(name) {
             let result = crate::libc_extra::call(name, cpu, &raw_arguments, guest_memory, &self.libc)?;
+            let value = match result {
+                crate::libc_extra::Ret::Int(v) => Arm64AbiValue::Integer(v),
+                crate::libc_extra::Ret::F32(v) => Arm64AbiValue::Float32(v),
+                crate::libc_extra::Ret::F64(v) => Arm64AbiValue::Float64(v),
+            };
+            return write_aapcs64_return(cpu, *return_type, value)
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
+        if crate::libc_sys::handles(name) {
+            let result = crate::libc_sys::call(name, cpu, &raw_arguments, guest_memory, &self.libc)?;
             let value = match result {
                 crate::libc_extra::Ret::Int(v) => Arm64AbiValue::Integer(v),
                 crate::libc_extra::Ret::F32(v) => Arm64AbiValue::Float32(v),
@@ -1468,6 +1489,9 @@ impl BionicEnvironment {
         }
         for (name, arguments, returns) in crate::libc_extra::EXTRA_ABI {
             self.register_guest_memory_abi(name, arguments, *returns).expect("static libc extra ABI table fits");
+        }
+        for (name, arguments, returns) in crate::libc_sys::SYS_ABI {
+            self.register_guest_memory_abi(name, arguments, *returns).expect("static libc sys ABI table fits");
         }
         for (name, arguments, returns) in crate::scanf::SCANF_ABI {
             self.register_guest_memory_abi(name, arguments, *returns).expect("static scanf ABI table fits");
