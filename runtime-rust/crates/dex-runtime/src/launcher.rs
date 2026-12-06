@@ -2611,12 +2611,9 @@ impl AndroidRuntime {
                         return Err("Guest Bitmap dimensions are invalid".into());
                     }
                     let pixel_count = (width * height) as usize;
-                    let pixels = match heap.get(pixels_id)
-                        .map_err(|error| format!("Bitmap pixel array lookup failed: {:?}", error))? {
-                        crate::heap::HeapObject::Array(array) if array.elements.len() == pixel_count =>
-                            array.elements.iter().map(|value| value.as_int() as u32).collect::<Vec<_>>(),
-                        _ => return Err("Guest Bitmap pixel array has an invalid shape".into()),
-                    };
+                    let pixels = bitmap_pixels_view(heap.get(pixels_id)
+                        .map_err(|error| format!("Bitmap pixel array lookup failed: {:?}", error))?, pixel_count)
+                        .ok_or("Guest Bitmap pixel array has an invalid shape")?;
                     let left = number("Arg1")? as i32;
                     let top = number("Arg2")? as i32;
                     // Older recorded commands may not contain Arg3; preserve their
@@ -2673,12 +2670,9 @@ impl AndroidRuntime {
                         return Err("Guest Drawable bitmap dimensions are invalid".into());
                     }
                     let pixel_count = (width * height) as usize;
-                    let pixels = match heap.get(pixels_id)
-                        .map_err(|error| format!("Drawable bitmap pixel array lookup failed: {:?}", error))? {
-                        crate::heap::HeapObject::Array(array) if array.elements.len() == pixel_count =>
-                            array.elements.iter().map(|value| value.as_int() as u32).collect::<Vec<_>>(),
-                        _ => return Err("Guest Drawable bitmap pixel array has an invalid shape".into()),
-                    };
+                    let pixels = bitmap_pixels_view(heap.get(pixels_id)
+                        .map_err(|error| format!("Drawable bitmap pixel array lookup failed: {:?}", error))?, pixel_count)
+                        .ok_or("Guest Drawable bitmap pixel array has an invalid shape")?;
                     let int_arg = |suffix: &str| -> Result<i32, String> {
                         Ok(read(suffix)?.as_int())
                     };
@@ -2701,10 +2695,10 @@ impl AndroidRuntime {
         // Avoid sorting the entire instance set and, critically, avoid copying and
         // rewriting bitmap pixel arrays when their command queue is empty.
         for canvas_id in self.heap.instance_ids() {
-            let class = self.heap.get(canvas_id)
+            let is_canvas = self.heap.get(canvas_id)
                 .map_err(|error| format!("Canvas object lookup failed: {:?}", error))?
-                .class_descriptor().to_owned();
-            if class != "Landroid/graphics/Canvas;" { continue; }
+                .class_descriptor() == "Landroid/graphics/Canvas;";
+            if !is_canvas { continue; }
             let command_count = crate::canvas_jni::recorded_command_count(&self.heap, canvas_id)?;
             if command_count == 0 { continue; }
             let target = self.heap.get_instance_field(canvas_id, "mStrideBitmap")
@@ -3945,5 +3939,23 @@ mod managed_view_input_tests {
         runtime.rendered_view_bounds = vec![(button, RectF::new(0.0, 0.0, 100.0, 100.0))];
 
         assert_eq!(runtime.hit_test_clickable_view(50.0, 50.0), None);
+    }
+}
+
+
+/// Borrowed (packed int[]) or converted (boxed values) view of a Bitmap pixel array.
+/// The packed case, used by every Bitmap, copies nothing.
+fn bitmap_pixels_view(object: &crate::heap::HeapObject, pixel_count: usize) -> Option<std::borrow::Cow<'_, [u32]>> {
+    match object {
+        crate::heap::HeapObject::Array(array) if array.elements.len() == pixel_count => {
+            if let Some(ints) = array.elements.as_ints() {
+                // i32 and u32 share size and alignment; this reinterprets the pixel bits only.
+                let view = unsafe { std::slice::from_raw_parts(ints.as_ptr() as *const u32, ints.len()) };
+                Some(std::borrow::Cow::Borrowed(view))
+            } else {
+                Some(std::borrow::Cow::Owned(array.elements.iter().map(|value| value.as_int() as u32).collect()))
+            }
+        }
+        _ => None,
     }
 }
