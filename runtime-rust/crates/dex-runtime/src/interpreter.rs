@@ -24,6 +24,37 @@ use crate::diagnostics::{DiagnosticSeverity, RuntimeDiagnostics};
 /// AppCompat's decor/fragment/lifecycle delegate machinery, while preserving
 /// the app-owned lifecycle callbacks and routing content installation and
 /// resource access to the real Android compatibility bridges.
+/// `STRIDE_TRACE_CALLS` is read once; an environment lookup per native call is far too slow.
+/// Small multiplicative hasher (FxHash-style) for the interpreter's integer-keyed caches, where
+/// SipHash dominated the per-call cost. Keys are never attacker-controlled hash-flooding input.
+#[derive(Default, Clone, Copy)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn finish(&self) -> u64 { self.0 }
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    fn write_u8(&mut self, value: u8) { self.write_u64(value as u64); }
+    fn write_u16(&mut self, value: u16) { self.write_u64(value as u64); }
+    fn write_u32(&mut self, value: u32) { self.write_u64(value as u64); }
+    fn write_usize(&mut self, value: usize) { self.write_u64(value as u64); }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastBuild = std::hash::BuildHasherDefault<FastHasher>;
+
+fn trace_calls_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("STRIDE_TRACE_CALLS").is_some())
+}
+
 fn should_force_registered_framework_bridge(class: &str, name: &str, prototype: &str) -> bool {
     (class == "Landroidx/core/content/res/ResourcesCompat;"
         && name == "getDrawable"
@@ -212,7 +243,13 @@ pub struct ArtVm<'a> {
     method_dex_indices: Option<&'a HashMap<u32, usize>>,
     /// Method references already resolved to runtime IDs, keyed by the owning
     /// DEX table address and method index, so repeated calls do not allocate.
-    resolved_methods: HashMap<(usize, u16), Option<u32>>,
+    resolved_methods: HashMap<(usize, u16), Option<u32>, FastBuild>,
+    /// Invoke sites (DEX table, method index, opcode) whose opcode/declaration agreement was
+    /// already proven against a linked class, so hot calls skip re-validation and its allocations.
+    validated_invokes: std::collections::HashSet<(usize, u16, u8), FastBuild>,
+    /// Virtual/interface dispatch results per call site and receiver class. Only successful
+    /// resolutions are stored; a miss always runs the full hierarchy walk.
+    virtual_dispatch: HashMap<(usize, u16), HashMap<String, u32, FastBuild>, FastBuild>,
     /// Stable managed java.lang.Class mirrors keyed by the represented DEX descriptor.
     class_mirrors: HashMap<String, u32>,
 }
@@ -250,7 +287,7 @@ fn decode_invoke_arguments(
     let params = prototype.strip_prefix('(')
         .and_then(|tail| tail.split_once(')').map(|(params, _)| params))
         .ok_or_else(|| format!("Malformed method prototype: {}", prototype))?;
-    let mut args = Vec::new();
+    let mut args = Vec::with_capacity(register_indices.len());
     let mut word = 0usize;
     if !is_static {
         let reg = *register_indices.get(word).ok_or("Missing receiver register")?;
@@ -316,7 +353,9 @@ impl<'a> ArtVm<'a> {
             field_references: None,
             dex_inventories: None,
             method_dex_indices: None,
-            resolved_methods: HashMap::new(),
+            resolved_methods: HashMap::default(),
+            validated_invokes: std::collections::HashSet::default(),
+            virtual_dispatch: HashMap::default(),
             class_mirrors: HashMap::new(),
         }
     }
@@ -470,6 +509,15 @@ impl<'a> ArtVm<'a> {
             .and_then(|table| table.get(index))
             .cloned()
             .unwrap_or_else(|| fallback.to_owned())
+    }
+
+    /// Instance field name for a DEX field index, borrowed from the DEX table when present so hot
+    /// iget/iput paths do not allocate a `String` per access.
+    fn instance_field_name(&self, index: usize) -> std::borrow::Cow<'a, str> {
+        match self.field_references.and_then(|table| table.get(index)) {
+            Some(field) => std::borrow::Cow::Borrowed(field.name.as_str()),
+            None => std::borrow::Cow::Owned(format!("field_{}", index)),
+        }
     }
 
     fn resolve_field_reference(&self, index: usize) -> Option<&FieldReference> {
@@ -995,12 +1043,16 @@ impl<'a> ArtVm<'a> {
                 }
                 0x22 => { // new-instance vAA, type@BBBB
                     let type_idx = code_units[pc + 1] as usize;
-                    let descriptor = self.resolve_type_descriptor(type_idx, "Ljava/lang/Object;");
+                    // Borrowed from the DEX table: no per-allocation String clone.
+                    let descriptor: &'a str = self.type_descriptors
+                        .and_then(|table| table.get(type_idx))
+                        .map(String::as_str)
+                        .unwrap_or("Ljava/lang/Object;");
                     // Strings are heap string objects: `<init>` fills this one in.
                     let id = if descriptor == "Ljava/lang/String;" {
                         self.heap.allocate_string("")
                     } else {
-                        self.heap.allocate_instance(&descriptor)
+                        self.heap.allocate_instance(descriptor)
                     }.map_err(|e| format!("{:?}", e))?;
                     rf.write_object(a8, id).map_err(|e| format!("Invalid reg {}", e))?;
                     pc += 2;
@@ -1008,8 +1060,11 @@ impl<'a> ArtVm<'a> {
                 0x23 => { // new-array vA, vB, type@CCCC
                     let len = rf.read_int(b4).map_err(|e| format!("Invalid reg {}", e))?;
                     let type_idx = code_units[pc + 1] as usize;
-                    let elem_type = self.resolve_type_descriptor(type_idx, "[I");
-                    let id = self.heap.allocate_array(&elem_type, len).map_err(|e| format!("{:?}", e))?;
+                    let elem_type: &'a str = self.type_descriptors
+                        .and_then(|table| table.get(type_idx))
+                        .map(String::as_str)
+                        .unwrap_or("[I");
+                    let id = self.heap.allocate_array(elem_type, len).map_err(|e| format!("{:?}", e))?;
                     rf.write_object(a4, id).map_err(|e| format!("Invalid reg {}", e))?;
                     pc += 2;
                 }
@@ -1335,7 +1390,7 @@ impl<'a> ArtVm<'a> {
                 0x52 | 0x55..=0x58 => { // iget, iget-boolean/byte/char/short
                     let obj_id = rf.read_object(b4).map_err(|e| format!("Invalid reg {}", e))?;
                     let field_idx = code_units[pc + 1] as usize;
-                    let field_name = self.resolve_field_reference(field_idx).map(|field| field.name.clone()).unwrap_or_else(|| format!("field_{}", field_idx));
+                    let field_name = self.instance_field_name(field_idx);
                     let val = self.heap.get_instance_field(obj_id, &field_name).map_err(|e| format!("{:?}", e))?;
                     rf.write_int(a4, val.as_int()).map_err(|e| format!("Invalid reg {}", e))?;
                     pc += 2;
@@ -1343,7 +1398,7 @@ impl<'a> ArtVm<'a> {
                 0x53 => { // iget-wide
                     let obj_id = rf.read_object(b4).map_err(|e| format!("Invalid reg {}", e))?;
                     let field_idx = code_units[pc + 1] as usize;
-                    let field_name = self.resolve_field_reference(field_idx).map(|field| field.name.clone()).unwrap_or_else(|| format!("field_{}", field_idx));
+                    let field_name = self.instance_field_name(field_idx);
                     let val = self.heap.get_instance_field(obj_id, &field_name).map_err(|e| format!("{:?}", e))?;
                     rf.write_long(a4, val.as_long()).map_err(|e| format!("Invalid reg {}", e))?;
                     pc += 2;
@@ -1351,7 +1406,7 @@ impl<'a> ArtVm<'a> {
                 0x54 => { // iget-object
                     let obj_id = rf.read_object(b4).map_err(|e| format!("Invalid reg {}", e))?;
                     let field_idx = code_units[pc + 1] as usize;
-                    let field_name = self.resolve_field_reference(field_idx).map(|field| field.name.clone()).unwrap_or_else(|| format!("field_{}", field_idx));
+                    let field_name = self.instance_field_name(field_idx);
                     let val = self.heap.get_instance_field(obj_id, &field_name).map_err(|e| format!("{:?}", e))?;
                     rf.write_object(a4, val.as_object().unwrap_or(0)).map_err(|e| format!("Invalid reg {}", e))?;
                     pc += 2;
@@ -1359,7 +1414,7 @@ impl<'a> ArtVm<'a> {
                 0x59 | 0x5c..=0x5f => { // iput, iput-boolean/byte/char/short
                     let obj_id = rf.read_object(b4).map_err(|e| format!("Invalid reg {}", e))?;
                     let field_idx = code_units[pc + 1] as usize;
-                    let field_name = self.resolve_field_reference(field_idx).map(|field| field.name.clone()).unwrap_or_else(|| format!("field_{}", field_idx));
+                    let field_name = self.instance_field_name(field_idx);
                     let val = rf.read_int(a4).map_err(|e| format!("Invalid reg {}", e))?;
                     self.heap.set_instance_field(obj_id, &field_name, Value::Int(val)).map_err(|e| format!("{:?}", e))?;
                     pc += 2;
@@ -1367,7 +1422,7 @@ impl<'a> ArtVm<'a> {
                 0x5a => { // iput-wide
                     let obj_id = rf.read_object(b4).map_err(|e| format!("Invalid reg {}", e))?;
                     let field_idx = code_units[pc + 1] as usize;
-                    let field_name = self.resolve_field_reference(field_idx).map(|field| field.name.clone()).unwrap_or_else(|| format!("field_{}", field_idx));
+                    let field_name = self.instance_field_name(field_idx);
                     let val = rf.read_long(a4).map_err(|e| format!("Invalid reg {}", e))?;
                     self.heap.set_instance_field(obj_id, &field_name, Value::Long(val)).map_err(|e| format!("{:?}", e))?;
                     pc += 2;
@@ -1375,7 +1430,7 @@ impl<'a> ArtVm<'a> {
                 0x5b => { // iput-object
                     let obj_id = rf.read_object(b4).map_err(|e| format!("Invalid reg {}", e))?;
                     let field_idx = code_units[pc + 1] as usize;
-                    let field_name = self.resolve_field_reference(field_idx).map(|field| field.name.clone()).unwrap_or_else(|| format!("field_{}", field_idx));
+                    let field_name = self.instance_field_name(field_idx);
                     let val = rf.read_object(a4).map_err(|e| format!("Invalid reg {}", e))?;
                     self.heap.set_instance_field(obj_id, &field_name, Value::Object(val)).map_err(|e| format!("{:?}", e))?;
                     pc += 2;
@@ -1715,25 +1770,28 @@ impl<'a> ArtVm<'a> {
                     let dex_method_index = code_units[pc + 1];
                     let is_range = op >= 0x74;
                     let count = if is_range { a8 as usize } else { ((first >> 12) & 0x0f) as usize };
-                    let mut argument_registers = Vec::with_capacity(count);
-
-                    if is_range {
+                    let mut register_buffer = [0u16; 5];
+                    let range_registers: Vec<u16>;
+                    let argument_registers: &[u16] = if is_range {
                         let start = code_units[pc + 2];
+                        let mut collected = Vec::with_capacity(count);
                         for i in 0..count {
-                            argument_registers.push(start.checked_add(i as u16)
+                            collected.push(start.checked_add(i as u16)
                                 .ok_or_else(|| "Invoke register range overflow".to_string())?);
                         }
+                        range_registers = collected;
+                        &range_registers
                     } else {
                         let packed = code_units[pc + 2];
-                        let candidate_regs = [
+                        register_buffer = [
                             packed & 0x0f,
                             (packed >> 4) & 0x0f,
                             (packed >> 8) & 0x0f,
                             (packed >> 12) & 0x0f,
                             ((first >> 8) & 0x0f) as u16,
                         ];
-                        argument_registers.extend_from_slice(&candidate_regs[..count]);
-                    }
+                        &register_buffer[..count]
+                    };
 
                     // DEX invoke operands index the DEX method_ids table, not the
                     // runtime's compact method-code map. Resolve the full signature first.
@@ -1787,12 +1845,22 @@ impl<'a> ArtVm<'a> {
                         ("<unknown>", "<unknown>", "()V")
                     };
 
-                    validate_invoke_kind(
-                        self.hierarchy, op, target_class, target_name, target_proto,
-                    ).map_err(|error| format!("Invalid DEX invoke at PC {}: {}", pc, error))?;
+                    let invoke_table = self.method_references.map_or(0, |table| table.as_ptr() as usize);
+                    let invoke_site = (invoke_table, dex_method_index, op);
+                    if reference.is_none() || !self.validated_invokes.contains(&invoke_site) {
+                        validate_invoke_kind(
+                            self.hierarchy, op, target_class, target_name, target_proto,
+                        ).map_err(|error| format!("Invalid DEX invoke at PC {}: {}", pc, error))?;
+                        // Remember only agreement with a real linked declaration.
+                        if reference.is_some() && self.hierarchy.get_class(target_class)
+                            .is_some_and(|class| class.methods.contains_key(&(target_name.to_owned(), target_proto.to_owned())))
+                        {
+                            self.validated_invokes.insert(invoke_site);
+                        }
+                    }
 
                     let is_static_invoke = matches!(op, 0x71 | 0x77);
-                    let args = decode_invoke_arguments(&rf, &argument_registers, target_proto, is_static_invoke)
+                    let args = decode_invoke_arguments(&rf, argument_registers, target_proto, is_static_invoke)
                         .map_err(|error| format!(
                             "Invalid invoke arguments for {}->{}{} at PC {}: {}",
                             target_class, target_name, target_proto, pc, error
@@ -1806,11 +1874,22 @@ impl<'a> ArtVm<'a> {
                     if matches!(op, 0x6e | 0x72 | 0x74 | 0x78) {
                         if let Some(receiver_id) = args.first().and_then(Value::as_object).filter(|id| *id != 0) {
                             if let Ok(receiver_object) = self.heap.get(receiver_id) {
-                                let receiver_class = receiver_object.class_descriptor().to_owned();
-                                if let Some((_, implementation)) = self.hierarchy.resolve_virtual_method(
-                                    &receiver_class, target_name, target_proto,
+                                let receiver_class = receiver_object.class_descriptor();
+                                let dispatch_site = (invoke_table, dex_method_index);
+                                let cached = if reference.is_some() {
+                                    self.virtual_dispatch.get(&dispatch_site)
+                                        .and_then(|per_class| per_class.get(receiver_class)).copied()
+                                } else { None };
+                                if let Some(implementation) = cached {
+                                    dispatched_method_id = Some(implementation);
+                                } else if let Some((_, implementation)) = self.hierarchy.resolve_virtual_method(
+                                    receiver_class, target_name, target_proto,
                                 ) {
                                     dispatched_method_id = Some(implementation.method_index);
+                                    if reference.is_some() {
+                                        self.virtual_dispatch.entry(dispatch_site).or_default()
+                                            .insert(receiver_class.to_owned(), implementation.method_index);
+                                    }
                                 }
                             }
                         }
@@ -3111,7 +3190,7 @@ impl<'a> ArtVm<'a> {
 
                     if target_method.is_none() {
                         if let Some(handler) = native_handler {
-                            if std::env::var_os("STRIDE_TRACE_CALLS").is_some() { eprintln!("CALL {}{}{} args={:?}", target_class, target_name, target_proto, args); }
+                            if trace_calls_enabled() { eprintln!("CALL {}{}{} args={:?}", target_class, target_name, target_proto, args); }
                             let mut env = self.jni.env(self.heap);
                             let bridge_result = handler(&mut env, &args)
                                 .map_err(|e| format!("{}{}{} failed: {}", target_class, target_name, target_proto, e))?;
@@ -3462,6 +3541,36 @@ mod tests {
             };
             assert_eq!(vm.heap.get_string(string_id).unwrap(), expected);
         }
+    }
+
+    /// Throughput probe for the pure-integer hot loop. Run with:
+    /// `cargo test --release -p stride-dex-runtime bench_integer_loop -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_integer_loop() {
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let iterations: u32 = 5_000_000;
+        let methods = HashMap::from([(1u32, MethodCode {
+            class_descriptor: "LBench;".into(), name: "loop".into(), prototype: "()I".into(),
+            code_units: vec![
+                0x0013, 0x0000,
+                0x0114, (iterations & 0xffff) as u16, (iterations >> 16) as u16,
+                0x00d8, 0x0100,
+                0x1034, 0xfffe,
+                0x000f,
+            ],
+            registers_size: 2, ins_size: 0, try_blocks: vec![],
+        })]);
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        let started = std::time::Instant::now();
+        let report = vm.execute_method(1, &[], usize::MAX).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(report.stop_reason, ExecutionStopReason::ReturnedValue(Value::Int(iterations as i32)));
+        println!("integer loop: {} steps in {:?} = {:.1} M steps/s",
+            report.steps_executed, elapsed, report.steps_executed as f64 / elapsed.as_secs_f64() / 1e6);
     }
 
     #[test]
@@ -4023,6 +4132,178 @@ mod tests {
             ExecutionStopReason::ReturnedValue(Value::Int(2)),
             "invoke-virtual must call Child.value(), not Base.value()",
         );
+    }
+
+    /// Throughput probe for virtual calls into small app methods. Run with:
+    /// `cargo test --release -p stride-dex-runtime bench_virtual_call_loop -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_virtual_call_loop() {
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let mut base = crate::hierarchy::RuntimeClass::new("Ltest/Base;", Some("Ljava/lang/Object;"));
+        base.register_method("value", "()I", 2, false);
+        hierarchy.register_class(base);
+        let mut child = crate::hierarchy::RuntimeClass::new("Ltest/Child;", Some("Ltest/Base;"));
+        child.register_method("value", "()I", 3, false);
+        hierarchy.register_class(child);
+        let iterations: u32 = 1_000_000;
+        let methods = HashMap::from([
+            (1u32, MethodCode {
+                class_descriptor: "Ltest/Caller;".into(), name: "run".into(), prototype: "()I".into(),
+                code_units: vec![
+                    0x0022, 0x0000, 0x0213, 0x0000,
+                    0x0314, (iterations & 0xffff) as u16, (iterations >> 16) as u16,
+                    0x106e, 0x0000, 0x0000, 0x010a,
+                    0x02d8, 0x0102, 0x3234, 0xfffa, 0x020f,
+                ],
+                registers_size: 4, ins_size: 0, try_blocks: vec![],
+            }),
+            (2u32, MethodCode {
+                class_descriptor: "Ltest/Base;".into(), name: "value".into(), prototype: "()I".into(),
+                code_units: vec![0x1012, 0x000f], registers_size: 1, ins_size: 0, try_blocks: vec![],
+            }),
+            (3u32, MethodCode {
+                class_descriptor: "Ltest/Child;".into(), name: "value".into(), prototype: "()I".into(),
+                code_units: vec![0x2012, 0x000f], registers_size: 1, ins_size: 0, try_blocks: vec![],
+            }),
+        ]);
+        let types = vec!["Ltest/Child;".to_string()];
+        let fields = Vec::new();
+        let references = vec![MethodReference {
+            method_index: 0, class_descriptor: "Ltest/Base;".into(), name: "value".into(), prototype: "()I".into(),
+        }];
+        let lookup = HashMap::from([
+            (("Ltest/Base;".into(), "value".into(), "()I".into()), 2u32),
+            (("Ltest/Child;".into(), "value".into(), "()I".into()), 3u32),
+        ]);
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        vm.attach_dex_metadata(&types, &fields);
+        vm.attach_method_resolver(&references, &lookup);
+        let started = std::time::Instant::now();
+        let report = vm.execute_method(1, &[], usize::MAX).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(report.stop_reason, ExecutionStopReason::ReturnedValue(Value::Int(iterations as i32)));
+        println!("virtual calls: {} calls in {:?} = {:.0} ns/call",
+            iterations, elapsed, elapsed.as_nanos() as f64 / iterations as f64);
+    }
+
+    #[test]
+    fn cached_virtual_dispatch_still_follows_each_receivers_class() {
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let mut base = crate::hierarchy::RuntimeClass::new("Ltest/Base;", Some("Ljava/lang/Object;"));
+        base.register_method("value", "()I", 2, false);
+        hierarchy.register_class(base);
+        let mut child = crate::hierarchy::RuntimeClass::new("Ltest/Child;", Some("Ltest/Base;"));
+        child.register_method("value", "()I", 3, false);
+        hierarchy.register_class(child);
+        let base_object = heap.allocate_instance("Ltest/Base;").unwrap();
+        let child_object = heap.allocate_instance("Ltest/Child;").unwrap();
+        let methods = HashMap::from([
+            (1u32, MethodCode {
+                class_descriptor: "Ltest/Caller;".into(), name: "call".into(), prototype: "(Ltest/Base;)I".into(),
+                // invoke-virtual {p0}, Base.value(); move-result v0; return v0
+                code_units: vec![0x106e, 0x0000, 0x0001, 0x000a, 0x000f],
+                registers_size: 2, ins_size: 1, try_blocks: vec![],
+            }),
+            (2u32, MethodCode {
+                class_descriptor: "Ltest/Base;".into(), name: "value".into(), prototype: "()I".into(),
+                code_units: vec![0x1012, 0x000f], registers_size: 1, ins_size: 1, try_blocks: vec![],
+            }),
+            (3u32, MethodCode {
+                class_descriptor: "Ltest/Child;".into(), name: "value".into(), prototype: "()I".into(),
+                code_units: vec![0x2012, 0x000f], registers_size: 1, ins_size: 1, try_blocks: vec![],
+            }),
+        ]);
+        let types = Vec::<String>::new();
+        let fields = Vec::new();
+        let references = vec![MethodReference {
+            method_index: 0, class_descriptor: "Ltest/Base;".into(), name: "value".into(), prototype: "()I".into(),
+        }];
+        let lookup = HashMap::from([
+            (("Ltest/Base;".into(), "value".into(), "()I".into()), 2u32),
+            (("Ltest/Child;".into(), "value".into(), "()I".into()), 3u32),
+        ]);
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        vm.attach_dex_metadata(&types, &fields);
+        vm.attach_method_resolver(&references, &lookup);
+        // The same call site runs repeatedly with alternating receivers; the cache must never
+        // pin the first receiver's implementation.
+        for (receiver, expected) in [(base_object, 1), (child_object, 2), (base_object, 1), (child_object, 2)] {
+            let report = vm.execute_method(1, &[Value::Object(receiver)], 32).unwrap();
+            assert_eq!(report.stop_reason, ExecutionStopReason::ReturnedValue(Value::Int(expected)));
+        }
+    }
+
+    /// Throughput probe for instance field read/write. Run with:
+    /// `cargo test --release -p stride-dex-runtime bench_field_loop -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_field_loop() {
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let object = heap.allocate_instance("Ltest/Base;").unwrap();
+        let iterations: u32 = 2_000_000;
+        let methods = HashMap::from([(1u32, MethodCode {
+            class_descriptor: "Ltest/Caller;".into(), name: "run".into(), prototype: "(Ltest/Base;)I".into(),
+            code_units: vec![
+                0x0013, 0x0000,
+                0x0114, (iterations & 0xffff) as u16, (iterations >> 16) as u16,
+                0x3252, 0x0000, 0x02d8, 0x0102, 0x3259, 0x0000,
+                0x00d8, 0x0100, 0x1034, 0xfff8, 0x020f,
+            ],
+            registers_size: 4, ins_size: 1, try_blocks: vec![],
+        })]);
+        let types = Vec::<String>::new();
+        let fields = vec![FieldReference {
+            field_index: 0, class_descriptor: "Ltest/Base;".into(), name: "counter".into(), field_type: "I".into(),
+        }];
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        vm.attach_dex_metadata(&types, &fields);
+        let started = std::time::Instant::now();
+        let report = vm.execute_method(1, &[Value::Object(object)], usize::MAX).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(report.stop_reason, ExecutionStopReason::ReturnedValue(Value::Int(iterations as i32)));
+        println!("field loop: {} iterations (1 iget + 1 iput each) in {:?} = {:.0} ns/iteration",
+            iterations, elapsed, elapsed.as_nanos() as f64 / iterations as f64);
+    }
+
+    /// Throughput probe for object allocation. Run with:
+    /// `cargo test --release -p stride-dex-runtime bench_new_instance_loop -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_new_instance_loop() {
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let iterations: u32 = 200_000;
+        let methods = HashMap::from([(1u32, MethodCode {
+            class_descriptor: "Ltest/Caller;".into(), name: "run".into(), prototype: "()I".into(),
+            code_units: vec![
+                0x0013, 0x0000,
+                0x0114, (iterations & 0xffff) as u16, (iterations >> 16) as u16,
+                0x0222, 0x0000, 0x00d8, 0x0100, 0x1034, 0xfffd, 0x000f,
+            ],
+            registers_size: 3, ins_size: 0, try_blocks: vec![],
+        })]);
+        let types = vec!["Ltest/Base;".to_string()];
+        let fields = Vec::new();
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        vm.attach_dex_metadata(&types, &fields);
+        let started = std::time::Instant::now();
+        let report = vm.execute_method(1, &[], usize::MAX).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(report.stop_reason, ExecutionStopReason::ReturnedValue(Value::Int(iterations as i32)));
+        println!("new-instance loop: {} allocations in {:?} = {:.0} ns/iteration",
+            iterations, elapsed, elapsed.as_nanos() as f64 / iterations as f64);
     }
 
     #[test]
