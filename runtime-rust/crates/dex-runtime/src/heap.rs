@@ -74,6 +74,14 @@ impl ArrayElements {
         }
     }
 
+    /// Packed integral elements as a read-only slice (no per-element Value conversion).
+    pub fn as_ints(&self) -> Option<&[i32]> {
+        match self {
+            Self::Ints(ints) => Some(ints),
+            Self::Values(_) => None,
+        }
+    }
+
     pub fn bytes_per_element(descriptor: &str) -> usize {
         if Self::is_packed(descriptor) { 4 } else { 16 }
     }
