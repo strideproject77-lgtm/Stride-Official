@@ -2043,3 +2043,15 @@ Repository/branch: `strideproject77-lgtm/Stride-Official`, `main` only. Infinity
 - Ignored benchmark `bench_probe::interpreter_speed_probe` (x86 release, strict protections, 64+ ranges): 18.9 -> 121.7 MIPS. Device par measure NAHI kiya.
 - Dono modes (JIT-less/JIT) ke liye shared interpreter mein hai. Block JIT abhi bhi NOT implemented (`BLOCK_JIT_IMPLEMENTED=false`).
 - Workspace tests: 592 passed / 0 failed.
+
+## Update 25–26 (runtime)
+- Update 25: managed Canvas bitmap blit no longer divides per pixel nor copies the bitmap array out of the heap (`canvas.rs`, `heap.rs::as_ints`, `launcher.rs::bitmap_pixels_view`); equivalence test vs a per-pixel reference. Frame-cost gain on device is NOT yet measured (x86 release: 1166x1166 blit ≈ 1.4 ms).
+- Update 26: new `scanf.rs` — `sscanf/vsscanf/__isoc99_*` (`%d %i %u %o %x %c %s %[set] %f/%e/%g %p %n %%`, `*`, widths, length modifiers) with 4 unit tests. Verified only by unit tests over guest memory, not by a running native library.
+- Still not done: FILE*/`__sF` stdio, `qsort/bsearch` (need guest callbacks), `dl_iterate_phdr/dladdr`, sockets/poll, `mprotect`, time functions, `setjmp/longjmp`, zlib `inflate`.
+- Block JIT is still NOT implemented (`BLOCK_JIT_IMPLEMENTED=false`).
+
+## Update 27 (runtime)
+- `libc_callback.rs`: qsort/bsearch run the real guest comparator via nested guest call (`BionicEnvironment::call_guest`).
+- `libc_extra.rs`: string/ctype/wide, numeric, libm (incl. pointer-output), htons/inet, UTC time (no tz db), pthread attrs, setjmp/longjmp, aligned alloc, drand48.
+- Limits: time zone is UTC only; Swift untouched/uncompiled; block JIT still not implemented.
+- Tests: 500 passed (cargo test --workspace, x86 Linux only; no on-device run).
