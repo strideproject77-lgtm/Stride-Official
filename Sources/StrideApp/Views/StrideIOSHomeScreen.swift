@@ -304,24 +304,23 @@ struct StrideIOSHomeScreen: View {
                     .padding(.top, 4)
                     .frame(maxHeight: .infinity)
 
-                if isOnLibraryPage {
-                    // Like iOS, the App Library page shows neither the Dock nor the Search pill.
-                    pageControls
-                        .padding(.bottom, 14)
-                } else if isSearchPresented {
-                    activeSearchBar
-                        .padding(.horizontal, 22)
-                        .padding(.bottom, 9)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                } else {
-                    searchButton
-                        .padding(.bottom, 10)
-                        .transition(.opacity)
+                // The bottom stack keeps the same layout on every page; the Search pill and Dock only
+                // fade/slide away on the App Library page (like iOS) so nothing jumps while swiping.
+                Group {
+                    if isSearchPresented && !isOnLibraryPage {
+                        activeSearchBar
+                            .padding(.horizontal, 22)
+                            .padding(.bottom, 9)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    } else {
+                        searchButton
+                            .padding(.bottom, 10)
+                            .opacity(isOnLibraryPage ? 0 : 1)
+                            .allowsHitTesting(!isOnLibraryPage)
+                    }
                 }
 
-                if isOnLibraryPage {
-                    EmptyView()
-                } else if !searchText.isEmpty {
+                if !searchText.isEmpty && !isOnLibraryPage {
                     Text("\(filteredPackages.count) RESULTS")
                         .font(.system(size: 9, weight: .bold, design: .rounded))
                         .tracking(1.1)
@@ -332,8 +331,12 @@ struct StrideIOSHomeScreen: View {
                         .padding(.bottom, 9)
                 }
 
-                if !isOnLibraryPage { dock }
+                dock
+                    .opacity(isOnLibraryPage ? 0 : 1)
+                    .offset(y: isOnLibraryPage ? 70 : 0)
+                    .allowsHitTesting(!isOnLibraryPage)
             }
+            .animation(.spring(response: 0.42, dampingFraction: 0.88), value: isOnLibraryPage)
         }
         .overlay(alignment: .top) {
             if isEditingIcons { editingBar.transition(.opacity) }
@@ -522,7 +525,7 @@ struct StrideIOSHomeScreen: View {
             .tag(pages.count)
         }
         .tabViewStyle(.page(indexDisplayMode: .never))
-        .animation(.easeInOut(duration: 0.2), value: selectedPage)
+        .animation(.interactiveSpring(response: 0.38, dampingFraction: 0.9), value: selectedPage)
         .onChange(of: pages.count) { count in
             if selectedPage > count { selectedPage = count }
         }
@@ -807,25 +810,28 @@ struct StrideLauncherIcon: View {
     let size: CGFloat
     var appearance: String = "automatic"
 
-    /// Removes transparent padding from APK launcher images before placing them
-    /// into the fixed iOS icon cell. This keeps artwork optically consistent even
-    /// when Android resources include oversized transparent canvases.
-    private static let imageCache = NSCache<NSNumber, UIImage>()
+    /// iOS app icon corner radius is ~22.37% of the icon edge, drawn as a continuous (squircle) curve.
+    static let cornerRatio: CGFloat = 0.2237
 
-    /// Trimming scans every pixel, so the result is cached per icon payload instead of being
-    /// recomputed on each SwiftUI render (that made large libraries slow to draw and scroll).
-    private var normalizedImage: UIImage? {
+    /// Single icon pipeline shared by Stride Home, the iOS Home Screen and both libraries.
+    /// Each APK icon is converted ONCE into an opaque 256x256 square (transparent artwork such as
+    /// Dr. Driving's car is trimmed, fitted into a safe area and placed on a contrasting gradient
+    /// backdrop; fully opaque artwork is only trimmed) and cached by payload hash.
+    private static let imageCache = NSCache<NSNumber, UIImage>()
+    private static let canvas = 256
+
+    private var preparedImage: UIImage? {
         guard let data else { return nil }
         var hasher = Hasher()
         hasher.combine(data)
         let key = NSNumber(value: hasher.finalize())
         if let cached = Self.imageCache.object(forKey: key) { return cached }
-        guard let image = computeNormalizedImage(from: data) else { return nil }
+        guard let image = Self.prepare(data: data) else { return nil }
         Self.imageCache.setObject(image, forKey: key)
         return image
     }
 
-    private func computeNormalizedImage(from data: Data) -> UIImage? {
+    private static func prepare(data: Data) -> UIImage? {
         guard let source = UIImage(data: data), let cgImage = source.cgImage else { return nil }
         let width = cgImage.width
         let height = cgImage.height
@@ -835,12 +841,8 @@ struct StrideLauncherIcon: View {
         var pixels = [UInt8](repeating: 0, count: pixelCount * 4)
         let rendered = pixels.withUnsafeMutableBytes { raw -> Bool in
             guard let context = CGContext(
-                data: raw.baseAddress,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: width * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
+                data: raw.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
             ) else { return false }
             context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
@@ -848,63 +850,108 @@ struct StrideLauncherIcon: View {
         }
         guard rendered else { return source }
 
-        var minX = width
-        var minY = height
-        var maxX = -1
-        var maxY = -1
+        var minX = width, minY = height, maxX = -1, maxY = -1
+        var sumR = 0.0, sumG = 0.0, sumB = 0.0, counted = 0.0
+        var opaquePixels = 0
+        let step = max(1, Int(Double(max(width, height)) / 128.0))
         for y in 0..<height {
-            for x in 0..<width where pixels[(y * width + x) * 4 + 3] > 12 {
-                minX = min(minX, x)
-                minY = min(minY, y)
-                maxX = max(maxX, x)
-                maxY = max(maxY, y)
+            for x in 0..<width {
+                let alpha = pixels[(y * width + x) * 4 + 3]
+                guard alpha > 12 else { continue }
+                minX = min(minX, x); minY = min(minY, y)
+                maxX = max(maxX, x); maxY = max(maxY, y)
+                if alpha > 240 { opaquePixels += 1 }
+                if x % step == 0 && y % step == 0 && alpha > 200 {
+                    sumR += Double(pixels[(y * width + x) * 4])
+                    sumG += Double(pixels[(y * width + x) * 4 + 1])
+                    sumB += Double(pixels[(y * width + x) * 4 + 2])
+                    counted += 1
+                }
             }
         }
         guard maxX >= minX, maxY >= minY else { return source }
-        let visibleWidth = maxX - minX + 1
-        let visibleHeight = maxY - minY + 1
-        guard visibleWidth < width || visibleHeight < height else { return source }
 
-        let padX = max(1, Int(Double(visibleWidth) * 0.015))
-        let padY = max(1, Int(Double(visibleHeight) * 0.015))
-        let crop = CGRect(
-            x: max(0, minX - padX),
-            y: max(0, minY - padY),
-            width: min(width, maxX + padX + 1) - max(0, minX - padX),
-            height: min(height, maxY + padY + 1) - max(0, minY - padY)
-        )
-        guard let trimmed = cgImage.cropping(to: crop) else { return source }
-        return UIImage(cgImage: trimmed, scale: source.scale, orientation: .up)
+        // Corner samples decide whether the artwork already fills the squircle itself.
+        func alphaAt(_ fx: Double, _ fy: Double) -> UInt8 {
+            let px = min(width - 1, max(0, Int(Double(width) * fx)))
+            let py = min(height - 1, max(0, Int(Double(height) * fy)))
+            return pixels[(py * width + px) * 4 + 3]
+        }
+        let cornersOpaque = [alphaAt(0.06, 0.06), alphaAt(0.94, 0.06), alphaAt(0.06, 0.94), alphaAt(0.94, 0.94)]
+            .filter { $0 > 240 }.count >= 3
+        let coverage = Double(opaquePixels) / Double(pixelCount)
+        let side = CGFloat(canvas)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format)
+
+        if cornersOpaque && coverage > 0.82 {
+            // Full-bleed icon: draw as is, trimmed only when it carries a transparent frame.
+            return renderer.image { _ in
+                UIColor.black.setFill()
+                UIRectFill(CGRect(x: 0, y: 0, width: side, height: side))
+                source.draw(in: CGRect(x: 0, y: 0, width: side, height: side))
+            }
+        }
+
+        let padX = max(1, Int(Double(maxX - minX + 1) * 0.01))
+        let padY = max(1, Int(Double(maxY - minY + 1) * 0.01))
+        let crop = CGRect(x: max(0, minX - padX), y: max(0, minY - padY),
+                          width: min(width, maxX + padX + 1) - max(0, minX - padX),
+                          height: min(height, maxY + padY + 1) - max(0, minY - padY))
+        guard let trimmedCG = cgImage.cropping(to: crop) else { return source }
+        let trimmed = UIImage(cgImage: trimmedCG, scale: 1, orientation: .up)
+
+        let r = counted > 0 ? sumR / counted / 255 : 0.5
+        let g = counted > 0 ? sumG / counted / 255 : 0.5
+        let b = counted > 0 ? sumB / counted / 255 : 0.5
+        let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        // Light artwork gets a deep backdrop, dark/saturated artwork gets a soft light one.
+        let top: UIColor = luminance > 0.58
+            ? UIColor(red: 0.20, green: 0.25, blue: 0.36, alpha: 1)
+            : UIColor(red: 0.97, green: 0.97, blue: 0.99, alpha: 1)
+        let bottom: UIColor = luminance > 0.58
+            ? UIColor(red: 0.07, green: 0.09, blue: 0.16, alpha: 1)
+            : UIColor(red: 0.80, green: 0.83, blue: 0.90, alpha: 1)
+
+        return renderer.image { ctx in
+            let space = CGColorSpaceCreateDeviceRGB()
+            if let gradient = CGGradient(colorsSpace: space, colors: [top.cgColor, bottom.cgColor] as CFArray, locations: [0, 1]) {
+                ctx.cgContext.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: side * 0.3, y: side), options: [])
+            }
+            let safe = side * 0.76
+            let aspect = trimmed.size.width / max(1, trimmed.size.height)
+            let drawW = aspect >= 1 ? safe : safe * aspect
+            let drawH = aspect >= 1 ? safe / aspect : safe
+            trimmed.draw(in: CGRect(x: (side - drawW) / 2, y: (side - drawH) / 2, width: drawW, height: drawH))
+        }
+    }
+
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: size * Self.cornerRatio, style: .continuous)
     }
 
     var body: some View {
-        Group {
-            if let image = normalizedImage {
+        ZStack {
+            if let image = preparedImage {
                 Image(uiImage: image)
                     .resizable()
                     .interpolation(.high)
-                    .scaledToFill()
                     .frame(width: size, height: size)
-                    .clipped()
                     .overlay {
                         if appearance == "dark" {
-                            RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
-                                .fill(Color.black.opacity(0.22))
-                                .blendMode(.multiply)
+                            Rectangle().fill(Color.black.opacity(0.22)).blendMode(.multiply)
                         } else if appearance == "tinted" {
-                            RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
-                                .fill(accent.opacity(0.30))
-                                .blendMode(.color)
+                            Rectangle().fill(accent.opacity(0.30)).blendMode(.color)
                         } else if appearance == "clear" {
-                            RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
-                                .fill(Color.white.opacity(0.14))
+                            Rectangle().fill(Color.white.opacity(0.14))
                         }
                     }
             } else {
                 ZStack {
-                    RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
-                        .fill(LinearGradient(colors: [accent.opacity(0.85), accent.opacity(0.42)],
-                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                    LinearGradient(colors: [accent.opacity(0.85), accent.opacity(0.42)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing)
                     Image(systemName: "app.fill")
                         .font(.system(size: size * 0.42, weight: .medium))
                         .foregroundStyle(.white)
@@ -913,7 +960,8 @@ struct StrideLauncherIcon: View {
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.225, style: .continuous))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5))
     }
 }
 
