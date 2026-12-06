@@ -1123,6 +1123,8 @@ private struct APKDetailSheet: View {
     @State private var guestTouchActive = false
     @State private var touchResponseMilliseconds: Double?
     @State private var liveGuestFPS: Float?
+    /// True when guest cycles complete normally but the guest presented no new frame this second (static scene).
+    @State private var liveGuestIdle = false
     @State private var liveFrameMilliseconds: Float?
     @State private var guestPumpInFlight = false
     @State private var liveResourceSnapshot: StrideResourceSnapshot?
@@ -1719,7 +1721,7 @@ private struct APKDetailSheet: View {
         guestPumpInFlight = false
         liveResourceSnapshot = nil
         touchResponseMilliseconds = nil
-        liveGuestFPS = nil
+        liveGuestFPS = nil; liveGuestIdle = false
         liveFrameMilliseconds = nil
         showingGuestKeyboard = false
         guestKeyboardFocused = false
@@ -1783,7 +1785,7 @@ private struct APKDetailSheet: View {
                             frameScheduler = nil
                             guestTouchActive = false
                             touchResponseMilliseconds = nil
-                            liveGuestFPS = nil
+                            liveGuestFPS = nil; liveGuestIdle = false
                             lastGuestTouchDiagnostic = ""
                             executionResult = nil
                             sessionLogLines = []
@@ -1859,7 +1861,9 @@ private struct APKDetailSheet: View {
                                 // Real per-frame cost (pump + framebuffer copy) accumulated between one-second samples,
                                 // so MS refreshes every second whether or not the screen is touched.
                                 var windowFrameCostMilliseconds = 0.0
-                                var windowFrameCostSamples = 0
+                                var windowFrameCostSamples = 0      // guest frames actually PRESENTED this window
+                                var windowPumpCycles = 0            // pump cycles completed (presented or not)
+                                var lastSeenGuestFrameCount: UInt64 = 0
                                 let scheduler = GuestFrameScheduler { _ in
                                     guestDiagnosticPollTicks += 1
                                     if guestDiagnosticPollTicks >= 120 {
@@ -1872,14 +1876,18 @@ private struct APKDetailSheet: View {
                                         // Like an emulator: FPS is how many guest frame cycles completed this second, even when
                                         // the picture is unchanged. It drops to 0 only when the guest stops completing cycles
                                         // (hung or blocked), not when the scene is static.
+                                        // Real rendered FPS: only frames the guest actually presented are counted. Empty pump
+                                        // cycles on a static scene are not frames, so they can no longer inflate FPS or shrink MS.
                                         let measuredFPS = Float(windowFrameCostSamples) / Float(elapsed)
+                                        liveGuestIdle = windowFrameCostSamples == 0 && windowPumpCycles > 0
                                         liveGuestFPS = measuredFPS
                                         liveFrameMilliseconds = windowFrameCostSamples > 0
                                             ? Float(windowFrameCostMilliseconds / Double(windowFrameCostSamples)) : nil
                                         windowFrameCostMilliseconds = 0
                                         windowFrameCostSamples = 0
+                                        windowPumpCycles = 0
                                         lastTelemetrySampleAt = now
-                                        if activeExecutionMode == .jitless,
+                                        if activeExecutionMode == .jitless, !liveGuestIdle,
                                            let profile = appNativeProfile, profile.weight != .light,
                                            let slow = slowRunMonitor.record(fps: measuredFPS, at: ProcessInfo.processInfo.systemUptime) {
                                             slowRunAlert = slow
@@ -1909,8 +1917,13 @@ private struct APKDetailSheet: View {
                                         }
                                         guestPumpInFlight = false
                                         if update.status == 0 {
-                                            windowFrameCostMilliseconds += Double(update.totalMilliseconds)
-                                            windowFrameCostSamples += 1
+                                            windowPumpCycles += 1
+                                            if update.frameCount > lastSeenGuestFrameCount {
+                                                let presented = update.frameCount - lastSeenGuestFrameCount
+                                                lastSeenGuestFrameCount = update.frameCount
+                                                windowFrameCostSamples += Int(presented)
+                                                windowFrameCostMilliseconds += Double(update.totalMilliseconds)
+                                            }
                                             if update.delivered > 0 {
                                                 appendSessionLog("[INPUT] Delivered \(update.delivered) Android touch event(s) to the guest Activity")
                                             }
@@ -2047,13 +2060,13 @@ private struct APKDetailSheet: View {
         if thermal == .critical || thermal == .serious ||
             (headroomIsKnown && headroom < 160 * 1_048_576) ||
             residentRatio > 0.62 || (metrics.cpuPercent ?? 0) > 120 ||
-            (fps != nil && fps! > 0 && fps! < 5) || touch > 500 {
+            (fps != nil && fps! > 0 && fps! < 5 && !liveGuestIdle) || touch > 500 {
             return .serious
         }
         if thermal == .fair ||
             (headroomIsKnown && headroom < 350 * 1_048_576) ||
             residentRatio > 0.45 || (metrics.cpuPercent ?? 0) > 65 ||
-            (fps != nil && (fps! == 0 || fps! < 20)) || touch > 120 {
+            (fps != nil && !liveGuestIdle && (fps! == 0 || fps! < 20)) || touch > 120 {
             return .load
         }
         return .fair
@@ -2090,7 +2103,7 @@ private struct APKDetailSheet: View {
         if isExecuting { return .orange }
         // Green means the guest has produced real rendered frames, not merely
         // that the host session object was created successfully.
-        if let fps = liveGuestFPS, fps > 0 { return .green }
+        if let fps = liveGuestFPS, fps > 0 || liveGuestIdle { return .green }
         if executionResult != nil { return .orange }
         return .secondary
     }
@@ -2099,6 +2112,7 @@ private struct APKDetailSheet: View {
     // a static image still shows the live rate, and 0 means the guest is not completing cycles.
     private var liveFPSLabel: String {
         guard let fps = liveGuestFPS else { return "--" }
+        if liveGuestIdle { return "IDLE" }
         return String(format: "%.0f", fps)
     }
 
