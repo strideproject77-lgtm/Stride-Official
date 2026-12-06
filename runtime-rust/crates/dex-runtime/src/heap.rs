@@ -319,7 +319,12 @@ impl ManagedHeap {
         let obj = self.get_mut(object_id)?;
         match obj {
             HeapObject::Instance(inst) => {
-                inst.fields.insert(field_name.to_owned(), value);
+                // Overwrite in place; only a first write allocates the key.
+                if let Some(slot) = inst.fields.get_mut(field_name) {
+                    *slot = value;
+                } else {
+                    inst.fields.insert(field_name.to_owned(), value);
+                }
                 Ok(())
             }
             _ => Err(HeapError::TypeMismatch {
