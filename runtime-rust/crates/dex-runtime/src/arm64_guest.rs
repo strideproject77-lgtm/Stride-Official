@@ -148,6 +148,11 @@ impl GuestMemory {
     }
 
     /// Free only exact heap allocation bases; null is accepted as in libc free().
+    /// Usable size of a live heap block (as `malloc_usable_size` reports it).
+    pub fn heap_block_size(&self, address: u64) -> Option<usize> {
+        self.heap_allocations.get(&address).copied()
+    }
+
     pub fn heap_free(&mut self, address: u64) -> Result<(), Arm64Error> {
         if address == 0 { return Ok(()); }
         let size = self.heap_allocations.remove(&address).ok_or(Arm64Error::MemoryOutOfBounds)?;
