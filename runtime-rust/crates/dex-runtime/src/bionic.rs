@@ -371,6 +371,12 @@ impl BionicEnvironment {
                 .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
         }
 
+        if crate::scanf::handles(name) {
+            let result = crate::scanf::call(name, cpu, guest_memory)?;
+            return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(result))
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
         if name == "__cxa_atexit" {
             let integer = |index: usize| -> Result<u64, String> {
                 match raw_arguments.get(index) {
@@ -1378,6 +1384,9 @@ impl BionicEnvironment {
 
         for (name, arguments, returns) in crate::printf::PRINTF_ABI {
             self.register_guest_memory_abi(name, arguments, *returns).expect("static printf ABI table fits");
+        }
+        for (name, arguments, returns) in crate::scanf::SCANF_ABI {
+            self.register_guest_memory_abi(name, arguments, *returns).expect("static scanf ABI table fits");
         }
         for (name, arguments, returns) in crate::libc_fs::LIBC_FS_ABI {
             self.register_guest_memory_abi(name, arguments, *returns).expect("static libc fs ABI table fits");
