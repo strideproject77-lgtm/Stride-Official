@@ -581,26 +581,48 @@ impl<'a> Canvas<'a> {
         let max_x = right.min(self.surface.width as i32);
         let min_y = top.max(0);
         let max_y = bottom.min(self.surface.height as i32);
+        if min_x >= max_x || min_y >= max_y { return; }
+        // Per-column source indices are computed once (not one 64-bit division per pixel), and rows are
+        // written through direct slices. Sampling is bit-for-bit identical to the previous per-pixel code.
+        let columns: Vec<u32> = (min_x..max_x).map(|dx| {
+            (((dx as i64 - left as i64) as u64 * width as u64) / dst_width).min(width as u64 - 1) as u32
+        }).collect();
+        let surface_width = self.surface.width as usize;
         for dy in min_y..max_y {
             let sy = (((dy as i64 - top as i64) as u64 * height as u64) / dst_height)
-                .min(height as u64 - 1) as u32;
-            for dx in min_x..max_x {
-                let sx = (((dx as i64 - left as i64) as u64 * width as u64) / dst_width)
-                    .min(width as u64 - 1) as u32;
-                let src = pixels[(sy * width + sx) as usize];
-                let a = (((src >> 24) & 255) * alpha as u32 + 127) / 255;
-                if a == 255 {
-                    self.surface.set_pixel(dx as u32, dy as u32, 0xff000000 | (src & 0x00ffffff));
-                } else if a > 0 {
-                    let dst = self.surface.get_pixel(dx as u32, dy as u32).unwrap_or(0xff000000);
-                    let inv = 255 - a;
-                    let blend = |shift:u32| ((((src >> shift) & 255) * a
-                        + ((dst >> shift) & 255) * inv + 127) / 255) & 255;
-                    self.surface.set_pixel(dx as u32, dy as u32,
-                        0xff000000 | (blend(16) << 16) | (blend(8) << 8) | blend(0));
+                .min(height as u64 - 1) as usize;
+            let src_row = &pixels[sy * width as usize..(sy + 1) * width as usize];
+            let dst_start = dy as usize * surface_width + min_x as usize;
+            let Some(dst_row) = self.surface.pixels.get_mut(dst_start..dst_start + columns.len()) else { continue };
+            if alpha == 255 {
+                for (dst, &sx) in dst_row.iter_mut().zip(columns.iter()) {
+                    let src = src_row[sx as usize];
+                    let a = src >> 24;
+                    if a == 255 {
+                        *dst = src;
+                    } else if a > 0 {
+                        *dst = Self::blend_argb_over(src, a, *dst);
+                    }
+                }
+            } else {
+                for (dst, &sx) in dst_row.iter_mut().zip(columns.iter()) {
+                    let src = src_row[sx as usize];
+                    let a = (((src >> 24) & 255) * alpha as u32 + 127) / 255;
+                    if a == 255 {
+                        *dst = 0xff000000 | (src & 0x00ffffff);
+                    } else if a > 0 {
+                        *dst = Self::blend_argb_over(src, a, *dst);
+                    }
                 }
             }
         }
+    }
+
+    #[inline]
+    fn blend_argb_over(src: u32, a: u32, dst: u32) -> u32 {
+        let inv = 255 - a;
+        let blend = |shift: u32| ((((src >> shift) & 255) * a + ((dst >> shift) & 255) * inv + 127) / 255) & 255;
+        0xff000000 | (blend(16) << 16) | (blend(8) << 8) | blend(0)
     }
 
     pub fn draw_path(&mut self, path: &Path, paint: &Paint) {
@@ -799,4 +821,57 @@ mod tests {
         assert_eq!(canvas.surface.get_pixel(0, 0), Some(0xff000000));
     }
 
+
+    /// Straightforward per-pixel reference of the scaled/alpha bitmap blit.
+    fn reference_blit(surface: &mut Surface, pixels: &[u32], w: u32, h: u32,
+                      left: i32, top: i32, right: i32, bottom: i32, alpha: u8) {
+        let dw = (right - left) as u64; let dh = (bottom - top) as u64;
+        for dy in top.max(0)..bottom.min(surface.height as i32) {
+            let sy = (((dy - top) as u64 * h as u64) / dh).min(h as u64 - 1) as u32;
+            for dx in left.max(0)..right.min(surface.width as i32) {
+                let sx = (((dx - left) as u64 * w as u64) / dw).min(w as u64 - 1) as u32;
+                let src = pixels[(sy * w + sx) as usize];
+                let a = (((src >> 24) & 255) * alpha as u32 + 127) / 255;
+                if a == 255 { surface.set_pixel(dx as u32, dy as u32, 0xff000000 | (src & 0xffffff)); }
+                else if a > 0 {
+                    let dst = surface.get_pixel(dx as u32, dy as u32).unwrap();
+                    let inv = 255 - a;
+                    let b = |sh: u32| ((((src >> sh) & 255) * a + ((dst >> sh) & 255) * inv + 127) / 255) & 255;
+                    surface.set_pixel(dx as u32, dy as u32, 0xff000000 | (b(16) << 16) | (b(8) << 8) | b(0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_bitmap_blit_matches_reference_for_clipping_scaling_and_alpha() {
+        let (w, h) = (13u32, 9u32);
+        let pixels: Vec<u32> = (0..w * h)
+            .map(|i| (((i * 37) % 256) << 24) | (i.wrapping_mul(2654435761) & 0x00ffffff)).collect();
+        for &(l, t, r, b, alpha) in &[
+            (2, 3, 15, 12, 255u8), (-5, -4, 30, 22, 255), (4, 1, 60, 40, 128),
+            (0, 0, 13, 9, 77), (20, 15, 100, 90, 255), (-10, 5, 8, 30, 200),
+        ] {
+            let mut expected = Surface::new(40, 30);
+            expected.clear(0xff336699);
+            let mut actual = Surface::new(40, 30);
+            actual.clear(0xff336699);
+            reference_blit(&mut expected, &pixels, w, h, l, t, r, b, alpha);
+            Canvas::new(&mut actual).draw_image_argb_scaled_alpha(&pixels, w, h, l, t, r, b, alpha);
+            assert_eq!(actual.pixels, expected.pixels, "mismatch for rect ({l},{t},{r},{b}) alpha {alpha}");
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark: cargo test --release -- --ignored --nocapture"]
+    fn bench_full_surface_bitmap_blit() {
+        let (w, h) = (1166u32, 1166u32);
+        let pixels = vec![0xffaa5533u32; (w * h) as usize];
+        let mut surface = Surface::new(1242, 2688);
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            Canvas::new(&mut surface).draw_image_argb_scaled_alpha(&pixels, w, h, 38, 700, 38 + 1166, 700 + 1166, 255);
+        }
+        eprintln!("1166x1166 blit: {:.2} ms each", start.elapsed().as_secs_f64() * 1000.0 / 20.0);
+    }
 }
