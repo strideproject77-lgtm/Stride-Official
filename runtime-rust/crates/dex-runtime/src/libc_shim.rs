@@ -112,6 +112,13 @@ pub struct LibcState {
     pub stderr_pending: Vec<u8>,
     /// Sandboxed file descriptors, mappings and directory handles.
     pub fs: crate::libc_fs::FsState,
+    /// `strtok` continuation pointer.
+    pub strtok_save: u64,
+    /// 48-bit `drand48` family state; `rand48_seeded` is false until first use or `srand48`.
+    pub rand48: u64,
+    pub rand48_seeded: bool,
+    /// Guest-heap `struct tm` handed out by `localtime`/`gmtime`.
+    pub tm_buffer: u64,
 }
 
 impl LibcState {
