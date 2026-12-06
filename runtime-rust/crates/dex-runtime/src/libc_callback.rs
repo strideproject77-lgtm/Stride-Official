@@ -9,6 +9,7 @@ use crate::arm64_guest::{Arm64AbiType as T, GuestMemory};
 pub const CALLBACK_ABI: &[(&str, &[T], T)] = &[
     ("qsort", &[T::Pointer, T::U64, T::U64, T::Pointer], T::U64),
     ("bsearch", &[T::Pointer, T::Pointer, T::U64, T::U64, T::Pointer], T::Pointer),
+    ("pthread_once", &[T::Pointer, T::Pointer], T::I32),
 ];
 
 pub fn handles(name: &str) -> bool {
