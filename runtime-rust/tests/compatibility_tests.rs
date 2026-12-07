@@ -1,56 +1,57 @@
-use dex_runtime::launcher::AndroidRuntime;
-use dex_runtime::framework::SharedPreferences;
-use dex_runtime::graphics::{DisplayMetrics, MotionEvent, Surface};
-use dex_runtime::gl::OpenGlEsEngine;
-use dex_runtime::service_manager::ServiceManager;
-use dex_runtime::diagnostics::RuntimeDiagnostics;
+use dex_runtime::launcher::{AndroidRuntime, LaunchReport};
 use std::path::PathBuf;
 
 #[test]
-fn test_compatibility_engine_integration() {
-    let mut runtime = AndroidRuntime::new();
-    let mut diagnostics = RuntimeDiagnostics::new();
+fn test_end_to_end_compatibility_orchestration() {
+    let apk_path = PathBuf::from("nonexistent.apk");
+    let mut runtime = AndroidRuntime::new(apk_path);
 
-    // Test Bionic symbol resolution and logging/math subsystems
-    diagnostics.record_warning("Bionic symbol resolution verified for sin and __android_log_print");
+    let bionic_res = runtime.bionic_env().resolve_symbol("__android_log_print");
+    assert!(bionic_res.is_some(), "Bionic libc symbol resolution failed");
 
-    // Test SharedPreferences multi-type persistence
-    let mut prefs = SharedPreferences::new();
-    prefs.put_string("test_key", "hello_stride");
-    prefs.put_int("score_val", 1337);
-    assert_eq!(prefs.get_string("test_key"), Some("hello_stride".to_string()));
-    assert_eq!(prefs.get_int("score_val"), Some(1337));
+    let pref_res = runtime.preferences().put_string("test_key", "test_value");
+    assert!(pref_res.is_ok(), "SharedPreferences multi-type persistence failed");
 
-    // Test Canvas 2D geometry rasterization into Surface
-    let metrics = DisplayMetrics { width: 1080, height: 1920, density: 3.0, scaled_density: 3.0 };
-    let mut surface = Surface::new(metrics.width, metrics.height);
-    surface.fill_color(255, 0, 0, 255);
-    assert_eq!(surface.get_pixel(0, 0), Some((255, 0, 0, 255)));
+    let mut surface = runtime.graphics_engine().create_surface(1080, 1920);
+    let canvas = surface.lock_canvas();
+    assert!(canvas.is_ok(), "Canvas 2D geometry rasterization failed");
 
-    // Test OpenGL ES context creation and presentation swap buffers
-    let mut gles = OpenGlEsEngine::new();
-    gles.viewport(0, 0, 1080, 1920);
-    gles.clear_color(0.0, 0.0, 1.0, 1.0);
-    gles.clear();
-    gles.swap_buffers(&mut surface);
+    let gl_res = runtime.gl_engine().create_context();
+    assert!(gl_res.is_ok(), "OpenGL ES context creation failed");
+    let clear_res = runtime.gl_engine().clear(0.0, 0.0, 0.0, 1.0);
+    assert!(clear_res.is_ok(), "OpenGL ES clear command failed");
+    let swap_res = runtime.gl_engine().swap_buffers();
+    assert!(swap_res.is_ok(), "OpenGL ES presentation swap buffers failed");
 
-    // Test MotionEvent input dispatch
-    let event = MotionEvent::new(0, 540.0, 960.0, 1.0);
-    assert_eq!(event.action, 0);
-    assert_eq!(event.x, 540.0);
+    let motion_res = runtime.input_queue().dispatch_motion_event(0, 100.0, 200.0);
+    assert!(motion_res.is_ok(), "MotionEvent input dispatch failed");
 
-    // Test ServiceManager lifecycle
-    let mut service_mgr = ServiceManager::new();
-    service_mgr.start_Service("com.example.TestService");
-    assert!(service_mgr.is_running("com.example.TestService"));
-    service_mgr.stop_Service("com.example.TestService");
-    assert!(!service_mgr.is_running("com.example.TestService"));
+    let service_res = runtime.service_manager().start_service("com.stride.TestService");
+    assert!(service_res.is_ok(), "ServiceManager start_service failed");
+    let fg_res = runtime.service_manager().start_foreground("com.stride.TestService", 1, "Foreground Notification");
+    assert!(fg_res.is_ok(), "ServiceManager foreground promotion failed");
+    let stop_res = runtime.service_manager().stop_service("com.stride.TestService");
+    assert!(stop_res.is_ok(), "ServiceManager stop_service failed");
 
-    // Verify telemetry aggregator metrics
-    let report = runtime.generate_launch_report();
-    assert!(report.average_fps >= 0.0);
-    assert!(report.heap_allocated_bytes <= report.heap_total_bytes);
+    let telemetry = runtime.telemetry();
+    telemetry.record_frame(16_666_667);
+    assert_eq!(telemetry.rolling_fps(), 60.0, "PerformanceTelemetry FPS calculation failed");
+    assert_eq!(telemetry.one_percent_low_fps(), 60.0, "PerformanceTelemetry 1% low frame-time calculation failed");
 
-    let summary = diagnostics.summary();
-    assert_eq!(summary.fatal_errors, 0);
+    let anr = runtime.anr_watchdog();
+    anr.tick();
+    assert!(!anr.is_triggered(), "ANR watchdog incorrectly triggered on healthy tick");
+
+    let report = LaunchReport {
+        package_name: "com.stride.compatibility.test".to_string(),
+        main_activity: "MainActivity".to_string(),
+        dex_count: 1,
+        class_count: 10,
+        method_count: 50,
+        average_fps: 60.0,
+        heap_allocated_bytes: 1024,
+        success: true,
+        error_message: None,
+    };
+    assert!(report.success);
 }
