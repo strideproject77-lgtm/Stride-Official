@@ -48,7 +48,7 @@ def send_discord_log(content_text):
 
 def query_gemini_engine(orchestration_prompt):
     connection = http.client.HTTPSConnection(
-        "googleapis.com", timeout=REQUEST_TIMEOUT
+        "generativelanguage.googleapis.com", timeout=REQUEST_TIMEOUT
     )
     payload = json.dumps({
         "contents": [{"parts": [{"text": orchestration_prompt}]}],
@@ -65,8 +65,18 @@ def query_gemini_engine(orchestration_prompt):
     response_text = response.read().decode("utf-8")
     connection.close()
     if response.status >= 300:
+        # Avoid forwarding large HTML error pages to Discord.
+        try:
+            error_payload = json.loads(response_text)
+            error_message = (
+                error_payload.get("error", {}).get("message")
+                or error_payload.get("message")
+                or f"HTTP {response.status}"
+            )
+        except (json.JSONDecodeError, AttributeError):
+            error_message = f"HTTP {response.status}; response was not JSON"
         raise RuntimeError(
-            f"Gemini API returned HTTP {response.status}: {response_text[:2000]}"
+            f"Gemini API returned HTTP {response.status}: {error_message[:500]}"
         )
     envelope = json.loads(response_text)
     candidates = envelope.get("candidates") or []
@@ -267,7 +277,14 @@ JSON format:
             )
             time.sleep(45)
         except Exception as exc:
-            send_discord_log(f"Worker iteration failed safely: {exc}")
+            message = str(exc)
+            send_discord_log(f"Worker iteration failed safely: {message[:700]}")
+            if message.startswith("Gemini API returned HTTP 4"):
+                send_discord_log(
+                    "Worker stopped because Gemini rejected the request (HTTP 4xx). "
+                    "Fix the API configuration before starting another run."
+                )
+                return 1
             time.sleep(45)
 
     send_discord_log("Stride autonomous worker reached its configured execution window.")
