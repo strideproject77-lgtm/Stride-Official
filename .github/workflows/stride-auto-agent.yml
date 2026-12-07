@@ -9,7 +9,7 @@ on:
 
 concurrency:
   group: stride-autonomous-main
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   execute-autonomous-milestones:
