@@ -1,56 +1,43 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodSignature {
+    pub name: String,
+    pub descriptor: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MethodFlags {
-    pub is_public: bool,
-    pub is_private: bool,
-    pub is_protected: bool,
-    pub is_static: bool,
-    pub is_final: bool,
     pub is_abstract: bool,
-    pub is_interface: bool,
-    pub is_native: bool,
-    pub is_synchronized: bool,
+    pub is_private: bool,
+    pub is_static: bool,
+    pub is_public: bool,
+    pub is_protected: bool,
 }
 
 impl MethodFlags {
-    pub const ACC_PUBLIC: u32 = 0x0001;
-    pub const ACC_PRIVATE: u32 = 0x0002;
-    pub const ACC_PROTECTED: u32 = 0x0004;
-    pub const ACC_STATIC: u32 = 0x0008;
-    pub const ACC_FINAL: u32 = 0x0010;
-    pub const ACC_ABSTRACT: u32 = 0x0400;
-    pub const ACC_INTERFACE: u32 = 0x0200;
-    pub const ACC_NATIVE: u32 = 0x0100;
-    pub const ACC_SYNCHRONIZED: u32 = 0x0020;
-
-    pub fn from_u32(access_flags: u32) -> Self {
+    pub fn from_dex_access_flags(access_flags: u32) -> Self {
         Self {
-            is_public: (access_flags & Self::ACC_PUBLIC) != 0,
-            is_private: (access_flags & Self::ACC_PRIVATE) != 0,
-            is_protected: (access_flags & Self::ACC_PROTECTED) != 0,
-            is_static: (access_flags & Self::ACC_STATIC) != 0,
-            is_final: (access_flags & Self::ACC_FINAL) != 0,
-            is_abstract: (access_flags & Self::ACC_ABSTRACT) != 0,
-            is_interface: (access_flags & Self::ACC_INTERFACE) != 0,
-            is_native: (access_flags & Self::ACC_NATIVE) != 0,
-            is_synchronized: (access_flags & Self::ACC_SYNCHRONIZED) != 0,
+            is_abstract: (access_flags & 0x0400) != 0,
+            is_private: (access_flags & 0x0002) != 0,
+            is_static: (access_flags & 0x0008) != 0,
+            is_public: (access_flags & 0x0001) != 0,
+            is_protected: (access_flags & 0x0004) != 0,
         }
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct ClassNode {
+pub struct ClassHierarchyNode {
     pub descriptor: String,
     pub super_descriptor: Option<String>,
     pub interfaces: Vec<String>,
-    pub flags: MethodFlags,
-    pub methods: HashMap<String, MethodFlags>,
+    pub methods: HashMap<MethodSignature, MethodFlags>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ClassHierarchy {
-    classes: HashMap<String, ClassNode>,
+    classes: HashMap<String, ClassHierarchyNode>,
 }
 
 impl ClassHierarchy {
@@ -60,92 +47,112 @@ impl ClassHierarchy {
         }
     }
 
-    pub fn register_class(&mut self, node: ClassNode) -> Result<(), String> {
-        if self.classes.contains_key(&node.descriptor) {
-            return Err(format!("Class already registered: {}", node.descriptor));
+    pub fn register_class(
+        &mut self,
+        descriptor: String,
+        super_descriptor: Option<String>,
+        interfaces: Vec<String>,
+    ) -> Result<(), String> {
+        if self.classes.contains_key(&descriptor) {
+            return Err(format!("Class already registered: {}", descriptor));
         }
-        self.classes.insert(node.descriptor.clone(), node);
+        self.classes.insert(
+            descriptor.clone(),
+            ClassHierarchyNode {
+                descriptor,
+                super_descriptor,
+                interfaces,
+                methods: HashMap::new(),
+            },
+        );
         Ok(())
     }
 
-    pub fn get_class(&self, descriptor: &str) -> Option<&ClassNode> {
-        self.classes.get(descriptor)
+    pub fn add_method(
+        &mut self,
+        descriptor: &str,
+        signature: MethodSignature,
+        flags: MethodFlags,
+    ) -> Result<(), String> {
+        let class_node = self
+            .classes
+            .get_mut(descriptor)
+            .ok_or_else(|| format!("Class not found: {}", descriptor))?;
+        class_node.methods.insert(signature, flags);
+        Ok(())
     }
 
-    pub fn is_assignable_from(&self, target: &str, source: &str) -> bool {
-        if target == source {
+    pub fn get_method_flags(
+        &self,
+        descriptor: &str,
+        signature: &MethodSignature,
+    ) -> Option<MethodFlags> {
+        let node = self.classes.get(descriptor)?;
+        if let Some(flags) = node.methods.get(signature) {
+            return Some(*flags);
+        }
+        if let Some(ref super_desc) = node.super_descriptor {
+            return self.get_method_flags(super_desc, signature);
+        }
+        None
+    }
+
+    pub fn is_subclass_of(&self, child: &str, target: &str) -> bool {
+        if child == target {
             return true;
         }
-        if target == "Ljava/lang/Object;" {
-            return true;
-        }
-        let mut current = Some(source.to_string());
-        while let Some(curr_desc) = current {
-            if curr_desc == target {
-                return true;
-            }
-            if let Some(node) = self.classes.get(&curr_desc) {
-                for iface in &node.interfaces {
-                    if iface == target {
-                        return true;
-                    }
+        let mut current = self.classes.get(child);
+        while let Some(node) = current {
+            if let Some(ref sup) = node.super_descriptor {
+                if sup == target {
+                    return true;
                 }
-                current = node.super_descriptor.clone();
+                current = self.classes.get(sup);
             } else {
                 break;
             }
         }
         false
     }
-
-    pub fn resolve_method(&self, start_descriptor: &str, name: &str, proto: &str) -> Option<(String, MethodFlags)> {
-        let mut current = Some(start_descriptor.to_string());
-        let key = format!("{}|{}", name, proto);
-        while let Some(curr_desc) = current {
-            if let Some(node) = self.classes.get(&curr_desc) {
-                if let Some(flags) = node.methods.get(&key) {
-                    return Some((curr_desc.clone(), flags.clone()));
-                }
-                current = node.super_descriptor.clone();
-            } else {
-                break;
-            }
-        }
-        None
-    }
 }
 
 #[cfg(test)]
-mod tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn test_hierarchy_assignment() {
+    fn test_method_flags_preservation() {
         let mut hierarchy = ClassHierarchy::new();
-        let mut obj_methods = HashMap::new();
-        obj_methods.insert("toString|()Ljava/lang/String;".to_string(), MethodFlags::from_u32(MethodFlags::ACC_PUBLIC));
+        hierarchy
+            .register_class(
+                "Lcom/example/Base;".to_string(),
+                Some("Ljava/lang/Object;".to_string()),
+                vec![],
+            )
+            .unwrap();
 
-        let base = ClassNode {
-            descriptor: "LBase;".to_string(),
-            super_descriptor: Some("Ljava/lang/Object;".to_string()),
-            interfaces: vec![],
-            flags: MethodFlags::from_u32(0),
-            methods: obj_methods.clone(),
+        let sig = MethodSignature {
+            name: "testMethod".to_string(),
+            descriptor: "()V".to_string(),
         };
 
-        let derived = ClassNode {
-            descriptor: "LDerived;".to_string(),
-            super_descriptor: Some("LBase;".to_string()),
-            interfaces: vec!["LInterface;".to_string()],
-            flags: MethodFlags::from_u32(0),
-            methods: obj_methods,
+        let flags = MethodFlags {
+            is_abstract: true,
+            is_private: false,
+            is_static: false,
+            is_public: true,
+            is_protected: false,
         };
 
-        hierarchy.register_class(base).unwrap();
-        hierarchy.register_class(derived).unwrap();
+        hierarchy
+            .add_method("Lcom/example/Base;", sig.clone(), flags)
+            .unwrap();
 
-        assert!(hierarchy.is_assignable_from("LBase;", "LDerived;"));
-        assert!(hierarchy.is_assignable_from("LInterface;", "LDerived;"));
-        assert!(!hierarchy.is_assignable_from("LDerived;", "LBase;"));
+        let retrieved = hierarchy
+            .get_method_flags("Lcom/example/Base;", &sig)
+            .unwrap();
+        assert!(retrieved.is_abstract);
+        assert!(retrieved.is_public);
+        assert!(!retrieved.is_private);
     }
 }
