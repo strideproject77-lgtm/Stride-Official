@@ -1,5 +1,5 @@
+// Copyright 2026 Stride Project
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Stride Project
 
 pub struct Interpreter;
 
@@ -8,7 +8,18 @@ impl Interpreter {
         Self
     }
 
-    pub fn execute(&self) -> Result<(), &'static str> {
-        Ok(())
+    pub fn run(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_interpreter_basic() {
+        let interp = Interpreter::new();
+        assert!(interp.run());
     }
 }
