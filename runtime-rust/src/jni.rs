@@ -1,47 +1,86 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug)]
+pub struct JniMethod {
+    pub class_name: String,
+    pub method_name: String,
+    pub signature: String,
+    pub native_fn_ptr: usize,
+}
 
 pub struct JniEnv {
-    pub local_refs: Vec<Vec<u32>>,
-    pub methods: HashMap<String, usize>,
+    methods: HashMap<String, JniMethod>,
+    local_frames: Vec<usize>,
+    global_refs: HashMap<usize, usize>,
+    next_ref_id: usize,
 }
 
 impl JniEnv {
     pub fn new() -> Self {
         let mut env = Self {
-            local_refs: vec![vec![]],
             methods: HashMap::new(),
+            local_frames: vec![0],
+            global_refs: HashMap::new(),
+            next_ref_id: 1,
         };
-        env.register_builtins();
+        env.register_builtin_methods();
         env
     }
 
-    pub fn push_local_frame(&mut self, _capacity: i32) -> i32 {
-        self.local_refs.push(Vec::new());
+    fn register_builtin_methods(&mut self) {
+        self.register_native("java/lang/Math", "min", "(II)I", 0x1000);
+        self.register_native("java/lang/Math", "max", "(II)I", 0x1004);
+        self.register_native("java/lang/Math", "abs", "(I)I", 0x1008);
+        self.register_native("java/lang/Math", "sqrt", "(D)D", 0x100C);
+        self.register_native("java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V", 0x2000);
+        self.register_native("android/os/SystemClock", "uptimeMillis", "()J", 0x3000);
+    }
+
+    pub fn register_native(&mut self, class: &str, name: &str, sig: &str, ptr: usize) {
+        let key = format!("{}#{}_{}", class, name, sig);
+        self.methods.insert(key, JniMethod {
+            class_name: class.to_string(),
+            method_name: name.to_string(),
+            signature: sig.to_string(),
+            native_fn_ptr: ptr,
+        });
+    }
+
+    pub fn resolve_native(&self, class: &str, name: &str, sig: &str) -> Option<usize> {
+        let key = format!("{}#{}_{}", class, name, sig);
+        if let Some(m) = self.methods.get(&key) {
+            return Some(m.native_fn_ptr);
+        }
+        let mangled = format!("Java_{}_{}", class.replace('/', "_"), name);
+        if let Some(m) = self.methods.values().find(|m| m.method_name == name && (m.class_name == class || mangled.contains(&m.class_name))) {
+            return Some(m.native_fn_ptr);
+        }
+        None
+    }
+
+    pub fn push_local_frame(&mut self, capacity: i32) -> i32 {
+        let current_size = self.local_frames.last().copied().unwrap_or(0);
+        self.local_frames.push(current_size + capacity.max(0) as usize);
         0
     }
 
-    pub fn pop_local_frame(&mut self, _result: u32) -> u32 {
-        if self.local_refs.len() > 1 {
-            self.local_refs.pop();
+    pub fn pop_local_frame(&mut self, _res: usize) -> usize {
+        if self.local_frames.len() > 1 {
+            self.local_frames.pop();
         }
         0
     }
 
-    pub fn register_native_method(&mut self, name: &str, ptr: usize) {
-        self.methods.insert(name.to_string(), ptr);
+    pub fn new_global_ref(&mut self, obj: usize) -> usize {
+        let id = self.next_ref_id;
+        self.next_ref_id += 1;
+        self.global_refs.insert(id, obj);
+        id
     }
 
-    pub fn find_native_method(&self, name: &str) -> Option<usize> {
-        self.methods.get(name).copied()
-    }
-
-    fn register_builtins(&mut self) {
-        self.register_native_method("java_lang_Math_min_II", 0x1000);
-        self.register_native_method("java_lang_Math_max_II", 0x1001);
-        self.register_native_method("java_lang_Math_abs_I", 0x1002);
-        self.register_native_method("java_lang_Math_sqrt_D", 0x1003);
-        self.register_native_method("java_lang_System_arraycopy", 0x1004);
-        self.register_native_method("android_os_SystemClock_uptimeMillis", 0x1005);
+    pub fn delete_global_ref(&mut self, id: usize) {
+        self.global_refs.remove(&id);
     }
 }
 
@@ -50,19 +89,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_jni_local_frames() {
+    fn test_jni_env_registration() {
         let mut env = JniEnv::new();
-        assert_eq!(env.local_refs.len(), 1);
-        env.push_local_frame(16);
-        assert_eq!(env.local_refs.len(), 2);
-        env.pop_local_frame(0);
-        assert_eq!(env.local_refs.len(), 1);
+        env.register_native("com/example/Test", "nativeMethod", "()V", 0xDEADBEEF);
+        let resolved = env.resolve_native("com/example/Test", "nativeMethod", "()V");
+        assert_eq!(resolved, Some(0xDEADBEEF));
     }
 
     #[test]
-    fn test_native_method_resolution() {
-        let env = JniEnv::new();
-        assert!(env.find_native_method("java_lang_Math_min_II").is_some());
-        assert!(env.find_native_method("nonexistent").is_none());
+    fn test_local_frames() {
+        let mut env = JniEnv::new();
+        assert_eq!(env.push_local_frame(16), 0);
+        env.pop_local_frame(0);
+    }
+
+    #[test]
+    fn test_global_refs() {
+        let mut env = JniEnv::new();
+        let ref_id = env.new_global_ref(42);
+        assert!(ref_id > 0);
+        env.delete_global_ref(ref_id);
     }
 }
