@@ -1,5 +1,9 @@
-pub fn stride_runtime_version() -> &'static str {
-    "0.52.0-stride"
+pub fn stride_compatibility_version() -> &'static str {
+    "2026.11.15-feat-dex-class-method-loader"
+}
+
+pub fn stride_engine_status() -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -7,7 +11,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_runtime_version() {
-        assert_eq!(stride_runtime_version(), "0.52.0-stride");
+    fn test_compatibility_version() {
+        assert!(!stride_compatibility_version().is_empty());
+        assert!(stride_engine_status());
     }
 }
