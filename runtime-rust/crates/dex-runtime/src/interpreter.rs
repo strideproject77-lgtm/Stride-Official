@@ -2966,6 +2966,13 @@ impl<'a> ArtVm<'a> {
                     // Hashed maps and sets, including calls made through their
                     // Map, Set, Collection and Iterable interfaces.
                     if target_method.is_none() {
+                        if let Some(result) = crate::deque::invoke(
+                            self.heap, self.hierarchy, target_class, target_name, target_proto, &args,
+                        ).map_err(|error| format!("{} at PC {}", error, pc))? {
+                            pending_result = result;
+                            pc += 3;
+                            continue;
+                        }
                         if let Some(result) = crate::collections::invoke(
                             self.heap, self.hierarchy, target_class, target_name, target_proto, &args,
                         ).map_err(|error| format!("{} at PC {}", error, pc))? {
