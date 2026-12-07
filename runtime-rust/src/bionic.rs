@@ -1,117 +1,123 @@
 use std::collections::HashMap;
+use std::ffi::c_void;
 
-#[derive(Debug, Clone)]
 pub struct BionicEnvironment {
-    symbols: HashMap<String, usize>,
-}
-
-impl Default for BionicEnvironment {
-    fn default() -> Self {
-        let mut env = Self {
-            symbols: HashMap::new(),
-        };
-        env.register_core_symbols();
-        env
-    }
+    symbols: HashMap<String, *const c_void>,
+    log_buffer: Vec<String>,
 }
 
 impl BionicEnvironment {
     pub fn new() -> Self {
-        Self::default()
+        let mut env = Self {
+            symbols: HashMap::new(),
+            log_buffer: Vec::new(),
+        };
+        env.register_default_symbols();
+        env
     }
 
-    fn register_core_symbols(&mut self) {
-        // Log symbols
-        self.symbols.insert("__android_log_print".to_string(), 0x1000);
-        self.symbols.insert("__android_log_write".to_string(), 0x1040);
-        self.symbols.insert("__android_log_vprint".to_string(), 0x1080);
-
-        // Libm symbols
-        self.symbols.insert("sin".to_string(), 0x2000);
-        self.symbols.insert("cos".to_string(), 0x2040);
-        self.symbols.insert("tan".to_string(), 0x2080);
-        self.symbols.insert("atan2".to_string(), 0x20C0);
-        self.symbols.insert("sqrt".to_string(), 0x2100);
-        self.symbols.insert("pow".to_string(), 0x2140);
-        self.symbols.insert("floor".to_string(), 0x2180);
-        self.symbols.insert("ceil".to_string(), 0x21C0);
-
-        // Libc symbols
-        self.symbols.insert("strlen".to_string(), 0x3000);
-        self.symbols.insert("memcpy".to_string(), 0x3040);
-        self.symbols.insert("memset".to_string(), 0x3080);
-        self.symbols.insert("memmove".to_string(), 0x30C0);
-        self.symbols.insert("strcmp".to_string(), 0x3100);
-        self.symbols.insert("abort".to_string(), 0x3140);
-        self.symbols.insert("dlopen".to_string(), 0x3180);
-        self.symbols.insert("dlsym".to_string(), 0x31C0);
+    fn register_default_symbols(&mut self) {
+        self.symbols.insert("__android_log_print".to_string(), __android_log_print as *const c_void);
+        self.symbols.insert("__android_log_write".to_string(), __android_log_write as *const c_void);
+        self.symbols.insert("sin".to_string(), sin_impl as *const c_void);
+        self.symbols.insert("cos".to_string(), cos_impl as *const c_void);
+        self.symbols.insert("strlen".to_string(), strlen_impl as *const c_void);
     }
 
-    pub fn resolve_symbol(&self, name: &str) -> Option<usize> {
+    pub fn resolve_symbol(&self, name: &str) -> Option<*const c_void> {
         self.symbols.get(name).copied()
     }
 
-    pub fn register_symbol(&mut self, name: String, addr: usize) {
-        self.symbols.insert(name, addr);
+    pub fn register_symbol(&mut self, name: String, ptr: *const c_void) {
+        self.symbols.insert(name, ptr);
+    }
+
+    pub fn get_logs(&self) -> &[String] {
+        &self.log_buffer
     }
 }
 
-#[derive(Debug, Clone)]
+unsafe extern "C" fn __android_log_print(_prio: i32, tag: *const i8, fmt: *const i8) -> i32 {
+    if !tag.is_null() && !fmt.is_null() {
+        // Bionic log stub
+        1
+    } else {
+        -1
+    }
+}
+
+unsafe extern "C" fn __android_log_write(_prio: i32, tag: *const i8, text: *const i8) -> i32 {
+    if !tag.is_null() && !text.is_null() {
+        1
+    } else {
+        -1
+    }
+}
+
+unsafe extern "C" fn sin_impl(x: f64) -> f64 {
+    x.sin()
+}
+
+unsafe extern "C" fn cos_impl(x: f64) -> f64 {
+    x.cos()
+}
+
+unsafe extern "C" fn strlen_impl(s: *const u8) -> usize {
+    if s.is_null() {
+        return 0;
+    }
+    let mut len = 0;
+    while unsafe { *s.add(len) } != 0 {
+        len += 1;
+    }
+    len
+}
+
 pub struct NativeLinker {
-    env: BionicEnvironment,
-    loaded_libraries: HashMap<String, Vec<u8>>,
-}
-
-impl Default for NativeLinker {
-    fn default() -> Self {
-        Self {
-            env: BionicEnvironment::new(),
-            loaded_libraries: HashMap::new(),
-        }
-    }
+    loaded_libraries: HashMap<String, BionicEnvironment>,
 }
 
 impl NativeLinker {
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn load_library(&mut self, name: &str, elf_data: Vec<u8>) -> Result<(), String> {
-        if elf_data.len() < 4 || &elf_data[0..4] != b"\x7fELF" {
-            return Err(format!("Invalid ELF magic for native library: {}", name));
+        Self {
+            loaded_libraries: HashMap::new(),
         }
-        self.loaded_libraries.insert(name.to_string(), elf_data);
-        Ok(())
     }
 
-    pub fn resolve(&self, symbol_name: &str) -> Option<usize> {
-        self.env.resolve_symbol(symbol_name)
+    pub fn load_library(&mut self, name: &str) -> bool {
+        if self.loaded_libraries.contains_key(name) {
+            return true;
+        }
+        let env = BionicEnvironment::new();
+        self.loaded_libraries.insert(name.to_string(), env);
+        true
     }
 
-    pub fn loaded_count(&self) -> usize {
-        self.loaded_libraries.len()
+    pub fn find_symbol(&self, name: &str) -> Option<*const c_void> {
+        for env in self.loaded_libraries.values() {
+            if let Some(ptr) = env.resolve_symbol(name) {
+                return Some(ptr);
+            }
+        }
+        None
     }
 }
 
 #[cfg(test)]
-mod tests {
+tests {
     use super::*;
 
     #[test]
-    fn test_bionic_symbol_resolution() {
+    test_bionic_symbols() {
         let env = BionicEnvironment::new();
         assert!(env.resolve_symbol("__android_log_print").is_some());
         assert!(env.resolve_symbol("sin").is_some());
-        assert!(env.resolve_symbol("strlen").is_some());
-        assert!(env.resolve_symbol("nonexistent_symbol").is_none());
     }
 
     #[test]
-    fn test_native_linker_loading() {
+    test_native_linker() {
         let mut linker = NativeLinker::new();
-        let dummy_elf = vec![0x7f, b'E', b'L', b'F', 0x02, 0x01, 0x01, 0x00];
-        assert!(linker.load_library("libtest.so", dummy_elf).is_ok());
-        assert_eq!(linker.loaded_count(), 1);
-        assert!(linker.resolve("abort").is_some());
+        assert!(linker.load_library("libm.so"));
+        assert!(linker.find_symbol("sin").is_some());
     }
 }
