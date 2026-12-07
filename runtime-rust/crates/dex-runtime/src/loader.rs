@@ -353,9 +353,6 @@ impl AppClassLoader {
         self.methods_by_id.extend(pending_methods);
         Arc::make_mut(&mut self.method_lookup).extend(pending_method_lookup);
         Arc::make_mut(&mut self.method_dex_indices).extend(pending_method_dex_indices);
-        if let Ok(cache) = self.code_cache.get_mut() {
-            *cache = None;
-        }
         self.next_method_id = next_method_id;
         self.dex_inventories.push(Arc::new(inventory));
         Ok(classes_loaded)
@@ -414,19 +411,36 @@ impl AppClassLoader {
     /// Loaded methods in the format consumed by ArtVm. The map is built once and
     /// shared until another DEX is loaded or the method count changes; callers
     /// that replace method code in place must do so before the first export.
-    pub fn export_method_codes(&self) -> Arc<HashMap<u32, MethodCode>> {
-        // A poisoned lock only means a previous build was interrupted: rebuild.
-        let mut cache = self.code_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((count, map)) = cache.as_ref() {
-            if *count == self.methods_by_id.len() {
-                return map.clone();
+    pub fn export_method_codes(&mut self) -> Arc<HashMap<u32, MethodCode>> {
+        // Method bodies are MOVED out of `methods_by_id` into the shared map instead of
+        // cloned, so each body is resident once. Loading another DEX only adds entries.
+        let cache = self.code_cache.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (_, map) = cache.get_or_insert_with(|| (0, Arc::new(HashMap::new())));
+        let mut moved = Vec::new();
+        for (id, loaded) in self.methods_by_id.iter_mut() {
+            if let Some(code) = loaded.code.take() {
+                moved.push((*id, code));
             }
         }
-        let map: Arc<HashMap<u32, MethodCode>> = Arc::new(self.methods_by_id.iter()
-            .filter_map(|(id, loaded)| loaded.code.as_ref().map(|code| (*id, code.clone())))
-            .collect());
-        *cache = Some((self.methods_by_id.len(), map.clone()));
-        map
+        if !moved.is_empty() {
+            Arc::make_mut(map).extend(moved);
+        }
+        map.clone()
+    }
+
+    /// Approximate resident bytes of parsed DEX structures (diagnostics only).
+    pub fn approx_resident_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for m in self.methods_by_id.values() {
+            total += 96 + m.class_descriptor.len() + m.name.len() + m.prototype.len();
+            if let Some(c) = &m.code { total += c.code_units.len() * 2; }
+        }
+        if let Ok(cache) = self.code_cache.lock() {
+            if let Some((_, map)) = cache.as_ref() {
+                for c in map.values() { total += 96 + c.code_units.len() * 2 + c.class_descriptor.len() + c.name.len() + c.prototype.len(); }
+            }
+        }
+        total + self.classes.len() * 200 + self.method_lookup.len() * 96
     }
 
     /// True only when an interface declares at least one concrete instance
