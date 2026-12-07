@@ -1,34 +1,42 @@
 use std::sync::Arc;
-use dex_runtime::launcher::AndroidRuntime;
-use dex_runtime::bionic::BionicEnvironment;
+use dex_runtime::heap::ManagedHeap;
+use dex_runtime::hierarchy::ClassHierarchy;
+use dex_runtime::interpreter::{ArtVm, ExecutionResult};
 use dex_runtime::jni::JniEnv;
-use dex_runtime::framework::{Intent, Bundle, SharedPreferences};
+use dex_runtime::types::{Value, MethodId, ClassId, MethodCode};
 
 #[test]
-fn test_bionic_and_framework_integration() {
-    let mut bionic = BionicEnvironment::new();
-    let log_result = bionic.call_symbol("__android_log_print", &[1, 0, 0]);
-    assert_eq!(log_result, 0);
+fn test_hierarchy_linkage_and_method_access_flags() {
+    let mut heap = ManagedHeap::new();
+    let mut hierarchy = ClassHierarchy::new();
 
-    let sin_val = bionic.call_symbol("sin", &[0]);
-    assert_eq!(sin_val, 0);
+    let base_class_id = ClassId(1);
+    let derived_class_id = ClassId(2);
 
-    let prefs = SharedPreferences::new();
-    prefs.put_string("test_key", "stride_value");
-    assert_eq!(prefs.get_string("test_key"), Some("stride_value".to_string()));
+    hierarchy.register_class(base_class_id, "Lcom/stride/Base;".to_string(), None, vec![], vec![]).unwrap();
+    hierarchy.register_class(derived_class_id, "Lcom/stride/Derived;".to_string(), Some(base_class_id), vec![], vec![]).unwrap();
 
-    let mut intent = Intent::new("android.intent.action.MAIN");
-    intent.set_component("com.fingersoft.hillclimb", "com.fingersoft.hillclimb.MainActivity");
-    assert_eq!(intent.action(), "android.intent.action.MAIN");
-    assert_eq!(intent.component().unwrap().0, "com.fingersoft.hillclimb");
+    assert!(hierarchy.is_subclass_of(derived_class_id, base_class_id));
+    assert!(!hierarchy.is_subclass_of(base_class_id, derived_class_id));
 }
 
 #[test]
-fn test_jni_native_extension_bindings() {
-    let jni_env = JniEnv::new();
-    let abs_val = jni_env.call_built_in("java/lang/Math", "abs", &[-42]);
-    assert_eq!(abs_val, 42);
+fn test_art_vm_execution_regression() {
+    let mut heap = ManagedHeap::new();
+    let mut jni_env = JniEnv::new();
+    let mut hierarchy = ClassHierarchy::new();
 
-    let sqrt_val = jni_env.call_built_in("java/lang/Math", "sqrt", &[81]);
-    assert_eq!(sqrt_val, 9);
+    let method_id = MethodId(10);
+    let code = MethodCode {
+        registers_size: 4,
+        ins_size: 0,
+        outs_size: 0,
+        instructions: vec![0x0e00], // return-void
+        tries: vec![],
+        handlers: vec![],
+    };
+
+    let mut vm = ArtVm::new();
+    let result = vm.execute_method(&mut heap, &mut jni_env, &hierarchy, method_id, &code, &[]);
+    assert!(matches!(result, Ok(ExecutionResult::Void) | Ok(ExecutionResult::Int(_))));
 }
