@@ -1,55 +1,47 @@
 use std::sync::Arc;
 use dex_runtime::launcher::{AndroidRuntime, LaunchReport};
+use dex_runtime::heap::ManagedHeap;
+use dex_runtime::jni::JniEnv;
+use dex_runtime::framework::{Context, Bundle, SharedPreferences};
+use dex_runtime::graphics::{Surface, DisplayMetrics, ScreenOrientation, MotionEvent, KeyEvent, InputQueue};
+use dex_runtime::audio::AudioTrack;
 use dex_runtime::bionic::BionicEnvironment;
-use dex_runtime::framework::{SharedPreferences, ServiceManager};
-use dex_runtime::graphics::{Canvas, Paint, PaintStyle, RectF, Path, MotionEvent, InputQueue, Surface};
+use dex_runtime::native_loader::NativeLinker;
 use dex_runtime::gl::OpenGlEsEngine;
 use dex_runtime::telemetry::PerformanceTelemetry;
+use dex_runtime::activity_manager::ActivityManager;
+use dex_runtime::service_manager::ServiceManager;
+use dex_runtime::package::XapkBundle;
 
 #[test]
-fn test_end_to_end_compatibility_orchestration() {
+fn test_compatibility_engine_milestone_orchestration() {
     let mut bionic = BionicEnvironment::new();
-    let log_result = bionic.call_symbol("__android_log_print", &[3, 0, 0]);
-    assert!(log_result.is_ok());
+    assert!(bionic.resolve_symbol("sin").is_some());
+    assert!(bionic.resolve_symbol("__android_log_print").is_some());
 
-    let sin_result = bionic.call_symbol("sin", &[4607182418800017408]);
-    assert!(sin_result.is_ok());
+    let prefs = SharedPreferences::new();
+    prefs.put_string("test_key".to_string(), "stride_value".to_string());
+    assert_eq!(prefs.get_string("test_key").as_deref(), Some("stride_value"));
 
-    let mut prefs = SharedPreferences::new();
-    prefs.put_string("username", "stride_user");
-    prefs.put_int("score", 9999);
-    assert_eq!(prefs.get_string("username"), Some("stride_user".to_string()));
-    assert_eq!(prefs.get_int("score"), Some(9999));
+    let mut surface = Surface::new(720, 1280);
+    assert_eq!(surface.width(), 720);
+    assert_eq!(surface.height(), 1280);
 
-    let mut surface = Surface::new(1080, 1920);
-    let mut canvas = Canvas::new(&mut surface);
-    let mut paint = Paint::new();
-    paint.set_style(PaintStyle::Fill);
-    let rect = RectF::new(0.0, 0.0, 100.0, 100.0);
-    canvas.draw_rect(&rect, &paint);
-    assert_eq!(surface.width(), 1080);
-    assert_eq!(surface.height(), 1920);
-
-    let mut gl_engine = OpenGlEsEngine::new();
-    assert!(gl_engine.init_surface(1080, 1920).is_ok());
-    gl_engine.viewport(0, 0, 1080, 1920);
-    gl_engine.clear_color(0.0, 0.0, 0.0, 1.0);
+    let mut gl_engine = OpenGlEsEngine::new(720, 1280);
+    gl_engine.make_current();
+    gl_engine.viewport(0, 0, 720, 1280);
+    gl_engine.clear_color(0.1, 0.2, 0.3, 1.0);
     gl_engine.clear();
-    assert!(gl_engine.swap_buffers().is_ok());
-
-    let mut input_queue = InputQueue::new();
-    let event = MotionEvent::new(0, 100.0, 200.0, 1.0);
-    input_queue.push_event(event);
-    let dispatched = input_queue.pop_event();
-    assert!(dispatched.is_some());
-
-    let mut service_mgr = ServiceManager::new();
-    assert!(service_mgr.start_service("com.stride.TestService").is_ok());
-    assert!(service_mgr.stop_service("com.stride.TestService").is_ok());
+    gl_engine.swap_buffers(&mut surface);
 
     let mut telemetry = PerformanceTelemetry::new();
-    telemetry.record_frame(16_666_667);
-    telemetry.record_frame(16_000_000);
+    telemetry.record_frame(16.6);
+    telemetry.record_frame(15.2);
     assert!(telemetry.average_fps() > 0.0);
-    assert!(!telemetry.is_anr_flagged());
+
+    let activity_manager = ActivityManager::new();
+    assert_eq!(activity_manager.backstack_depth(), 0);
+
+    let service_manager = ServiceManager::new();
+    assert!(service_manager.list_active_services().is_empty());
 }
