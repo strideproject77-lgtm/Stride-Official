@@ -55,7 +55,7 @@ def get_current_model(issue_number):
         if item.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR"):
             continue
         body = (item.get("body") or "").strip()
-        match = re.match(r"(?is)^/stride\\s+model\\s+(gemini-[a-zA-Z0-9._-]{2,80})\\s*$", body)
+        match = re.match(r"(?is)^/stride\s+model\s+(gemini-[a-zA-Z0-9._-]{2,80})\s*$", body)
         if match:
             return match.group(1)
     return DEFAULT_MODEL
@@ -139,7 +139,7 @@ def main():
         return 0
     if command == "model":
         if not argument:
-            comment(issue_number, "Current Gemini model: %s\nSet one with /stride model gemini-model-id." % (get_variable("STRIDE_GEMINI_MODEL") or DEFAULT_MODEL))
+            comment(issue_number, "Current Gemini model: %s\nSet one with /stride model gemini-model-id." % get_current_model(issue_number))
             return 0
         try:
             display_name = validate_model(argument)
@@ -164,6 +164,7 @@ def main():
                 "issue_number": issue_number,
                 "comment_id": comment_data.get("id", 0),
                 "task": argument,
+                "model": get_current_model(issue_number),
                 "requested_by": actor.get("login", "unknown")
             }
         })
