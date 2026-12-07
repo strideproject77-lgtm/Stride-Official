@@ -39,7 +39,7 @@ jobs:
 
       - name: Verify required configuration
         env:
-          GEMINI_API_KEY: \${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           if [ -z "$GEMINI_API_KEY" ]; then
             echo "::error::GEMINI_API_KEY secret is missing."
@@ -48,8 +48,8 @@ jobs:
 
       - name: Run guarded autonomous worker
         env:
-          GEMINI_API_KEY: \${{ secrets.GEMINI_API_KEY }}
-          DISCORD_STATUS_WEBHOOK: \${{ secrets.DISCORD_STATUS_WEBHOOK }}
-          ISSUE_TITLE: \${{ github.event.issue.title || github.event.client_payload.command_title || 'Manual workflow dispatch' }}
-          ISSUE_BODY: \${{ github.event.issue.body || github.event.client_payload.command_body || 'Inspect the repository and implement the next safe, testable milestone.' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DISCORD_STATUS_WEBHOOK: ${{ secrets.DISCORD_STATUS_WEBHOOK }}
+          ISSUE_TITLE: ${{ github.event.issue.title || github.event.client_payload.command_title || 'Manual workflow dispatch' }}
+          ISSUE_BODY: ${{ github.event.issue.body || github.event.client_payload.command_body || 'Inspect the repository and implement the next safe, testable milestone.' }}
         run: python scripts/stride_agent.py
