@@ -6,11 +6,11 @@ on:
   issue_comment:
     types: [created]
   repository_dispatch:
-    types: [discord_chat_command]
+    types: [stride_github_task]
   workflow_dispatch:
 
 concurrency:
-  group: stride-autonomous-main-v2
+  group: \${{ (github.event_name == 'issue_comment') && format('stride-chat-{0}', github.run_id) || 'stride-autonomous-main-v2' }}
   cancel-in-progress: false
 
 jobs:
@@ -62,13 +62,15 @@ jobs:
           GEMINI_MODEL: \${{ vars.STRIDE_GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
         run: python scripts/stride_github_chat.py
 
-      - name: Run legacy/manual autonomous worker
+      - name: Run guarded autonomous worker
         if: github.event_name != 'issue_comment'
         env:
           GITHUB_TOKEN: \${{ github.token }}
           GITHUB_REPOSITORY: \${{ github.repository }}
+          STRIDE_CONTROL_ISSUE: \${{ github.event.client_payload.issue_number || '' }}
+          STRIDE_START_COMMENT_ID: \${{ github.event.client_payload.comment_id || '0' }}
           GEMINI_API_KEY: \${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: \${{ github.event.client_payload.model || vars.STRIDE_GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
           ISSUE_TITLE: \${{ github.event.issue.title || github.event.client_payload.command_title || 'Manual workflow dispatch' }}
-          ISSUE_BODY: \${{ github.event.issue.body || github.event.client_payload.command_body || 'Inspect the repository and implement the next safe, testable milestone.' }}
+          ISSUE_BODY: \${{ github.event.client_payload.task || github.event.issue.body || github.event.client_payload.command_body || 'Inspect the repository and implement the next safe, testable milestone.' }}
         run: python scripts/stride_agent.py
