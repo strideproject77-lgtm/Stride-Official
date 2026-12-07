@@ -129,7 +129,7 @@ fn clear(heap: &mut ManagedHeap, object: u32) -> Result<(), String> {
     heap.set_instance_field(object, SIZE, Value::Int(0)).map_err(heap_error)
 }
 
-fn iterator(heap: &mut ManagedHeap, items: &[Value]) -> Result<Value, String> {
+pub(crate) fn iterator(heap: &mut ManagedHeap, items: &[Value]) -> Result<Value, String> {
     let iterator = heap.allocate_instance("Ljava/util/ArrayList$StrideIterator;").map_err(heap_error)?;
     heap.set_instance_field(iterator, "__stride_arraylist_iterator_cursor", Value::Int(0)).map_err(heap_error)?;
     heap.set_instance_field(iterator, "__stride_arraylist_iterator_size", Value::Int(items.len() as i32))
@@ -160,7 +160,7 @@ fn new_list(heap: &mut ManagedHeap, items: &[Value]) -> Result<Value, String> {
 }
 
 /// The elements of any collection this runtime manages.
-fn elements(heap: &ManagedHeap, hierarchy: &ClassHierarchy, source: Value) -> Result<Vec<Value>, String> {
+pub(crate) fn elements(heap: &ManagedHeap, hierarchy: &ClassHierarchy, source: Value) -> Result<Vec<Value>, String> {
     let id = source.as_object().filter(|id| *id != 0).ok_or("java.lang.NullPointerException: collection")?;
     let class = heap.get(id).map_err(heap_error)?.class_descriptor().to_owned();
     if kind_of(hierarchy, &class) == Some(Kind::Set) {
