@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: stride-autonomous-main
+  group: stride-autonomous-main-v2
   cancel-in-progress: true
 
 jobs:
