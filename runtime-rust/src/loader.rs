@@ -1,164 +1,110 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-
-use dex_inspector::classes::{ClassInventory, EncodedMethod};
-use crate::hierarchy::{ClassHierarchy, MethodSignature};
+use dex_inspector::classes::{ClassInventory, ClassDefinition};
+use crate::hierarchy::ClassHierarchy;
+use crate::interpreter::{MethodCode, ArtVm};
 use crate::heap::ManagedHeap;
-use crate::interpreter::ArtVm;
 use crate::jni::JniEnv;
+use crate::exceptions::RuntimeStackTrace;
 
-#[derive(Debug, Clone)]
-pub struct MethodCode {
-    pub owner_descriptor: String,
+#[derive(Clone)]
+pub struct LoadedMethod {
+    pub owner: String,
     pub name: String,
-    pub signature: MethodSignature,
+    pub prototype: String,
     pub access_flags: u32,
-    pub registers_size: u16,
-    pub ins_size: u16,
-    pub outs_size: u16,
-    pub instructions: Vec<u16>,
-    pub try_handlers: Vec<crate::exceptions::TryHandler>,
+    pub code: Option<MethodCode>,
 }
 
-#[derive(Debug, Clone)]
-pub struct FieldMetadata {
-    pub owner_descriptor: String,
-    pub name: String,
+#[derive(Clone)]
+pub struct LoadedClass {
     pub descriptor: String,
+    pub super_descriptor: Option<String>,
     pub access_flags: u32,
-    pub is_static: bool,
+    pub methods: HashMap<String, LoadedMethod>,
+    pub initialized: bool,
 }
 
 pub struct AppClassLoader {
-    inventories: Vec<ClassInventory>,
-    method_map: HashMap<(String, String, MethodSignature), MethodCode>,
-    field_map: HashMap<(String, String), FieldMetadata>,
+    classes: HashMap<String, LoadedClass>,
     hierarchy: ClassHierarchy,
-    clinit_executed: HashMap<String, bool>,
 }
 
 impl AppClassLoader {
     pub fn new() -> Self {
         Self {
-            inventories: Vec::new(),
-            method_map: HashMap::new(),
-            field_map: HashMap::new(),
+            classes: HashMap::new(),
             hierarchy: ClassHierarchy::new(),
-            clinit_executed: HashMap::new(),
         }
     }
 
-    pub fn add_dex_inventory(&mut self, inventory: ClassInventory) -> Result<(), String> {
-        for class_def in &inventory.classes {
-            self.hierarchy.register_class(class_def.clone())?;
+    pub fn load_dex_inventory(&mut self, inventory: &ClassInventory) {
+        for class_def in inventory.classes() {
+            let descriptor = class_def.descriptor().to_string();
+            let super_descriptor = class_def.superclass_descriptor().map(|s| s.to_string());
+            let access_flags = class_def.access_flags();
 
-            for field in &class_def.fields {
-                let metadata = FieldMetadata {
-                    owner_descriptor: class_def.descriptor.clone(),
-                    name: field.name.clone(),
-                    descriptor: field.descriptor.clone(),
-                    access_flags: field.access_flags,
-                    is_static: field.is_static,
-                };
-                self.field_map.insert((class_def.descriptor.clone(), field.name.clone()), metadata);
+            let mut methods = HashMap::new();
+            for m in class_def.methods() {
+                let key = format!("{}#{}", m.name(), m.prototype());
+                let code = m.code_item().map(|ci| MethodCode {
+                    registers_size: ci.registers_size() as usize,
+                    ins_size: ci.ins_size() as usize,
+                    outs_size: ci.outs_size() as usize,
+                    instructions: ci.instructions().to_vec(),
+                    tries: ci.tries().iter().map(|t| crate::interpreter::TryItem {
+                        start_addr: t.start_addr,
+                        insn_count: t.insn_count,
+                        handler_off: t.handler_off,
+                    }).collect(),
+                    handlers: ci.handlers().iter().map(|h| crate::interpreter::CatchHandler {
+                        type_idx: h.type_idx,
+                        address: h.address,
+                    }).collect(),
+                });
+
+                methods.insert(key, LoadedMethod {
+                    owner: descriptor.clone(),
+                    name: m.name().to_string(),
+                    prototype: m.prototype().to_string(),
+                    access_flags: m.access_flags(),
+                    code,
+                });
             }
 
-            for method in &class_def.methods {
-                let sig = MethodSignature {
-                    name: method.name.clone(),
-                    descriptor: method.descriptor.clone(),
-                };
+            let loaded_class = LoadedClass {
+                descriptor: descriptor.clone(),
+                super_descriptor,
+                access_flags,
+                methods,
+                initialized: false,
+            };
 
-                let code = if let Some(code_item) = &method.code {
-                    MethodCode {
-                        owner_descriptor: class_def.descriptor.clone(),
-                        name: method.name.clone(),
-                        signature: sig.clone(),
-                        access_flags: method.access_flags,
-                        registers_size: code_item.registers_size,
-                        ins_size: code_item.ins_size,
-                        outs_size: code_item.outs_size,
-                        instructions: code_item.instructions.clone(),
-                        try_handlers: code_item.try_handlers.iter().map(|th| {
-                            crate::exceptions::TryHandler {
-                                start_addr: th.start_addr,
-                                end_addr: th.end_addr,
-                                catch_type_index: th.catch_type_index,
-                                handler_addr: th.handler_addr,
-                            }
-                        }).collect(),
-                    }
-                } else {
-                    MethodCode {
-                        owner_descriptor: class_def.descriptor.clone(),
-                        name: method.name.clone(),
-                        signature: sig.clone(),
-                        access_flags: method.access_flags,
-                        registers_size: 0,
-                        ins_size: 0,
-                        outs_size: 0,
-                        instructions: Vec::new(),
-                        try_handlers: Vec::new(),
-                    }
-                };
+            self.hierarchy.register_class(class_def.clone());
+            self.classes.insert(descriptor, loaded_class);
+        }
 
-                self.method_map.insert((class_def.descriptor.clone(), method.name.clone(), sig.clone()), code);
-                self.hierarchy.register_method(&class_def.descriptor, method.clone())?;
+        self.hierarchy.link_hierarchies();
+    }
+
+    pub fn get_class(&self, descriptor: &str) -> Option<&LoadedClass> {
+        self.classes.get(descriptor)
+    }
+
+    pub fn initialize_class(&mut self, descriptor: &str, heap: &mut ManagedHeap, jni: &mut JniEnv) {
+        if let Some(class) = self.classes.get_mut(descriptor) {
+            if class.initialized {
+                return;
+            }
+            class.initialized = true;
+
+            let clinit_key = "<clinit>()V".to_string();
+            if let Some(method) = class.methods.get(&clinit_key) {
+                if let Some(ref code) = method.code {
+                    let mut vm = ArtVm::new(code.clone(), heap, jni);
+                    let _ = vm.execute();
+                }
             }
         }
-
-        self.inventories.push(inventory);
-        Ok(())
-    }
-
-    pub fn resolve_method(&self, owner: &str, name: &str, sig: &MethodSignature) -> Option<&MethodCode> {
-        if let Some(code) = self.method_map.get(&(owner.to_string(), name.to_string(), sig.clone())) {
-            return Some(code);
-        }
-        if let Some(parent) = self.hierarchy.get_superclass(owner) {
-            return self.resolve_method(&parent, name, sig);
-        }
-        None
-    }
-
-    pub fn resolve_field(&self, owner: &str, name: &str) -> Option<&FieldMetadata> {
-        if let Some(field) = self.field_map.get(&(owner.to_string(), name.to_string())) {
-            return Some(field);
-        }
-        if let Some(parent) = self.hierarchy.get_superclass(owner) {
-            return self.resolve_field(&parent, name);
-        }
-        None
-    }
-
-    pub fn execute_clinit(
-        &mut self,
-        class_descriptor: &str,
-        heap: &mut ManagedHeap,
-        jni_env: &mut JniEnv,
-    ) -> Result<(), String> {
-        if *self.clinit_executed.get(class_descriptor).unwrap_or(&false) {
-            return Ok(());
-        }
-
-        self.clinit_executed.insert(class_descriptor.to_string(), true);
-
-        let sig = MethodSignature {
-            name: "<clinit>".to_string(),
-            descriptor: "()V".to_string(),
-        };
-
-        if let Some(code) = self.resolve_method(class_descriptor, "<clinit>", &sig) {
-            if !code.instructions.is_empty() {
-                let mut vm = ArtVm::new(code.registers_size);
-                vm.execute(&code.instructions, heap, jni_env)?;
-            }
-        }
-
-        Ok(())
-    }
-
-    pub fn get_hierarchy(&self) -> &ClassHierarchy {
-        &self.hierarchy
     }
 }
