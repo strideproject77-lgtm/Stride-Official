@@ -4,14 +4,17 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlparse
-import http.client
+import urllib.request
+import urllib.error
 
 API_KEY = os.getenv("GEMINI_API_KEY")
-STATUS_WEBHOOK = os.getenv("DISCORD_STATUS_WEBHOOK")
-BRIDGE_URL = os.getenv("STRIDE_BRIDGE_URL", "").rstrip("/")
-BRIDGE_SECRET = os.getenv("STRIDE_BRIDGE_SECRET")
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
+GITHUB_REPOSITORY = os.getenv("GITHUB_REPOSITORY")
+CONTROL_ISSUE = os.getenv("STRIDE_CONTROL_ISSUE")
+LAST_COMMENT_ID = int(os.getenv("STRIDE_START_COMMENT_ID", "0") or "0")
 ACTIVE_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+AGENT_PAUSED = False
+AGENT_STOPPED = False
 MAX_TIME_BUDGET = 5.6 * 60 * 60
 REQUEST_TIMEOUT = 60
 COMMAND_TIMEOUT = 20 * 60
@@ -25,52 +28,81 @@ def run_command(args, timeout=COMMAND_TIMEOUT):
     )
 
 
-def send_discord_log(content_text):
-    if not STATUS_WEBHOOK:
+def github_api(method, path, payload=None):
+    if not GITHUB_TOKEN or not GITHUB_REPOSITORY:
+        raise RuntimeError("GitHub chat API credentials are unavailable.")
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(
+        "https://api.github.com" + path,
+        data=data,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {GITHUB_TOKEN}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            raw = response.read()
+            return json.loads(raw) if raw else None
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        raise RuntimeError(f"GitHub API HTTP {exc.code}: {detail}")
+
+
+def send_status(content_text):
+    if not CONTROL_ISSUE:
         print(content_text)
         return
     try:
-        parsed = urlparse(STATUS_WEBHOOK)
-        if parsed.scheme != "https" or parsed.hostname != "discord.com":
-            raise ValueError("Status webhook must use https://discord.com")
-        connection = http.client.HTTPSConnection(
-            parsed.hostname, timeout=REQUEST_TIMEOUT
+        github_api(
+            "POST",
+            f"/repos/{GITHUB_REPOSITORY}/issues/{CONTROL_ISSUE}/comments",
+            {"body": content_text[:60000]},
         )
-        payload = json.dumps({"content": content_text})
-        connection.request(
-            "POST", parsed.path, payload, {"Content-Type": "application/json"}
-        )
-        response = connection.getresponse()
-        response.read()
-        if response.status >= 300:
-            print(f"Discord status webhook returned HTTP {response.status}")
-        connection.close()
     except Exception as exc:
-        print(f"Discord status logging failed: {exc}")
+        print(f"GitHub Control Room status update failed: {exc}")
 
 
 def poll_agent_control():
-    global ACTIVE_MODEL
-    if not BRIDGE_URL or not BRIDGE_SECRET:
+    global ACTIVE_MODEL, LAST_COMMENT_ID, AGENT_PAUSED, AGENT_STOPPED
+    if not CONTROL_ISSUE or not GITHUB_TOKEN:
         return {"paused": False, "stopped": False}
-    parsed = urlparse(BRIDGE_URL)
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise RuntimeError("STRIDE_BRIDGE_URL must be a valid HTTPS Worker origin")
-    connection = http.client.HTTPSConnection(parsed.hostname, timeout=15)
-    try:
-        path = (parsed.path.rstrip("/") + "/agent/control") or "/agent/control"
-        connection.request("GET", path, headers={"Authorization": f"Bearer {BRIDGE_SECRET}"})
-        response = connection.getresponse()
-        body = response.read().decode("utf-8")
-    finally:
-        connection.close()
-    if response.status >= 300:
-        raise RuntimeError(f"Discord bridge control poll returned HTTP {response.status}: {body[:300]}")
-    control = json.loads(body)
-    selected_model = control.get("model")
-    if isinstance(selected_model, str) and selected_model.startswith("gemini-"):
-        ACTIVE_MODEL = selected_model
-    return control
+    comments = github_api(
+        "GET",
+        f"/repos/{GITHUB_REPOSITORY}/issues/{CONTROL_ISSUE}/comments?per_page=100&sort=created&direction=desc",
+    ) or []
+    for item in reversed(comments):
+        comment_id = int(item.get("id", 0))
+        if comment_id <= LAST_COMMENT_ID:
+            continue
+        LAST_COMMENT_ID = max(LAST_COMMENT_ID, comment_id)
+        association = item.get("author_association", "")
+        if association not in ("OWNER", "MEMBER", "COLLABORATOR"):
+            continue
+        body = (item.get("body") or "").strip()
+        if not body.lower().startswith("/stride "):
+            continue
+        parts = body.split(maxsplit=2)
+        command = parts[1].lower() if len(parts) > 1 else ""
+        argument = parts[2].strip() if len(parts) > 2 else ""
+        if command == "pause":
+            AGENT_PAUSED = True
+            send_status("Stride Agent paused at a safe checkpoint.")
+        elif command == "resume":
+            AGENT_PAUSED = False
+            AGENT_STOPPED = False
+            send_status("Stride Agent resumed.")
+        elif command == "stop":
+            AGENT_STOPPED = True
+            AGENT_PAUSED = False
+            send_status("Stride Agent will stop at this safe checkpoint.")
+        elif command == "model" and argument.startswith("gemini-"):
+            ACTIVE_MODEL = argument.split()[0]
+            send_status(f"Active worker switched to Gemini model: {ACTIVE_MODEL}")
+    return {"paused": AGENT_PAUSED, "stopped": AGENT_STOPPED}
 
 
 def wait_for_agent_control():
@@ -80,7 +112,7 @@ def wait_for_agent_control():
             return False
         if not control.get("paused"):
             return True
-        send_discord_log(f"Stride worker paused at a safe checkpoint. Active model: {ACTIVE_MODEL}.")
+        send_status(f"Stride worker paused. Active Gemini model: {ACTIVE_MODEL}.")
         time.sleep(15)
 
 
@@ -127,7 +159,7 @@ def query_gemini_engine(orchestration_prompt):
             except ValueError:
                 delay = 15 * (2 ** attempt)
             delay = min(max(delay, 5), 180)
-            send_discord_log(
+            send_status(
                 f"Gemini temporarily unavailable (HTTP {status_code}); "
                 f"retry {attempt + 1}/{max_attempts - 1} in {int(delay)}s."
             )
@@ -246,14 +278,14 @@ def main():
     override_instruction = (
         f"Initial objective: {initial_intent}\nDetails: {initial_details}"
     )
-    send_discord_log(
+    send_status(
         f"Stride autonomous worker started on main.\nObjective: {initial_intent}\n"
         "Writes are limited to runtime-rust Rust source/tests; cargo check and cargo test are required."
     )
 
     while time.time() - start_time < MAX_TIME_BUDGET:
         if not wait_for_agent_control():
-            send_discord_log("Stride worker received a safe-stop command and is exiting.")
+            send_status("Stride worker received a safe-stop command and is exiting.")
             return 0
         handoff = Path("STRIDE_HANDOFF.md")
         workspace_context = handoff.read_text(encoding="utf-8")[:30000] if handoff.exists() else ""
@@ -295,7 +327,7 @@ JSON format:
             passed, diagnostics = run_project_compilation_checks()
             if not passed:
                 rollback_target(target)
-                send_discord_log(
+                send_status(
                     f"Validation failed; patch rolled back.\n{patch['discord_status']}\n"
                     f"{diagnostics[-5000:]}"
                 )
@@ -334,7 +366,7 @@ JSON format:
 
                 # Another main-branch writer may have advanced origin after checkout.
                 # Rebase only; never force-push or overwrite remote work.
-                send_discord_log(
+                send_status(
                     f"main advanced during worker execution; safely syncing before "
                     f"push (attempt {push_attempt + 1}/3)."
                 )
@@ -344,7 +376,7 @@ JSON format:
                 rebase = run_command(["git", "rebase", "origin/main"])
                 if rebase.returncode != 0:
                     run_command(["git", "rebase", "--abort"])
-                    send_discord_log(
+                    send_status(
                         "Push stopped safely: the local Rust patch conflicts with newer "
                         "main changes. No force-push was attempted.\n"
                         + rebase.stderr[-2500:]
@@ -364,21 +396,21 @@ JSON format:
                 if check.returncode != 0 or tests is None or tests.returncode != 0:
                     run_command(["git", "rebase", "--abort"])
                     details = (check.stderr + (tests.stderr if tests else ""))[-3500:]
-                    send_discord_log(
+                    send_status(
                         "Push stopped safely: rebased main failed Rust validation; "
                         "remote was left untouched.\n" + details
                     )
                     return 1
 
             if push is None or push.returncode != 0:
-                send_discord_log(
+                send_status(
                     "Push to main still failed after three safe fetch/rebase attempts. "
                     "No force-push was attempted. Worker stopped.\n"
                     + (push.stderr[-2500:] if push else "No push attempt was made.")
                 )
                 return 1
 
-            send_discord_log(
+            send_status(
                 f"Committed to main after cargo check and cargo test passed.\n"
                 f"Milestone: {patch['discord_status']}\n{diagnostics}"
             )
@@ -389,16 +421,16 @@ JSON format:
             time.sleep(45)
         except Exception as exc:
             message = str(exc)
-            send_discord_log(f"Worker iteration failed safely: {message[:700]}")
+            send_status(f"Worker iteration failed safely: {message[:700]}")
             if message.startswith("Gemini API returned HTTP 4"):
-                send_discord_log(
+                send_status(
                     "Worker stopped because Gemini rejected the request (HTTP 4xx). "
                     "Fix the API configuration before starting another run."
                 )
                 return 1
             time.sleep(45)
 
-    send_discord_log("Stride autonomous worker reached its configured execution window.")
+    send_status("Stride autonomous worker reached its configured execution window.")
     return 0
 
 
