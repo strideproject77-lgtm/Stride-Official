@@ -1,76 +1,117 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClassDefinition {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MethodSignature {
+    pub name: String,
     pub descriptor: String,
-    pub super_descriptor: Option<String>,
-    pub interfaces: Vec<String>,
-    pub access_flags: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MethodDefinition {
-    pub owner_descriptor: String,
-    pub name: String,
-    pub prototype: String,
+#[derive(Clone, Debug)]
+pub struct ClassDefinition {
+    pub descriptor: String,
+    pub super_class: Option<String>,
+    pub interfaces: Vec<String>,
     pub access_flags: u32,
+    pub methods: Vec<MethodSignature>,
 }
 
 #[derive(Default)]
 pub struct ClassHierarchy {
     classes: HashMap<String, ClassDefinition>,
-    methods: HashMap<(String, String, String), MethodDefinition>,
+    vtable: HashMap<String, Vec<MethodSignature>>,
 }
 
 impl ClassHierarchy {
     pub fn new() -> Self {
         Self {
             classes: HashMap::new(),
-            methods: HashMap::new(),
+            vtable: HashMap::new(),
         }
     }
 
-    pub fn register_class(&mut self, class: ClassDefinition) -> Result<(), String> {
-        if self.classes.contains_key(&class.descriptor) {
-            return Err(format!("Class already registered: {}", class.descriptor));
+    pub fn register_class(&mut self, class_def: ClassDefinition) -> Result<(), String> {
+        let desc = class_def.descriptor.clone();
+        if self.classes.contains_key(&desc) {
+            return Err(format!("Class already registered: {}", desc));
         }
-        self.classes.insert(class.descriptor.clone(), class);
+        self.classes.insert(desc, class_def);
+        self.rebuild_vtables();
         Ok(())
     }
 
-    pub fn register_method(&mut self, method: MethodDefinition) -> Result<(), String> {
-        let key = (
-            method.owner_descriptor.clone(),
-            method.name.clone(),
-            method.prototype.clone(),
-        );
-        self.methods.insert(key, method);
-        Ok(())
+    pub fn resolve_method(&self, class_desc: &str, method_name: &str, descriptor: &str) -> Option<MethodSignature> {
+        let mut current = Some(class_desc.to_string());
+        while let Some(c) = current {
+            if let Some(methods) = self.vtable.get(&c) {
+                for m in methods {
+                    if m.name == method_name && m.descriptor == descriptor {
+                        return Some(m.clone());
+                    }
+                }
+            }
+            if let Some(def) = self.classes.get(&c) {
+                current = def.super_class.clone();
+            } else {
+                break;
+            }
+        }
+        None
     }
 
-    pub fn get_class(&self, descriptor: &str) -> Option<&ClassDefinition> {
-        self.classes.get(descriptor)
-    }
-
-    pub fn get_method(&self, owner: &str, name: &str, proto: &str) -> Option<&MethodDefinition> {
-        self.methods.get(&(owner.to_string(), name.to_string(), proto.to_string()))
+    fn rebuild_vtables(&mut self) {
+        let descriptors: Vec<String> = self.classes.keys().cloned().collect();
+        for desc in descriptors {
+            let mut resolved = Vec::new();
+            if let Some(def) = self.classes.get(&desc) {
+                if let Some(ref sup) = def.super_class {
+                    if let Some(parent_vtable) = self.vtable.get(sup) {
+                        resolved.clone_from(parent_vtable);
+                    }
+                }
+                for m in &def.methods {
+                    if let Some(pos) = resolved.iter().position(|existing: &MethodSignature| existing.name == m.name && existing.descriptor == m.descriptor) {
+                        resolved[pos] = m.clone();
+                    } else {
+                        resolved.push(m.clone());
+                    }
+                }
+            }
+            self.vtable.insert(desc, resolved);
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
+tests {
     use super::*;
 
     #[test]
-    fn test_hierarchy_basic() {
+    fn test_hierarchy_inheritance_and_vtable() {
         let mut hierarchy = ClassHierarchy::new();
-        let class_def = ClassDefinition {
-            descriptor: "Ljava/lang/Object;".to_string(),
-            super_descriptor: None,
+        let base = ClassDefinition {
+            descriptor: "LBase;".to_string(),
+            super_class: Some("Ljava/lang/Object;".to_string()),
             interfaces: vec![],
             access_flags: 1,
+            methods: vec![MethodSignature {
+                name: "run".to_string(),
+                descriptor: "()V".to_string(),
+            }],
         };
-        assert!(hierarchy.register_class(class_def).is_ok());
-        assert!(hierarchy.get_class("Ljava/lang/Object;").is_some());
+        let derived = ClassDefinition {
+            descriptor: "LDerived;".to_string(),
+            super_class: Some("LBase;".to_string()),
+            interfaces: vec![],
+            access_flags: 1,
+            methods: vec![MethodSignature {
+                name: "run".to_string(),
+                descriptor: "()V".to_string(),
+            }],
+        };
+        hierarchy.register_class(base).unwrap();
+        hierarchy.register_class(derived).unwrap();
+        let resolved = hierarchy.resolve_method("LDerived;", "run", "()V");
+        assert!(resolved.is_some());
     }
 }
