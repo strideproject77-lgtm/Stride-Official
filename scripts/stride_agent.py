@@ -47,9 +47,6 @@ def send_discord_log(content_text):
 
 
 def query_gemini_engine(orchestration_prompt):
-    connection = http.client.HTTPSConnection(
-        "generativelanguage.googleapis.com", timeout=REQUEST_TIMEOUT
-    )
     payload = json.dumps({
         "contents": [{"parts": [{"text": orchestration_prompt}]}],
         "generationConfig": {
@@ -58,33 +55,62 @@ def query_gemini_engine(orchestration_prompt):
         }
     })
     path = f"/v1beta/models/gemini-3.5-flash-lite:generateContent?key={API_KEY}"
-    connection.request(
-        "POST", path, payload, {"Content-Type": "application/json"}
-    )
-    response = connection.getresponse()
-    response_text = response.read().decode("utf-8")
-    connection.close()
-    if response.status >= 300:
+    retryable_statuses = {429, 500, 502, 503, 504}
+    max_attempts = 5
+
+    for attempt in range(max_attempts):
+        connection = http.client.HTTPSConnection(
+            "generativelanguage.googleapis.com", timeout=REQUEST_TIMEOUT
+        )
+        try:
+            connection.request(
+                "POST", path, payload, {"Content-Type": "application/json"}
+            )
+            response = connection.getresponse()
+            response_text = response.read().decode("utf-8")
+            retry_after = response.getheader("Retry-After")
+            status_code = response.status
+        finally:
+            connection.close()
+
+        if status_code < 300:
+            envelope = json.loads(response_text)
+            candidates = envelope.get("candidates") or []
+            if not candidates:
+                raise RuntimeError(
+                    f"Gemini returned no candidates: {json.dumps(envelope)[:2000]}"
+                )
+            return candidates[0]["content"]["parts"][0]["text"]
+
+        # Capacity spikes and rate limits are transient; retry with bounded backoff.
+        if status_code in retryable_statuses and attempt < max_attempts - 1:
+            try:
+                delay = float(retry_after) if retry_after else 15 * (2 ** attempt)
+            except ValueError:
+                delay = 15 * (2 ** attempt)
+            delay = min(max(delay, 5), 180)
+            send_discord_log(
+                f"Gemini temporarily unavailable (HTTP {status_code}); "
+                f"retry {attempt + 1}/{max_attempts - 1} in {int(delay)}s."
+            )
+            time.sleep(delay)
+            continue
+
         # Avoid forwarding large HTML error pages to Discord.
         try:
             error_payload = json.loads(response_text)
             error_message = (
                 error_payload.get("error", {}).get("message")
                 or error_payload.get("message")
-                or f"HTTP {response.status}"
+                or f"HTTP {status_code}"
             )
         except (json.JSONDecodeError, AttributeError):
-            error_message = f"HTTP {response.status}; response was not JSON"
+            error_message = f"HTTP {status_code}; response was not JSON"
         raise RuntimeError(
-            f"Gemini API returned HTTP {response.status}: {error_message[:500]}"
+            f"Gemini API returned HTTP {status_code}: {error_message[:500]}"
         )
-    envelope = json.loads(response_text)
-    candidates = envelope.get("candidates") or []
-    if not candidates:
-        raise RuntimeError(
-            f"Gemini returned no candidates: {json.dumps(envelope)[:2000]}"
-        )
-    return candidates[0]["content"]["parts"][0]["text"]
+
+    raise RuntimeError("Gemini request exhausted its bounded retry attempts.")
 
 
 def validate_patch(patch):
