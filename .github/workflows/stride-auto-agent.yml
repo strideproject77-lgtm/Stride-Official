@@ -5,35 +5,51 @@ on:
     types: [opened]
   repository_dispatch:
     types: [discord_chat_command]
+  workflow_dispatch:
+
+concurrency:
+  group: stride-autonomous-main
+  cancel-in-progress: false
 
 jobs:
   execute-autonomous-milestones:
+    if: >-
+      github.event_name != 'issues' ||
+      startsWith(github.event.issue.title, '[STRIDE-AUTO]')
     runs-on: ubuntu-latest
+    timeout-minutes: 350
     permissions:
       contents: write
-      issues: write
-    
+      issues: read
+
     steps:
-    - name: Access Repository Source Files
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
+      - name: Checkout main only
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
 
-    - name: Provision Core Systems Native Compiler Primitives
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        toolchain: stable
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-    - name: Set up Execution Runtime Environment 
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.10'
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
 
-    - name: Dispatch Continuous Background Task Worker
-      env:
-        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        DISCORD_STATUS_WEBHOOK: ${{ secrets.DISCORD_STATUS_WEBHOOK }}
-        DISCORD_CHAT_WEBHOOK: ${{ secrets.DISCORD_CHAT_WEBHOOK }}
-        ISSUE_TITLE: ${{ github.event.issue.title || github.event.client_payload.command_title }}
-        ISSUE_BODY: ${{ github.event.issue.body || github.event.client_payload.command_body }}
-      run: python scripts/stride_agent.py
+      - name: Verify required configuration
+        env:
+          GEMINI_API_KEY: \${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "::error::GEMINI_API_KEY secret is missing."
+            exit 1
+          fi
+
+      - name: Run guarded autonomous worker
+        env:
+          GEMINI_API_KEY: \${{ secrets.GEMINI_API_KEY }}
+          DISCORD_STATUS_WEBHOOK: \${{ secrets.DISCORD_STATUS_WEBHOOK }}
+          ISSUE_TITLE: \${{ github.event.issue.title || github.event.client_payload.command_title || 'Manual workflow dispatch' }}
+          ISSUE_BODY: \${{ github.event.issue.body || github.event.client_payload.command_body || 'Inspect the repository and implement the next safe, testable milestone.' }}
+        run: python scripts/stride_agent.py
