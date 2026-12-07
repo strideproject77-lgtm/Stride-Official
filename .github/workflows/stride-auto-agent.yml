@@ -50,6 +50,9 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DISCORD_STATUS_WEBHOOK: ${{ secrets.DISCORD_STATUS_WEBHOOK }}
+          STRIDE_BRIDGE_URL: ${{ secrets.STRIDE_BRIDGE_URL }}
+          STRIDE_BRIDGE_SECRET: ${{ secrets.STRIDE_BRIDGE_SECRET }}
+          GEMINI_MODEL: ${{ github.event.client_payload.model || vars.STRIDE_GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
           ISSUE_TITLE: ${{ github.event.issue.title || github.event.client_payload.command_title || 'Manual workflow dispatch' }}
           ISSUE_BODY: ${{ github.event.issue.body || github.event.client_payload.command_body || 'Inspect the repository and implement the next safe, testable milestone.' }}
         run: python scripts/stride_agent.py
