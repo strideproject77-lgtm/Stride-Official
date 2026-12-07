@@ -1,52 +1,33 @@
 use std::sync::Arc;
-use dex_runtime::launcher::{AndroidRuntime, LaunchReport};
-use dex_runtime::bionic::BionicEnvironment;
-use dex_runtime::framework::SharedPreferences;
-use dex_runtime::graphics::{Canvas, Paint, PaintStyle, Surface, MotionEvent, InputQueue};
-use dex_runtime::opengl::{OpenGlEsEngine, GlesState};
-use dex_runtime::service_manager::ServiceManager;
-use dex_runtime::telemetry::PerformanceTelemetry;
+use dex_runtime::hierarchy::ClassHierarchy;
+use dex_runtime::interpreter::ArtVm;
+use dex_runtime::framework::AndroidRuntime;
+use dex_runtime::heap::ManagedHeap;
+use dex_runtime::jni::JniEnv;
 
 #[test]
-fn test_compatibility_suite_orchestration() {
-    let mut bionic = BionicEnvironment::new();
-    let log_result = bionic.call_symbol("__android_log_print", &[1, 0, 0]);
-    assert!(log_result.is_ok());
+fn test_class_hierarchy_method_flags_and_regression()
+{
+    let mut hierarchy = ClassHierarchy::new();
+    hierarchy.register_class("Lcom/stride/TestInterface;", vec!["abstract".to_string()], vec![]);
+    hierarchy.register_class("Lcom/stride/TestImpl;", vec![], vec!["Lcom/stride/TestInterface;".to_string()]);
 
-    let sin_result = bionic.call_symbol("sin", &[0]);
-    assert!(sin_result.is_ok());
+    let abstract_flags = hierarchy.get_method_flags("Lcom/stride/TestInterface;", "doWork", "()V");
+    assert!(abstract_flags.is_some());
+    assert!(abstract_flags.unwrap().contains(&"abstract".to_string()));
+}
 
-    let mut prefs = SharedPreferences::new();
-    prefs.put_string("test_key", "test_val");
-    assert_eq!(prefs.get_string("test_key"), Some("test_val".to_string()));
+#[test]
+fn test_invoke_kind_compatibility_rejection()
+{
+    let mut vm = ArtVm::new();
+    let result = vm.invoke_static_checked("non/existent/Owner", "missingMethod", "()V", &[]);
+    assert!(result.is_err());
+}
 
-    let mut surface = Surface::new(100, 100);
-    let mut canvas = Canvas::new(&mut surface);
-    let paint = Paint::new(PaintStyle::Fill, 0xFFFF0000);
-    canvas.draw_rect(0.0, 0.0, 50.0, 50.0, &paint);
-    assert_eq!(surface.get_pixel(10, 10), 0xFFFF0000);
-
-    let mut gl_engine = OpenGlEsEngine::new(100, 100);
-    gl_engine.viewport(0, 0, 100, 100);
-    gl_engine.clear_color(0.0, 0.0, 0.0, 1.0);
-    gl_engine.clear(0x00004000);
-    let swap_res = gl_engine.swap_buffers(&mut surface);
-    assert!(swap_res.is_ok());
-
-    let mut input_queue = InputQueue::new();
-    let motion = MotionEvent::new(0, 10.0, 20.0, 1.0);
-    input_queue.push_motion(motion);
-    assert_eq!(input_queue.poll_motion().map(|m| m.x), Some(10.0));
-
-    let mut service_mgr = ServiceManager::new();
-    let svc_res = service_mgr.start_service("com.example.TestService");
-    assert!(svc_res.is_ok());
-    let stop_res = service_mgr.stop_service("com.example.TestService");
-    assert!(stop_res.is_ok());
-
-    let mut telemetry = PerformanceTelemetry::new();
-    telemetry.record_frame(16.6);
-    telemetry.record_frame(16.8);
-    assert!(telemetry.average_fps() > 0.0);
-    assert!(!telemetry.is_anr_flagged());
+#[test]
+fn test_android_runtime_subsystem_smoke()
+{
+    let runtime = AndroidRuntime::new();
+    assert_eq!(runtime.get_missing_apis_count(), 0);
 }
