@@ -3,8 +3,6 @@
 import json
 import os
 import re
-import subprocess
-import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -154,18 +152,17 @@ def main():
             comment(issue_number, "Task received. Another Stride worker is already running; this task will be started after that run finishes. Keep this Control Room open for status updates.")
             return 0
         comment(issue_number, "Task accepted. Starting the real Stride agent on main.\n\nTask: %s" % argument[:2500])
-        env = os.environ.copy()
-        env["STRIDE_CONTROL_ISSUE"] = str(issue_number)
-        env["STRIDE_START_COMMENT_ID"] = str(comment_data.get("id", 0))
-        env["STRIDE_TASK_TEXT"] = argument
-        env["ISSUE_TITLE"] = "GitHub Control Room task"
-        env["ISSUE_BODY"] = argument
-        completed = subprocess.run([sys.executable, "scripts/stride_agent.py"], env=env, check=False)
-        if completed.returncode == 0:
-            comment(issue_number, "Stride agent finished its execution window. Check the commits and validation reports above.")
-        else:
-            comment(issue_number, "Stride agent exited with code %s. Review the preceding diagnostics before retrying." % completed.returncode)
-        return completed.returncode
+        request("POST", "/repos/%s/dispatches" % REPOSITORY, {
+            "event_type": "stride_github_task",
+            "client_payload": {
+                "issue_number": issue_number,
+                "comment_id": comment_data.get("id", 0),
+                "task": argument,
+                "requested_by": actor.get("login", "unknown")
+            }
+        })
+        comment(issue_number, "Task dispatched to GitHub Actions. Worker will run on main and report progress in this Control Room.")
+        return 0
     comment(issue_number, "Unknown command. Use /stride help to see available commands.")
     return 0
 
