@@ -1,9 +1,6 @@
-// SPDX-License-Identifier: MIT
+use std::collections::HashMap;
+use std::sync::Arc;
+use crate::hierarchy::ClassHierarchy;
 
-pub struct ClassLoader;
-
-impl ClassLoader {
-    pub fn new() -> Self {
-        Self
-    }
-}
+#[derive(Debug, Clone)]
+""}
