@@ -190,9 +190,9 @@ def query_gemini_engine(orchestration_prompt):
 def validate_patch(patch):
     if not isinstance(patch, dict):
         raise ValueError("AI response must be a JSON object")
-    if not all(key in patch for key in ("discord_status", "filepath", "code")):
+    if not all(key in patch for key in ("summary", "filepath", "code")):
         raise ValueError("AI response is missing required fields")
-    if not isinstance(patch["discord_status"], str) or not patch["discord_status"].strip():
+    if not isinstance(patch["summary"], str) or not patch["summary"].strip():
         raise ValueError("Patch status must be a non-empty string")
     if not isinstance(patch["filepath"], str) or not isinstance(patch["code"], str):
         raise ValueError("Patch filepath and code must be strings")
@@ -310,14 +310,14 @@ Current task:
 {override_instruction}
 
 Hard constraints:
-- Return exactly one JSON object with keys discord_status, filepath, code.
+- Return exactly one JSON object with keys summary, filepath, code.
 - filepath must be one Rust file under runtime-rust/src/ or runtime-rust/tests/.
 - Return the complete contents of that one file, not a diff.
 - Do not modify workflows, scripts, secrets, build configuration, or unrelated files.
 - Do not claim tests passed; the runner will execute cargo check and cargo test.
 - If the task cannot be implemented safely in one file, choose a smaller valid milestone.
 JSON format:
-{{"discord_status":"short implementation summary","filepath":"runtime-rust/src/example.rs","code":"complete Rust source"}}
+{{"summary":"short implementation summary","filepath":"runtime-rust/src/example.rs","code":"complete Rust source"}}
 """
         try:
             raw = query_gemini_engine(prompt)
@@ -335,7 +335,7 @@ JSON format:
             if not passed:
                 rollback_target(target)
                 send_status(
-                    f"Validation failed; patch rolled back.\n{patch['discord_status']}\n"
+                    f"Validation failed; patch rolled back.\n{patch['summary']}\n"
                     f"{diagnostics[-5000:]}"
                 )
                 override_instruction = (
@@ -359,7 +359,7 @@ JSON format:
             run_command(["git", "config", "user.name", "Stride Cloud Engineer"])
             run_command(["git", "config", "user.email", "engineer@stride.internal"])
             commit = run_command(
-                ["git", "commit", "-m", f"auto-patch: {patch['discord_status'][:120]}"]
+                ["git", "commit", "-m", f"auto-patch: {patch['summary'][:120]}"]
             )
             if commit.returncode != 0:
                 rollback_target(target)
@@ -419,7 +419,7 @@ JSON format:
 
             send_status(
                 f"Committed to main after cargo check and cargo test passed.\n"
-                f"Milestone: {patch['discord_status']}\n{diagnostics}"
+                f"Milestone: {patch['summary']}\n{diagnostics}"
             )
             override_instruction = (
                 "Continue with the next highest-priority compatibility milestone. "
