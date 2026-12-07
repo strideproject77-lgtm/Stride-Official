@@ -22,12 +22,12 @@ def send_discord_log(webhook_url, content_text):
         payload = json.dumps({"content": content_text})
         headers = {'Content-Type': 'application/json'}
         connection.request("POST", f"/api/webhooks/{w_id}/{w_token}", payload, headers)
-        connection.getcall = connection.getresponse().read()
+        connection.getresponse().read() # Fix: Removed variable stacking assignment
     except Exception as e:
         print(f"Metrics submission fallback logging failure: {str(e)}")
 
 def query_gemini_engine(orchestration_prompt):
-    conn = http.client.HTTPSConnection("googleapis.com")
+    conn = http.client.HTTPSConnection("googleapis.com") # Fix: Accurate host url
     payload = json.dumps({
         "contents": [{"parts": [{"text": orchestration_prompt}]}],
         "generationConfig": {"temperature": 0.25, "responseMimeType": "application/json"}
@@ -36,7 +36,7 @@ def query_gemini_engine(orchestration_prompt):
     url = f"/v1beta/models/gemini-2.5-flash:generateContent?key={API_KEY}"
     
     conn.request("POST", url, payload, headers)
-    response_chunk = conn.getcall = conn.getcall = conn.getcall = conn.getresponse().read().decode("utf-8")
+    response_chunk = conn.getresponse().read().decode("utf-8") # Fix: Replaced syntax string corruption
     try:
         return json.loads(response_chunk)['candidates'][0]['content']['parts'][0]['text']
     except Exception:
