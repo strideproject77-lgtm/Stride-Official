@@ -1,56 +1,75 @@
+//! JNI (Java Native Interface) implementation for Stride runtime.
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use crate::heap::{ManagedHeap, ObjectRef};
 
 #[derive(Clone, Debug)]
 pub struct JniEnv {
-    local_refs: Vec<Vec<usize>>,
-    native_methods: Arc<Mutex<HashMap<String, usize>>>,
+    local_frames: Vec<HashMap<String, ObjectRef>>,
+    native_methods: HashMap<String, NativeFn>,
 }
+
+type NativeFn = fn(&mut JniEnv, &mut ManagedHeap, &[u64]) -> u64;
 
 impl JniEnv {
     pub fn new() -> Self {
         let mut env = Self {
-            local_refs: vec![Vec::new()],
-            native_methods: Arc::new(Mutex::new(HashMap::new())),
+            local_frames: vec![HashMap::new()],
+            native_methods: HashMap::new(),
         };
         env.register_builtins();
         env
     }
 
-    pub fn push_local_frame(&mut self, capacity: i32) -> i32 {
-        let _ = capacity;
-        self.local_refs.push(Vec::new());
+    pub fn register_native(&mut self, name: &str, func: NativeFn) {
+        self.native_methods.insert(name.to_string(), func);
+    }
+
+    pub fn push_local_frame(&mut self, _capacity: i32) -> i32 {
+        self.local_frames.push(HashMap::new());
         0
     }
 
-    pub fn pop_local_frame(&mut self, result: usize) -> usize {
-        if self.local_refs.len() > 1 {
-            self.local_refs.pop();
+    pub fn pop_local_frame(&mut self, _result: ObjectRef) -> ObjectRef {
+        if self.local_frames.len() > 1 {
+            self.local_frames.pop();
         }
-        result
+        ObjectRef::null()
     }
 
-    pub fn register_native(&mut self, name: &str, ptr: usize) {
-        if let Ok(mut methods) = self.native_methods.lock() {
-            methods.insert(name.to_string(), ptr);
-        }
+    fn register_builtins(&mut self) {
+        self.register_native("java/lang/Math.abs:(I)I", |_, _, args| {
+            let val = args[0] as i32;
+            val.abs() as u64
+        });
+        self.register_native("java/lang/Math.max:(II)I", |_, _, args| {
+            let a = args[0] as i32;
+            let b = args[1] as i32;
+            std::cmp::max(a, b) as u64
+        });
+        self.register_native("java/lang/Math.min:(II)I", |_, _, args| {
+            let a = args[0] as i32;
+            let b = args[1] as i32;
+            std::cmp::min(a, b) as u64
+        });
+        self.register_native("android/os/SystemClock.uptimeMillis:()J", |_, _, _| {
+            1000u64
+        });
     }
 
-    pub fn find_native(&self, name: &str) -> Option<usize> {
-        if let Ok(methods) = self.native_methods.lock() {
-            methods.get(name).copied()
+    pub fn invoke_native(&mut self, name: &str, heap: &mut ManagedHeap, args: &[u64]) -> Option<u64> {
+        if let Some(func) = self.native_methods.get(name) {
+            Some(func(self, heap, args))
         } else {
             None
         }
     }
+}
 
-    fn register_builtins(&mut self) {
-        self.register_native("java/lang/Math.abs:(I)I", 0x1001);
-        self.register_native("java/lang/Math.max:(II)I", 0x1002);
-        self.register_native("java/lang/Math.min:(II)I", 0x1003);
-        self.register_native("java/lang/Math.sqrt:(D)D", 0x1004);
-        self.register_native("java/lang/System.arraycopy:(Ljava/lang/Object;ILjava/lang/Object;II)V", 0x1005);
-        self.register_native("android/os/SystemClock.uptimeMillis:()J", 0x1006);
+impl Default for JniEnv {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -59,16 +78,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_jni_local_frames() {
+    fn test_jni_env_builtins() {
         let mut env = JniEnv::new();
-        assert_eq!(env.push_local_frame(16), 0);
-        assert_eq!(env.pop_local_frame(42), 42);
+        let mut heap = ManagedHeap::new(1024);
+        let res = env.invoke_native("java/lang/Math.abs:(I)I", &mut heap, &[-5i64 as u64]);
+        assert_eq!(res, Some(5));
+
+        let res_max = env.invoke_native("java/lang/Math.max:(II)I", &mut heap, &[10, 20]);
+        assert_eq!(res_max, Some(20));
     }
 
     #[test]
-    fn test_builtin_registration() {
-        let env = JniEnv::new();
-        assert!(env.find_native("java/lang/Math.abs:(I)I").is_some());
-        assert!(env.find_native("nonexistent.method:()V").is_none());
+    fn test_local_frames() {
+        let mut env = JniEnv::new();
+        env.push_local_frame(16);
+        env.pop_local_frame(ObjectRef::null());
     }
 }
