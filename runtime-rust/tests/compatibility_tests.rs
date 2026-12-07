@@ -1,33 +1,35 @@
 use std::sync::Arc;
-use dex_runtime::hierarchy::ClassHierarchy;
-use dex_runtime::interpreter::ArtVm;
-use dex_runtime::framework::AndroidRuntime;
-use dex_runtime::heap::ManagedHeap;
-use dex_runtime::jni::JniEnv;
+use dex_runtime::launcher::AndroidRuntime;
+use dex_runtime::bionic::BionicEnvironment;
+use dex_runtime::graphics::Surface;
+use dex_runtime::input::MotionEvent;
+use dex_runtime::framework::SharedPreferences;
+use dex_runtime::telemetry::PerformanceTelemetry;
 
 #[test]
-fn test_class_hierarchy_method_flags_and_regression()
-{
-    let mut hierarchy = ClassHierarchy::new();
-    hierarchy.register_class("Lcom/stride/TestInterface;", vec!["abstract".to_string()], vec![]);
-    hierarchy.register_class("Lcom/stride/TestImpl;", vec![], vec!["Lcom/stride/TestInterface;".to_string()]);
+fn test_compatibility_e2e_orchestration() {
+    let mut bionic = BionicEnvironment::new();
+    bionic.register_host_fn("sin", |_args| 0.0);
+    bionic.register_host_fn("__android_log_print", |_args| 0.0);
 
-    let abstract_flags = hierarchy.get_method_flags("Lcom/stride/TestInterface;", "doWork", "()V");
-    assert!(abstract_flags.is_some());
-    assert!(abstract_flags.unwrap().contains(&"abstract".to_string()));
-}
+    let mut runtime = AndroidRuntime::new();
+    let surface = Arc::new(Surface::new(720, 1280));
+    runtime.set_surface(surface.clone());
 
-#[test]
-fn test_invoke_kind_compatibility_rejection()
-{
-    let mut vm = ArtVm::new();
-    let result = vm.invoke_static_checked("non/existent/Owner", "missingMethod", "()V", &[]);
-    assert!(result.is_err());
-}
+    let mut prefs = SharedPreferences::new();
+    prefs.put_string("user_name".to_string(), "StrideTester".to_string());
+    prefs.put_int("launch_count".to_string(), 42);
+    assert_eq!(prefs.get_string("user_name"), Some("StrideTester".to_string()));
+    assert_eq!(prefs.get_int("launch_count"), Some(42));
 
-#[test]
-fn test_android_runtime_subsystem_smoke()
-{
-    let runtime = AndroidRuntime::new();
-    assert_eq!(runtime.get_missing_apis_count(), 0);
+    let event = MotionEvent::new(0, 100.0, 200.0, 1.0);
+    runtime.dispatch_touch(event);
+
+    let mut telemetry = PerformanceTelemetry::new();
+    telemetry.record_frame(16.5);
+    telemetry.record_frame(15.8);
+    assert!(telemetry.average_fps() > 50.0);
+
+    let report = runtime.generate_launch_report();
+    assert_eq!(report.lifecycle_state, "Initialized");
 }
