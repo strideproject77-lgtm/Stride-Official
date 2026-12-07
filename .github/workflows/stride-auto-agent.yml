@@ -1,0 +1,39 @@
+name: Stride Autonomous Workspace Synchronization Engine
+
+on:
+  issues:
+    types: [opened]
+  repository_dispatch:
+    types: [discord_chat_command]
+
+jobs:
+  execute-autonomous-milestones:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    
+    steps:
+    - name: Access Repository Source Files
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Provision Core Systems Native Compiler Primitives
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        toolchain: stable
+
+    - name: Set up Execution Runtime Environment 
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.10'
+
+    - name: Dispatch Continuous Background Task Worker
+      env:
+        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        DISCORD_STATUS_WEBHOOK: ${{ secrets.DISCORD_STATUS_WEBHOOK }}
+        DISCORD_CHAT_WEBHOOK: ${{ secrets.DISCORD_CHAT_WEBHOOK }}
+        ISSUE_TITLE: ${{ github.event.issue.title || github.event.client_payload.command_title }}
+        ISSUE_BODY: ${{ github.event.issue.body || github.event.client_payload.command_body }}
+      run: python scripts/stride_agent.py
