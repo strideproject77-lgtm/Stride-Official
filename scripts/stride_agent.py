@@ -326,11 +326,55 @@ JSON format:
                 rollback_target(target)
                 raise RuntimeError(commit.stderr[-4000:])
 
-            push = run_command(["git", "push", "origin", "HEAD:main"])
-            if push.returncode != 0:
+            push = None
+            for push_attempt in range(3):
+                push = run_command(["git", "push", "origin", "HEAD:main"])
+                if push.returncode == 0:
+                    break
+
+                # Another main-branch writer may have advanced origin after checkout.
+                # Rebase only; never force-push or overwrite remote work.
                 send_discord_log(
-                    "Validated commit was created locally but push to main failed. "
-                    "Worker will stop; inspect Actions logs.\n" + push.stderr[-3000:]
+                    f"main advanced during worker execution; safely syncing before "
+                    f"push (attempt {push_attempt + 1}/3)."
+                )
+                fetch = run_command(["git", "fetch", "origin", "main"])
+                if fetch.returncode != 0:
+                    break
+                rebase = run_command(["git", "rebase", "origin/main"])
+                if rebase.returncode != 0:
+                    run_command(["git", "rebase", "--abort"])
+                    send_discord_log(
+                        "Push stopped safely: the local Rust patch conflicts with newer "
+                        "main changes. No force-push was attempted.\n"
+                        + rebase.stderr[-2500:]
+                    )
+                    return 1
+
+                # Remote commits may change dependencies or runtime code; validate
+                # the rebased tree again before publishing it.
+                check = run_command(
+                    ["cargo", "check", "--manifest-path", "runtime-rust/Cargo.toml"],
+                    timeout=COMMAND_TIMEOUT,
+                )
+                tests = run_command(
+                    ["cargo", "test", "--manifest-path", "runtime-rust/Cargo.toml", "--no-fail-fast"],
+                    timeout=COMMAND_TIMEOUT,
+                ) if check.returncode == 0 else None
+                if check.returncode != 0 or tests is None or tests.returncode != 0:
+                    run_command(["git", "rebase", "--abort"])
+                    details = (check.stderr + (tests.stderr if tests else ""))[-3500:]
+                    send_discord_log(
+                        "Push stopped safely: rebased main failed Rust validation; "
+                        "remote was left untouched.\n" + details
+                    )
+                    return 1
+
+            if push is None or push.returncode != 0:
+                send_discord_log(
+                    "Push to main still failed after three safe fetch/rebase attempts. "
+                    "No force-push was attempted. Worker stopped.\n"
+                    + (push.stderr[-2500:] if push else "No push attempt was made.")
                 )
                 return 1
 
