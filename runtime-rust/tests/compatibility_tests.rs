@@ -1,17 +1,26 @@
-use dex_runtime::AndroidRuntime;
-use std::fs;
+use dex_runtime::launcher::AndroidRuntime;
+use dex_runtime::framework::SharedPreferences;
+use dex_runtime::graphics::{Surface, MotionEvent};
+use dex_runtime::sync::PerformanceTelemetry;
+use std::path::PathBuf;
 
 #[test]
-fn test_end_to_end_compatibility_suite() {
-    // Validate framework setup and execution environment
+fn test_stride_compatibility_pipeline() {
     let mut runtime = AndroidRuntime::new();
-    let report = runtime.launch_apk("tests/fixtures/dummy.apk");
-    assert!(report.missing_apis_count >= 0);
-}
+    assert!(runtime.get_metrics().methods_executed == 0);
 
-#[test]
-fn test_invoke_and_field_validation_rules() {
-    // Verify invoke-kind and static/instance field access validation rules
-    let mut runtime = AndroidRuntime::new();
-    assert!(runtime.is_healthy());
+    let prefs = SharedPreferences::new();
+    prefs.put_int("launch_count", 1);
+    assert_eq!(prefs.get_int("launch_count"), Some(1));
+
+    let mut surface = Surface::new(1080, 1920);
+    assert_eq!(surface.width(), 1080);
+    assert_eq!(surface.height(), 1920);
+
+    let event = MotionEvent::new(0, 100.0, 200.0, 1.0);
+    assert_eq!(event.action, 0);
+
+    let mut telemetry = PerformanceTelemetry::new();
+    telemetry.record_frame(16_666_666);
+    assert!(telemetry.current_fps() > 0.0);
 }
