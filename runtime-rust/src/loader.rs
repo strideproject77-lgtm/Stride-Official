@@ -1,27 +1,24 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use dex_inspector::classes::{ClassInventory, EncodedMethod, EncodedField};
-use crate::hierarchy::{ClassHierarchy, MethodId, FieldId};
-use crate::heap::ManagedHeap;
-use crate::interpreter::ArtVm;
-use crate::exceptions::RuntimeStackTrace;
 
-#[derive(Clone, Debug)]
-pub struct MethodCode {
-    pub owner_descriptor: String,
-    pub name: String,
+use crate::classes::{ClassInventory, EncodedMethod};
+use crate::hierarchy::{ClassHierarchy, MethodSignature};
+use crate::interpreter::MethodCode;
+
+#[derive(Debug, Clone)]
+pub struct LoadedClass {
     pub descriptor: String,
+    pub super_descriptor: Option<String>,
+    pub interfaces: Vec<String>,
     pub access_flags: u32,
-    pub registers_size: u16,
-    pub ins_size: u16,
-    pub outs_size: u16,
-    pub instructions: Vec<u16>,
-    pub try_handlers: Vec<crate::exceptions::TryCatchHandler>,
+    pub direct_methods: Vec<EncodedMethod>,
+    pub virtual_methods: Vec<EncodedMethod>,
+    pub code_map: HashMap<MethodSignature, MethodCode>,
 }
 
 pub struct AppClassLoader {
-    inventories: Vec<ClassInventory>,
-    methods: HashMap<String, MethodCode>,
+    inventories: Vec<Arc<ClassInventory>>,
+    classes: HashMap<String, LoadedClass>,
     hierarchy: ClassHierarchy,
 }
 
@@ -29,121 +26,94 @@ impl AppClassLoader {
     pub fn new() -> Self {
         Self {
             inventories: Vec::new(),
-            methods: HashMap::new(),
+            classes: HashMap::new(),
             hierarchy: ClassHierarchy::new(),
         }
     }
 
-    pub fn add_dex(&mut self, inventory: ClassInventory) {
-        for class in &inventory.classes {
-            self.hierarchy.register_class(
-                class.descriptor.clone(),
-                class.super_descriptor.clone(),
-                class.interfaces.clone(),
-            );
-
-            for method in &class.direct_methods {
-                let key = format!("{}->{}{}", class.descriptor, method.name, method.prototype);
-                let code = MethodCode {
-                    owner_descriptor: class.descriptor.clone(),
-                    name: method.name.clone(),
-                    descriptor: method.prototype.clone(),
-                    access_flags: method.access_flags,
-                    registers_size: method.registers_size,
-                    ins_size: method.ins_size,
-                    outs_size: method.outs_size,
-                    instructions: method.instructions.clone(),
-                    try_handlers: method.try_handlers.clone(),
-                };
-                self.methods.insert(key, code);
-
-                self.hierarchy.register_method(MethodId {
-                    owner: class.descriptor.clone(),
-                    name: method.name.clone(),
-                    prototype: method.prototype.clone(),
-                    access_flags: method.access_flags,
-                });
-            }
-
-            for method in &class.virtual_methods {
-                let key = format!("{}->{}{}", class.descriptor, method.name, method.prototype);
-                let code = MethodCode {
-                    owner_descriptor: class.descriptor.clone(),
-                    name: method.name.clone(),
-                    descriptor: method.prototype.clone(),
-                    access_flags: method.access_flags,
-                    registers_size: method.registers_size,
-                    ins_size: method.ins_size,
-                    outs_size: method.outs_size,
-                    instructions: method.instructions.clone(),
-                    try_handlers: method.try_handlers.clone(),
-                };
-                self.methods.insert(key, code);
-
-                self.hierarchy.register_method(MethodId {
-                    owner: class.descriptor.clone(),
-                    name: method.name.clone(),
-                    prototype: method.prototype.clone(),
-                    access_flags: method.access_flags,
-                });
-            }
-
-            for field in &class.static_fields {
-                self.hierarchy.register_field(FieldId {
-                    owner: class.descriptor.clone(),
-                    name: field.name.clone(),
-                    descriptor: field.descriptor.clone(),
-                    access_flags: field.access_flags,
-                    is_static: true,
-                });
-            }
-
-            for field in &class.instance_fields {
-                self.hierarchy.register_field(FieldId {
-                    owner: class.descriptor.clone(),
-                    name: field.name.clone(),
-                    descriptor: field.descriptor.clone(),
-                    access_flags: field.access_flags,
-                    is_static: false,
-                });
-            }
-        }
-
+    pub fn add_inventory(&mut self, inventory: Arc<ClassInventory>) {
         self.inventories.push(inventory);
     }
 
-    pub fn get_method_code(&self, owner: &str, name: &str, proto: &str) -> Option<&MethodCode> {
-        let key = format!("{}->{}{}", owner, name, proto);
-        if let Some(code) = self.methods.get(&key) {
-            return Some(code);
+    pub fn load_classes(&mut self) -> Result<usize, String> {
+        let mut count = 0;
+        let mut to_load = Vec::new();
+
+        for inv in &self.inventories {
+            for cls in inv.classes() {
+                to_load.push((
+                    cls.descriptor.clone(),
+                    cls.super_descriptor.clone(),
+                    cls.interfaces.clone(),
+                    cls.access_flags,
+                    cls.direct_methods.clone(),
+                    cls.virtual_methods.clone(),
+                ));
+            }
         }
-        if let Some(parent) = self.hierarchy.get_superclass(owner) {
-            return self.get_method_code(&parent, name, proto);
+
+        for (descriptor, super_descriptor, interfaces, access_flags, direct_methods, virtual_methods) in to_load {
+            if self.classes.contains_key(&descriptor) {
+                continue;
+            }
+
+            let mut code_map = HashMap::new();
+
+            for m in &direct_methods {
+                let sig = MethodSignature {
+                    name: m.name.clone(),
+                    prototype: m.prototype.clone(),
+                };
+                if let Some(code) = &m.code {
+                    code_map.insert(sig, code.clone());
+                }
+            }
+
+            for m in &virtual_methods {
+                let sig = MethodSignature {
+                    name: m.name.clone(),
+                    prototype: m.prototype.clone(),
+                };
+                if let Some(code) = &m.code {
+                    code_map.insert(sig, code.clone());
+                }
+            }
+
+            self.hierarchy.register_class(
+                descriptor.clone(),
+                super_descriptor.clone(),
+                interfaces.clone(),
+                access_flags,
+            )?;
+
+            let loaded = LoadedClass {
+                descriptor: descriptor.clone(),
+                super_descriptor,
+                interfaces,
+                access_flags,
+                direct_methods,
+                virtual_methods,
+                code_map,
+            };
+
+            self.classes.insert(descriptor, loaded);
+            count += 1;
         }
-        None
+
+        Ok(count)
     }
 
-    pub fn get_hierarchy(&self) -> &ClassHierarchy {
+    pub fn get_class(&self, descriptor: &str) -> Option<&LoadedClass> {
+        self.classes.get(descriptor)
+    }
+
+    pub fn hierarchy(&self) -> &ClassHierarchy {
         &self.hierarchy
-    }
-
-    pub fn run_clinit(&self, class_descriptor: &str, heap: &mut ManagedHeap) -> Result<(), String> {
-        if let Some(code) = self.get_method_code(class_descriptor, "<clinit>", "()V") {
-            let mut vm = ArtVm::new(code.registers_size as usize);
-            let mut stack = RuntimeStackTrace::new();
-            vm.execute(code, self, heap, &mut stack)?;
-        }
-        Ok(())
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_loader_basic() {
-        let mut loader = AppClassLoader::new();
-        assert_eq!(loader.methods.len(), 0);
+impl Default for AppClassLoader {
+    fn default() -> Self {
+        Self::new()
     }
 }
