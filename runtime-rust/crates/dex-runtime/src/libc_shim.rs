@@ -123,6 +123,10 @@ pub struct LibcState {
     pub sys: crate::libc_sys::SysState,
     /// `FILE*` streams and the guest address of the std stream table.
     pub stdio: crate::libc_stdio::StdioState,
+    /// Environment, signal mask, locale and resolver state for `libc_posix`.
+    pub posix: crate::libc_posix::PosixState,
+    /// OpenGL ES object layer for `libGLESv2.so` imports.
+    pub gles: crate::gles_api::GlesObjects,
 }
 
 impl LibcState {
