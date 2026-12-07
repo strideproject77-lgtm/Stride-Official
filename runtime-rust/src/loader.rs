@@ -1,119 +1,64 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-
-use crate::classes::{ClassInventory, EncodedMethod};
-use crate::hierarchy::{ClassHierarchy, MethodSignature};
+use crate::hierarchy::ClassHierarchy;
 use crate::interpreter::MethodCode;
 
 #[derive(Debug, Clone)]
 pub struct LoadedClass {
     pub descriptor: String,
     pub super_descriptor: Option<String>,
-    pub interfaces: Vec<String>,
+    pub methods: HashMap<String, MethodCode>,
     pub access_flags: u32,
-    pub direct_methods: Vec<EncodedMethod>,
-    pub virtual_methods: Vec<EncodedMethod>,
-    pub code_map: HashMap<MethodSignature, MethodCode>,
 }
 
 pub struct AppClassLoader {
-    inventories: Vec<Arc<ClassInventory>>,
-    classes: HashMap<String, LoadedClass>,
-    hierarchy: ClassHierarchy,
+    pub loaded_classes: HashMap<String, LoadedClass>,
+    pub hierarchy: ClassHierarchy,
 }
 
 impl AppClassLoader {
     pub fn new() -> Self {
         Self {
-            inventories: Vec::new(),
-            classes: HashMap::new(),
+            loaded_classes: HashMap::new(),
             hierarchy: ClassHierarchy::new(),
         }
     }
 
-    pub fn add_inventory(&mut self, inventory: Arc<ClassInventory>) {
-        self.inventories.push(inventory);
+    pub fn register_class(&mut self, class: LoadedClass) -> Result<(), String> {
+        let desc = class.descriptor.clone();
+        if self.loaded_classes.contains_key(&desc) {
+            return Err(format!("Class already loaded: {}", desc));
+        }
+        self.hierarchy.register_class(desc.clone(), class.super_descriptor.clone(), class.access_flags);
+        self.loaded_classes.insert(desc, class);
+        Ok(())
     }
 
-    pub fn load_classes(&mut self) -> Result<usize, String> {
-        let mut count = 0;
-        let mut to_load = Vec::new();
-
-        for inv in &self.inventories {
-            for cls in inv.classes() {
-                to_load.push((
-                    cls.descriptor.clone(),
-                    cls.super_descriptor.clone(),
-                    cls.interfaces.clone(),
-                    cls.access_flags,
-                    cls.direct_methods.clone(),
-                    cls.virtual_methods.clone(),
-                ));
+    pub fn get_method(&self, class_descriptor: &str, method_name: &str, proto: &str) -> Option<&MethodCode> {
+        let key = format!("{}->{}{}", class_descriptor, method_name, proto);
+        if let Some(cls) = self.loaded_classes.get(class_descriptor) {
+            if let Some(m) = cls.methods.get(&key) {
+                return Some(m);
             }
         }
-
-        for (descriptor, super_descriptor, interfaces, access_flags, direct_methods, virtual_methods) in to_load {
-            if self.classes.contains_key(&descriptor) {
-                continue;
-            }
-
-            let mut code_map = HashMap::new();
-
-            for m in &direct_methods {
-                let sig = MethodSignature {
-                    name: m.name.clone(),
-                    prototype: m.prototype.clone(),
-                };
-                if let Some(code) = &m.code {
-                    code_map.insert(sig, code.clone());
-                }
-            }
-
-            for m in &virtual_methods {
-                let sig = MethodSignature {
-                    name: m.name.clone(),
-                    prototype: m.prototype.clone(),
-                };
-                if let Some(code) = &m.code {
-                    code_map.insert(sig, code.clone());
-                }
-            }
-
-            self.hierarchy.register_class(
-                descriptor.clone(),
-                super_descriptor.clone(),
-                interfaces.clone(),
-                access_flags,
-            )?;
-
-            let loaded = LoadedClass {
-                descriptor: descriptor.clone(),
-                super_descriptor,
-                interfaces,
-                access_flags,
-                direct_methods,
-                virtual_methods,
-                code_map,
-            };
-
-            self.classes.insert(descriptor, loaded);
-            count += 1;
-        }
-
-        Ok(count)
-    }
-
-    pub fn get_class(&self, descriptor: &str) -> Option<&LoadedClass> {
-        self.classes.get(descriptor)
-    }
-
-    pub fn hierarchy(&self) -> &ClassHierarchy {
-        &self.hierarchy
+        None
     }
 }
 
-impl Default for AppClassLoader {
-    fn default() -> Self {
-        Self::new()
+#[cfg(test)]
+tests {
+    use super::*;
+
+    #[test]
+    test_loader_registration() {
+        let mut loader = AppClassLoader::new();
+        let cls = LoadedClass {
+            descriptor: "Lcom/stride/Test;".to_string(),
+            super_descriptor: Some("Ljava/lang/Object;".to_string()),
+            methods: HashMap::new(),
+            access_flags: 1,
+        };
+        assert!(loader.register_class(cls).is_ok());
+        assert!(loader.loaded_classes.contains_key("Lcom/stride/Test;"));
     }
 }
