@@ -57,7 +57,7 @@ def query_gemini_engine(orchestration_prompt):
             "responseMimeType": "application/json"
         }
     })
-    path = f"/v1beta/models/gemini-2.5-flash:generateContent?key={API_KEY}"
+    path = f"/v1beta/models/gemini-3.5-flash-lite:generateContent?key={API_KEY}"
     connection.request(
         "POST", path, payload, {"Content-Type": "application/json"}
     )
