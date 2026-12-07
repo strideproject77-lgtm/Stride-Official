@@ -42,24 +42,23 @@ def comment(issue_number, body):
     request("POST", "/repos/%s/issues/%s/comments" % (REPOSITORY, issue_number), {"body": body[:60000]})
 
 
-def get_variable(name):
-    try:
-        return request("GET", "/repos/%s/actions/variables/%s" % (REPOSITORY, name)).get("value")
-    except RuntimeError as exc:
-        if "HTTP 404" in str(exc):
-            return None
-        raise
-
-
-def set_variable(name, value):
-    path = "/repos/%s/actions/variables/%s" % (REPOSITORY, name)
-    payload = {"name": name, "value": value}
-    try:
-        request("PATCH", path, {"value": value})
-    except RuntimeError as exc:
-        if "HTTP 404" not in str(exc):
-            raise
-        request("POST", "/repos/%s/actions/variables" % REPOSITORY, payload)
+def get_current_model(issue_number):
+    comments = request(
+        "GET",
+        "/repos/%s/issues/%s/comments?per_page=100&sort=created&direction=desc"
+        % (REPOSITORY, issue_number),
+    ) or []
+    for item in comments:
+        actor = item.get("user") or {}
+        if actor.get("login", "").endswith("[bot]"):
+            continue
+        if item.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR"):
+            continue
+        body = (item.get("body") or "").strip()
+        match = re.match(r"(?is)^/stride\\s+model\\s+(gemini-[a-zA-Z0-9._-]{2,80})\\s*$", body)
+        if match:
+            return match.group(1)
+    return DEFAULT_MODEL
 
 
 def validate_model(model):
@@ -128,7 +127,7 @@ def main():
         comment(issue_number, "Stride commands: /stride task <instruction>, /stride status, /stride model <Gemini model ID>, /stride pause, /stride resume, /stride stop.")
         return 0
     if command == "status":
-        model = get_variable("STRIDE_GEMINI_MODEL") or DEFAULT_MODEL
+        model = get_current_model(issue_number)
         runs = request("GET", "/repos/%s/actions/workflows/stride-auto-agent.yml/runs?per_page=10" % REPOSITORY)
         active = [r for r in runs.get("workflow_runs", []) if r.get("status") == "in_progress"]
         if active:
@@ -144,7 +143,6 @@ def main():
             return 0
         try:
             display_name = validate_model(argument)
-            set_variable("STRIDE_GEMINI_MODEL", argument)
             comment(issue_number, "Gemini model updated to %s (%s). New runs use it; an active run adopts it at its next safe checkpoint." % (display_name, argument))
         except Exception as exc:
             comment(issue_number, "Model was not changed: %s" % str(exc)[:900])
