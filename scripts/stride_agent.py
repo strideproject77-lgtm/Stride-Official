@@ -15,6 +15,7 @@ LAST_COMMENT_ID = int(os.getenv("STRIDE_START_COMMENT_ID", "0") or "0")
 ACTIVE_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 AGENT_PAUSED = False
 AGENT_STOPPED = False
+PENDING_TASKS = []
 MAX_TIME_BUDGET = 5.6 * 60 * 60
 REQUEST_TIMEOUT = 60
 COMMAND_TIMEOUT = 20 * 60
@@ -67,7 +68,7 @@ def send_status(content_text):
 
 
 def poll_agent_control():
-    global ACTIVE_MODEL, LAST_COMMENT_ID, AGENT_PAUSED, AGENT_STOPPED
+    global ACTIVE_MODEL, LAST_COMMENT_ID, AGENT_PAUSED, AGENT_STOPPED, PENDING_TASKS
     if not CONTROL_ISSUE or not GITHUB_TOKEN:
         return {"paused": False, "stopped": False}
     comments = github_api(
@@ -102,6 +103,9 @@ def poll_agent_control():
         elif command == "model" and argument.startswith("gemini-"):
             ACTIVE_MODEL = argument.split()[0]
             send_status(f"Active worker switched to Gemini model: {ACTIVE_MODEL}")
+        elif command == "task" and argument:
+            PENDING_TASKS.append(argument)
+            send_status(f"Additional task queued for this active worker: {argument[:500]}")
     return {"paused": AGENT_PAUSED, "stopped": AGENT_STOPPED}
 
 
@@ -287,6 +291,9 @@ def main():
         if not wait_for_agent_control():
             send_status("Stride worker received a safe-stop command and is exiting.")
             return 0
+        if PENDING_TASKS:
+            override_instruction = "Control Room queued task: " + PENDING_TASKS.pop(0)
+            send_status("Starting queued Control Room task: " + override_instruction[:700])
         handoff = Path("STRIDE_HANDOFF.md")
         workspace_context = handoff.read_text(encoding="utf-8")[:30000] if handoff.exists() else ""
         prompt = f"""
