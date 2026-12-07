@@ -9,6 +9,9 @@ import http.client
 
 API_KEY = os.getenv("GEMINI_API_KEY")
 STATUS_WEBHOOK = os.getenv("DISCORD_STATUS_WEBHOOK")
+BRIDGE_URL = os.getenv("STRIDE_BRIDGE_URL", "").rstrip("/")
+BRIDGE_SECRET = os.getenv("STRIDE_BRIDGE_SECRET")
+ACTIVE_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 MAX_TIME_BUDGET = 5.6 * 60 * 60
 REQUEST_TIMEOUT = 60
 COMMAND_TIMEOUT = 20 * 60
@@ -46,6 +49,41 @@ def send_discord_log(content_text):
         print(f"Discord status logging failed: {exc}")
 
 
+def poll_agent_control():
+    global ACTIVE_MODEL
+    if not BRIDGE_URL or not BRIDGE_SECRET:
+        return {"paused": False, "stopped": False}
+    parsed = urlparse(BRIDGE_URL)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise RuntimeError("STRIDE_BRIDGE_URL must be a valid HTTPS Worker origin")
+    connection = http.client.HTTPSConnection(parsed.hostname, timeout=15)
+    try:
+        path = (parsed.path.rstrip("/") + "/agent/control") or "/agent/control"
+        connection.request("GET", path, headers={"Authorization": f"Bearer {BRIDGE_SECRET}"})
+        response = connection.getresponse()
+        body = response.read().decode("utf-8")
+    finally:
+        connection.close()
+    if response.status >= 300:
+        raise RuntimeError(f"Discord bridge control poll returned HTTP {response.status}: {body[:300]}")
+    control = json.loads(body)
+    selected_model = control.get("model")
+    if isinstance(selected_model, str) and selected_model.startswith("gemini-"):
+        ACTIVE_MODEL = selected_model
+    return control
+
+
+def wait_for_agent_control():
+    while True:
+        control = poll_agent_control()
+        if control.get("stopped"):
+            return False
+        if not control.get("paused"):
+            return True
+        send_discord_log(f"Stride worker paused at a safe checkpoint. Active model: {ACTIVE_MODEL}.")
+        time.sleep(15)
+
+
 def query_gemini_engine(orchestration_prompt):
     payload = json.dumps({
         "contents": [{"parts": [{"text": orchestration_prompt}]}],
@@ -54,7 +92,7 @@ def query_gemini_engine(orchestration_prompt):
             "responseMimeType": "application/json"
         }
     })
-    path = f"/v1beta/models/gemini-3.5-flash-lite:generateContent?key={API_KEY}"
+    path = f"/v1beta/models/{ACTIVE_MODEL}:generateContent?key={API_KEY}"
     retryable_statuses = {429, 500, 502, 503, 504}
     max_attempts = 5
 
@@ -214,6 +252,9 @@ def main():
     )
 
     while time.time() - start_time < MAX_TIME_BUDGET:
+        if not wait_for_agent_control():
+            send_discord_log("Stride worker received a safe-stop command and is exiting.")
+            return 0
         handoff = Path("STRIDE_HANDOFF.md")
         workspace_context = handoff.read_text(encoding="utf-8")[:30000] if handoff.exists() else ""
         prompt = f"""
