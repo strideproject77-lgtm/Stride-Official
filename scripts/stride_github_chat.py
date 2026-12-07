@@ -90,7 +90,11 @@ def active_worker_exists(current_run_id):
         "/repos/%s/actions/workflows/stride-auto-agent.yml/runs?status=in_progress&per_page=50"
         % REPOSITORY,
     )
-    return any(str(run.get("id")) != str(current_run_id) for run in result.get("workflow_runs", []))
+    return any(
+        str(run.get("id")) != str(current_run_id)
+        and run.get("event") != "issue_comment"
+        for run in result.get("workflow_runs", [])
+    )
 
 
 def main():
@@ -106,8 +110,11 @@ def main():
     if not issue_number or not issue.get("title", "").startswith("[STRIDE-CHAT]"):
         print("Ignoring comment outside the Stride Control Room.")
         return 0
+    if actor.get("login", "").endswith("[bot]"):
+        print("Ignoring bot-authored issue comment.")
+        return 0
     if association not in ("OWNER", "MEMBER", "COLLABORATOR"):
-        comment(issue_number, "Command rejected: only repository owners, members, and collaborators can control Stride.")
+        print("Ignoring command from an account without repository membership.")
         return 0
     if not body.lower().startswith("/stride"):
         print("Ordinary chat message; no command execution requested.")
