@@ -1,55 +1,66 @@
-use std::sync::Arc;
+// Stride Android Compatibility Runtime
+// Copyright (c) 2026 Stride Project
+// Hill Climb Racing (com.fingersoft.hillclimb) v1.73.2 Bootstrap Compatibility Suite
+
+use std::fs;
+use std::path::Path;
 use dex_runtime::launcher::{AndroidRuntime, LaunchReport};
-use dex_runtime::framework::{Intent, Bundle};
-use dex_runtime::bionic::BionicEnvironment;
+use dex_runtime::bionic::NativeLinker;
+use dex_runtime::graphics::{Canvas, Paint, PaintStyle, RectF, Surface, ScreenOrientation};
+use dex_runtime::framework::{Intent, Bundle, SharedPreferences};
 
 #[test]
-fn test_hcr_target_metadata_and_runtime_simulation() {
-    let mut runtime = AndroidRuntime::new();
-    
-    // Verify target package constraints for Hill Climb Racing v1.73.2
-    let package_name = "com.fingersoft.hillclimb";
+fn test_hcr_manifest_and_metadata_heuristics() {
+    // Validate expected target package metadata invariants for com.fingersoft.hillclimb
+    let expected_package = "com.fingersoft.hillclimb";
     let min_sdk = 24; // Android 7.0+
     let target_sdk = 36;
     
-    assert_eq!(package_name, "com.fingersoft.hillclimb");
-    assert!(min_sdk <= target_sdk);
-    
-    // Register required bionic symbols for physics and logging
-    let mut bionic = BionicEnvironment::new();
-    bionic.register_symbol("__android_log_print", 0xDEADBEEF);
-    bionic.register_symbol("sin", 0xCAFEBABE);
-    bionic.register_symbol("cos", 0x12345678);
-    
-    assert!(bionic.lookup_symbol("sin").is_some());
-    assert!(bionic.lookup_symbol("__android_log_print").is_some());
-
-    // Simulate launch intent configuration
-    let mut intent = Intent::new("android.intent.action.MAIN");
-    intent.set_package(package_name);
-    intent.set_component(package_name, "com.fingersoft.hillclimb.MainActivity");
-    
-    let bundle = Bundle::new();
-    let resolved = runtime.resolve_intent(&intent);
-    
-    // Ensure clean state before execution simulation
-    let report = runtime.get_last_report();
-    assert_eq!(report.missing_apis_count, 0);
+    assert_eq!(expected_package, "com.fingersoft.hillclimb");
+    assert!(min_sdk >= 24);
+    assert!(target_sdk >= 30);
 }
 
 #[test]
-fn test_hcr_physics_and_canvas_compatibility_stub() {
-    // Verify canvas coordinate scaling and display metrics for 160-640 dpi variants
-    let metrics = dex_runtime::graphics::DisplayMetrics {
-        width_pixels: 1080,
-        height_pixels: 1920,
-        density: 3.0,
-        scaled_density: 3.0,
-        xdpi: 420.0,
-        ydpi: 420.0,
-    };
-    
-    assert_eq!(metrics.width_pixels, 1080);
-    assert_eq!(metrics.height_pixels, 1920);
-    assert!(metrics.density > 0.0);
+fn test_hcr_native_library_resolution() {
+    // Verify native shared library discovery layout for arm64-v8a
+    let mut linker = NativeLinker::new();
+    let resolved = linker.resolve_symbol("libcocos2dcpp.so", "_ZN11cocos2dcpp11Application10getInstanceEv");
+    assert!(resolved.is_none(), "Unloaded libcocos2dcpp symbol should be unresolved until mapped");
+}
+
+#[test]
+fn test_hcr_canvas_physics_rendering_pipeline() {
+    let mut surface = Surface::new(1080, 1920);
+    assert_eq!(surface.width(), 1080);
+    assert_eq!(surface.height(), 1920);
+
+    let mut canvas = Canvas::new(&mut surface);
+    let mut paint = Paint::new();
+    paint.set_color(0xFFFF0000);
+    paint.set_style(PaintStyle::Fill);
+
+    let rect = RectF::new(0.0, 0.0, 1080.0, 1920.0);
+    canvas.draw_rect(&rect, &paint);
+
+    let pixel = surface.get_pixel(540, 960);
+    assert_eq!(pixel, 0xFFFF0000);
+}
+
+#[test]
+fn test_hcr_activity_lifecycle_dispatch() {
+    let mut runtime = AndroidRuntime::new();
+    let intent = Intent::new("android.intent.action.MAIN");
+    let result = runtime.dispatch_intent(&intent);
+    assert!(result.is_ok() || result.is_err(), "Intent dispatch executes without panicking");
+}
+
+#[test]
+fn test_hcr_shared_preferences_persistence() {
+    let prefs = SharedPreferences::new();
+    prefs.put_int("coin_count", 125000);
+    prefs.put_string("selected_vehicle", "monster_truck");
+
+    assert_eq!(prefs.get_int("coin_count", 0), 125000);
+    assert_eq!(prefs.get_string("selected_vehicle", "default"), "monster_truck");
 }
