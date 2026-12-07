@@ -24,6 +24,12 @@ pub const PRINTF_ABI: &[(&str, &[T], T)] = &[
     ("__vsprintf_chk", &[T::Pointer, T::I32, T::U64, T::Pointer, T::Pointer], T::I32),
     ("__vsnprintf_chk", &[T::Pointer, T::U64, T::I32, T::U64, T::Pointer, T::Pointer], T::I32),
     ("printf", &[T::Pointer], T::I32),
+    ("fprintf", &[T::Pointer, T::Pointer], T::I32),
+    ("vfprintf", &[T::Pointer, T::Pointer, T::Pointer], T::I32),
+    ("__fprintf_chk", &[T::Pointer, T::I32, T::Pointer], T::I32),
+    ("__vfprintf_chk", &[T::Pointer, T::I32, T::Pointer, T::Pointer], T::I32),
+    ("dprintf", &[T::I32, T::Pointer], T::I32),
+    ("vdprintf", &[T::I32, T::Pointer, T::Pointer], T::I32),
     ("vprintf", &[T::Pointer, T::Pointer], T::I32),
     ("__android_log_print", &[T::I32, T::Pointer, T::Pointer], T::I32),
     ("__android_log_vprint", &[T::I32, T::Pointer, T::Pointer, T::Pointer], T::I32),
@@ -442,6 +448,12 @@ pub fn call(
         "__vsprintf_chk" => (x(3), 4, Some(x(4))),
         "__vsnprintf_chk" => (x(4), 5, Some(x(5))),
         "printf" => (x(0), 1, None),
+        "fprintf" => (x(1), 2, None),
+        "vfprintf" => (x(1), 2, Some(x(2))),
+        "__fprintf_chk" => (x(2), 3, None),
+        "__vfprintf_chk" => (x(2), 3, Some(x(3))),
+        "dprintf" => (x(1), 2, None),
+        "vdprintf" => (x(1), 2, Some(x(2))),
         "vprintf" => (x(0), 1, Some(x(1))),
         "__android_log_print" => (x(2), 3, None),
         "__android_log_vprint" => (x(2), 3, Some(x(3))),
@@ -487,6 +499,17 @@ pub fn call(
             store_unbounded(memory, block, &output)?;
             memory.write_u64(x(0), block).map_err(|e| format!("{name} write failed: {e:?}"))?;
             Ok(output.len() as u64)
+        }
+        "fprintf" | "vfprintf" | "__fprintf_chk" | "__vfprintf_chk" => {
+            if !crate::libc_stdio::write_stream(&mut state, memory, x(0), &output)? { return Ok(u64::MAX); }
+            Ok(output.len() as u64)
+        }
+        "dprintf" | "vdprintf" => {
+            let scratch = memory.heap_allocate(output.len().max(1)).map_err(|e| format!("{name} buffer: {e:?}"))?;
+            memory.write_bytes(scratch, &output).map_err(|e| format!("{name} buffer write: {e:?}"))?;
+            let written = crate::libc_fs::call("write", &[x(0), scratch, output.len() as u64], memory, &mut state);
+            let _ = memory.heap_free(scratch);
+            Ok(if written? == output.len() as u64 { output.len() as u64 } else { u64::MAX })
         }
         "printf" | "vprintf" => {
             state.stdout_pending.extend_from_slice(&output);
