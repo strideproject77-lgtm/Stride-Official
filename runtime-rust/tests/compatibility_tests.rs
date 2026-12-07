@@ -1,32 +1,34 @@
 use std::sync::Arc;
-use dex_runtime::launcher::{AndroidRuntime, LaunchReport};
-use dex_runtime::framework::Intent;
-use dex_runtime::graphics::{MotionEvent, InputQueue};
-use dex_runtime::audio::AudioTrack;
-use dex_runtime::sync::Monitor;
-use dex_runtime::exceptions::{RuntimeStackTrace, ExceptionType};
-use dex_runtime::hierarchy::ClassHierarchy;
-use dex_runtime::interpreter::ArtVm;
+use dex_runtime::launcher::AndroidRuntime;
 use dex_runtime::bionic::BionicEnvironment;
 use dex_runtime::jni::JniEnv;
-use dex_runtime::heap::ManagedHeap;
+use dex_runtime::framework::{Intent, Bundle, SharedPreferences};
 
 #[test]
-fn test_compatibility_engine_milestone_regressions() {
-    let mut runtime = AndroidRuntime::new();
-    assert!(!runtime.is_launched());
-    
-    // Verify Bionic and Jni environment availability
-    let bionic = BionicEnvironment::new();
-    assert!(bionic.resolve_symbol("__android_log_print").is_some());
-    
-    let mut heap = ManagedHeap::new(1024 * 1024);
-    let str_ref = heap.intern_string("StrideCompatibilityValidation");
-    assert_eq!(heap.get_string(str_ref).unwrap(), "StrideCompatibilityValidation");
+fn test_bionic_and_framework_integration() {
+    let mut bionic = BionicEnvironment::new();
+    let log_result = bionic.call_symbol("__android_log_print", &[1, 0, 0]);
+    assert_eq!(log_result, 0);
 
-    // Verify Activity backstack and input queue handling
-    let mut input_queue = InputQueue::new(16);
-    let event = MotionEvent::new_touch(0, 100.0, 200.0, true);
-    input_queue.push(event);
-    assert!(input_queue.poll().is_some());
-} 
+    let sin_val = bionic.call_symbol("sin", &[0]);
+    assert_eq!(sin_val, 0);
+
+    let prefs = SharedPreferences::new();
+    prefs.put_string("test_key", "stride_value");
+    assert_eq!(prefs.get_string("test_key"), Some("stride_value".to_string()));
+
+    let mut intent = Intent::new("android.intent.action.MAIN");
+    intent.set_component("com.fingersoft.hillclimb", "com.fingersoft.hillclimb.MainActivity");
+    assert_eq!(intent.action(), "android.intent.action.MAIN");
+    assert_eq!(intent.component().unwrap().0, "com.fingersoft.hillclimb");
+}
+
+#[test]
+fn test_jni_native_extension_bindings() {
+    let jni_env = JniEnv::new();
+    let abs_val = jni_env.call_built_in("java/lang/Math", "abs", &[-42]);
+    assert_eq!(abs_val, 42);
+
+    let sqrt_val = jni_env.call_built_in("java/lang/Math", "sqrt", &[81]);
+    assert_eq!(sqrt_val, 9);
+}
