@@ -10,7 +10,7 @@
 //! - `abort`, `exit` and `raise` stop the guest with an error; they never pretend to return.
 //! - `dlopen` fails with a `dlerror` message, `dlsym`/`dladdr` find nothing, and `dl_iterate_phdr`
 //!   visits no objects, so unwinders see no frame tables.
-//! - `getenv` finds nothing: the sandbox defines no environment.
+//! - `getenv` reads the process environment kept by `libc_posix` (empty until the guest sets variables).
 
 use crate::arm64_guest::{Arm64AbiType as T, Arm64AbiValue, Arm64Cpu, GuestMemory};
 use crate::libc_extra::{err, read_cstr, write_bytes, Ret};
@@ -45,7 +45,7 @@ pub const SYS_ABI: &[(&str, &[T], T)] = &[
     ("abort", &[], U), ("exit", &[I], U), ("_exit", &[I], U), ("raise", &[I], I),
     ("getpid", &[], I), ("gettid", &[], I), ("getppid", &[], I),
     ("getuid", &[], I), ("geteuid", &[], I), ("getgid", &[], I), ("getegid", &[], I),
-    ("pthread_self", &[], U), ("getenv", &[P], P),
+    ("pthread_self", &[], U),
     ("atoi", &[P], I), ("strtol", &[P, P, I], L), ("strtod", &[P, P], D), ("strtof", &[P, P], F),
     ("atof", &[P], D), ("nanosleep", &[P, P], I),
     ("pthread_mutex_init", &[P, P], I), ("pthread_mutex_destroy", &[P], I),
@@ -70,7 +70,7 @@ pub fn handles(name: &str) -> bool {
 }
 
 /// Longest integer prefix (strtol rules) → (value clamped to i64, bytes consumed, overflowed).
-fn parse_integer(text: &[u8], base: u32) -> (i64, usize, bool) {
+pub(crate) fn parse_integer(text: &[u8], base: u32) -> (i64, usize, bool) {
     let mut i = 0;
     while i < text.len() && (text[i] == b' ' || (9..=13).contains(&text[i])) { i += 1; }
     let negative = match text.get(i) { Some(b'-') => { i += 1; true } Some(b'+') => { i += 1; false } _ => false };
@@ -99,7 +99,7 @@ fn parse_integer(text: &[u8], base: u32) -> (i64, usize, bool) {
 }
 
 /// Longest decimal floating-point prefix (strtod rules, plus inf/nan) → (value, bytes consumed).
-fn parse_float(text: &[u8]) -> (f64, usize) {
+pub(crate) fn parse_float(text: &[u8]) -> (f64, usize) {
     let mut i = 0;
     while i < text.len() && (text[i] == b' ' || (9..=13).contains(&text[i])) { i += 1; }
     let begin = i;
@@ -162,7 +162,6 @@ pub fn call(
         "getppid" => ok(1),
         "getuid" | "geteuid" | "getgid" | "getegid" => ok(10_000),
         "pthread_self" => ok(1),
-        "getenv" => ok(0),
 
         "atoi" => {
             let text = read_cstr(memory, int(0))?;
