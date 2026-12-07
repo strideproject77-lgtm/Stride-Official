@@ -2936,6 +2936,94 @@ impl<'a> ArtVm<'a> {
                     }
 
 
+                    // AtomicInteger state operations. AtomicInteger.<init>(I)V (and the usual
+                    // get/set/add/compareAndSet family) is used by AndroidX lifecycle code and
+                    // by many games during Activity construction; the value lives in the
+                    // managed "value" field so every operation is real, not stubbed.
+                    if target_method.is_none() && target_class == "Ljava/util/concurrent/atomic/AtomicInteger;" {
+                        let known = matches!(
+                            (target_name, target_proto),
+                            ("<init>", "(I)V") | ("get", "()I") | ("intValue", "()I") | ("set", "(I)V")
+                                | ("lazySet", "(I)V") | ("getAndSet", "(I)I") | ("incrementAndGet", "()I")
+                                | ("decrementAndGet", "()I") | ("getAndIncrement", "()I")
+                                | ("getAndDecrement", "()I") | ("addAndGet", "(I)I") | ("getAndAdd", "(I)I")
+                                | ("compareAndSet", "(II)Z")
+                        );
+                        if known {
+                            let receiver = args.first().and_then(Value::as_object)
+                                .filter(|id| *id != 0)
+                                .ok_or_else(|| format!(
+                                    "Invalid null receiver for intrinsic AtomicInteger.{}{} at PC {}",
+                                    target_name, target_proto, pc
+                                ))?;
+                            let current = self.heap.get_instance_field(receiver, "value")
+                                .map_err(|error| format!("AtomicInteger state read failed: {:?}", error))?
+                                .as_int();
+                            let arg1 = args.get(1).map(Value::as_int).unwrap_or(0);
+                            let arg2 = args.get(2).map(Value::as_int).unwrap_or(0);
+                            let (new_value, result): (Option<i32>, Option<Value>) = match target_name {
+                                "<init>" | "set" | "lazySet" => (Some(arg1), None),
+                                "get" | "intValue" => (None, Some(Value::Int(current))),
+                                "getAndSet" => (Some(arg1), Some(Value::Int(current))),
+                                "incrementAndGet" => {
+                                    let n = current.wrapping_add(1);
+                                    (Some(n), Some(Value::Int(n)))
+                                }
+                                "decrementAndGet" => {
+                                    let n = current.wrapping_sub(1);
+                                    (Some(n), Some(Value::Int(n)))
+                                }
+                                "getAndIncrement" => (Some(current.wrapping_add(1)), Some(Value::Int(current))),
+                                "getAndDecrement" => (Some(current.wrapping_sub(1)), Some(Value::Int(current))),
+                                "addAndGet" => {
+                                    let n = current.wrapping_add(arg1);
+                                    (Some(n), Some(Value::Int(n)))
+                                }
+                                "getAndAdd" => (Some(current.wrapping_add(arg1)), Some(Value::Int(current))),
+                                _ => {
+                                    // compareAndSet(expected, update)
+                                    if current == arg1 {
+                                        (Some(arg2), Some(Value::Int(1)))
+                                    } else {
+                                        (None, Some(Value::Int(0)))
+                                    }
+                                }
+                            };
+                            if let Some(value) = new_value {
+                                self.heap.set_instance_field(receiver, "value", Value::Int(value))
+                                    .map_err(|error| format!("AtomicInteger state write failed: {:?}", error))?;
+                            }
+                            pending_result = result;
+                            pc += 3;
+                            continue;
+                        }
+                    }
+
+                    // Thread naming/priority/daemon flags are bookkeeping only: the managed
+                    // runtime has no preemptive scheduler to configure. The name is stored so
+                    // Thread.getName can return it.
+                    if target_method.is_none() && target_class == "Ljava/lang/Thread;" {
+                        let handled = match (target_name, target_proto) {
+                            ("setName", "(Ljava/lang/String;)V") => Some("name"),
+                            ("setPriority", "(I)V") => Some("priority"),
+                            ("setDaemon", "(Z)V") => Some("daemon"),
+                            _ => None,
+                        };
+                        if let Some(field) = handled {
+                            let receiver = args.first().and_then(Value::as_object)
+                                .filter(|id| *id != 0 && self.heap.contains(*id))
+                                .ok_or_else(|| format!(
+                                    "Thread.{} receiver is null or invalid at PC {}", target_name, pc
+                                ))?;
+                            let value = args.get(1).copied().unwrap_or(Value::Int(0));
+                            self.heap.set_instance_field(receiver, field, value)
+                                .map_err(|error| format!("Thread.{} failed: {:?}", target_name, error))?;
+                            pending_result = None;
+                            pc += 3;
+                            continue;
+                        }
+                    }
+
                     // Empty Android Bundle instances are created by AndroidX while
                     // constructing ActivityResultRegistry. The no-arg constructor has
                     // no payload to copy; validate the managed receiver and complete it.
@@ -4702,6 +4790,53 @@ mod tests {
 
         let error = vm.execute_method(1, &[], 16).expect_err("null constructor receiver must fail");
         assert!(error.contains("Invalid null receiver for intrinsic AtomicReference.<init>()V"));
+    }
+
+    #[test]
+    fn atomic_integer_int_constructor_and_add_and_get_intrinsics() {
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let receiver = heap.allocate_instance("Ljava/util/concurrent/atomic/AtomicInteger;").unwrap();
+        let methods = HashMap::from([(
+            1u32,
+            MethodCode {
+                class_descriptor: "Ltest/AtomicIntegerCaller;".into(),
+                name: "construct".into(),
+                prototype: "(Ljava/util/concurrent/atomic/AtomicInteger;I)I".into(),
+                // invoke-direct {v0,v1}, <init>(I)V; invoke-virtual {v0,v1}, addAndGet(I)I;
+                // move-result v1; return v1.
+                code_units: vec![0x2070, 0x0000, 0x0010, 0x206e, 0x0001, 0x0010, 0x010a, 0x010f],
+                registers_size: 2,
+                ins_size: 2,
+                try_blocks: vec![],
+            },
+        )]);
+        let references = vec![
+            MethodReference {
+                method_index: 0,
+                class_descriptor: "Ljava/util/concurrent/atomic/AtomicInteger;".into(),
+                name: "<init>".into(),
+                prototype: "(I)V".into(),
+            },
+            MethodReference {
+                method_index: 1,
+                class_descriptor: "Ljava/util/concurrent/atomic/AtomicInteger;".into(),
+                name: "addAndGet".into(),
+                prototype: "(I)I".into(),
+            },
+        ];
+        let lookup = HashMap::new();
+        let types = Vec::new();
+        let fields = Vec::new();
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        vm.attach_dex_metadata(&types, &fields);
+        vm.attach_method_resolver(&references, &lookup);
+        vm.execute_method(1, &[Value::Object(receiver), Value::Int(5)], 32)
+            .expect("AtomicInteger int constructor and addAndGet should execute");
+        drop(vm);
+        assert_eq!(heap.get_instance_field(receiver, "value").unwrap(), Value::Int(10));
     }
 
     #[test]
