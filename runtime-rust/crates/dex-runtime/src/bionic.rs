@@ -459,6 +459,16 @@ impl BionicEnvironment {
                 .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
         }
 
+        if crate::libc_stdio::handles(name) {
+            let integer_arguments: Vec<u64> = raw_arguments.iter().map(|value| match value {
+                Arm64AbiValue::Integer(v) => *v,
+                _ => 0,
+            }).collect();
+            let result = crate::libc_stdio::call(name, &integer_arguments, guest_memory, &self.libc)?;
+            return write_aapcs64_return(cpu, *return_type, Arm64AbiValue::Integer(result))
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
         if crate::libc_sys::handles(name) {
             let result = crate::libc_sys::call(name, cpu, &raw_arguments, guest_memory, &self.libc)?;
             let value = match result {
@@ -1490,6 +1500,9 @@ impl BionicEnvironment {
         for (name, arguments, returns) in crate::libc_extra::EXTRA_ABI {
             self.register_guest_memory_abi(name, arguments, *returns).expect("static libc extra ABI table fits");
         }
+        for (name, arguments, returns) in crate::libc_stdio::STDIO_ABI {
+            self.register_guest_memory_abi(name, arguments, *returns).expect("static libc stdio ABI table fits");
+        }
         for (name, arguments, returns) in crate::libc_sys::SYS_ABI {
             self.register_guest_memory_abi(name, arguments, *returns).expect("static libc sys ABI table fits");
         }
@@ -1612,6 +1625,8 @@ pub struct NativeLinker {
     pub loaded_order: Vec<String>,
     /// Guest addresses of per-module SVC thunks for typed Bionic ABI symbols.
     bionic_thunks: HashMap<(String, String), u64>,
+    /// Shared libc data symbols (`__sF`, `_ctype_`...), allocated once in the first loaded image.
+    data_symbols: HashMap<String, u64>,
     next_guest_base: u64,
 }
 
@@ -1621,6 +1636,18 @@ impl Default for NativeLinker {
     }
 }
 
+/// System libraries whose imports are satisfied by the Bionic shim rather than by a loaded ELF.
+/// Listing a library here only stops it from being reported as an unloaded dependency; every
+/// individual import is still checked by relocation, so a symbol the shim lacks stays a blocker.
+const SHIM_PROVIDED_LIBRARIES: &[&str] = &[
+    "libc.so", "libm.so", "libdl.so", "liblog.so", "libz.so", "libstdc++.so", "libandroid.so",
+    "libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so", "libEGL.so", "libOpenSLES.so", "libjnigraphics.so",
+];
+
+fn is_system_library_provided_by_shim(soname: &str) -> bool {
+    SHIM_PROVIDED_LIBRARIES.contains(&soname)
+}
+
 impl NativeLinker {
     pub fn new() -> Self {
         Self {
@@ -1628,6 +1655,7 @@ impl NativeLinker {
             modules: HashMap::new(),
             loaded_order: Vec::new(),
             bionic_thunks: HashMap::new(),
+            data_symbols: HashMap::new(),
             next_guest_base: 0x0000_7000_0000_0000,
         }
     }
@@ -1709,6 +1737,39 @@ impl NativeLinker {
                 protection: PageProtection { readable: true, writable: false, executable: true },
             });
             plan.image_size = new_image_size as u64;
+        }
+
+        // One shared, writable data region for libc data symbols lives in the first loaded image.
+        let mut new_data_symbols: HashMap<String, u64> = HashMap::new();
+        if self.data_symbols.is_empty() {
+            let page_size = usize::try_from(IOS_PAGE_SIZE)
+                .map_err(|_| format!("Invalid guest page size while loading {}", soname))?;
+            let old_image_size = usize::try_from(plan.image_size)
+                .map_err(|_| format!("Native image size overflow for {}", soname))?;
+            let region = crate::libc_data::build(guest_base + old_image_size as u64);
+            let region_size = region.bytes.len().checked_add(page_size - 1)
+                .map(|value| value / page_size * page_size)
+                .ok_or_else(|| format!("libc data region size overflow for {}", soname))?;
+            let new_image_size = old_image_size.checked_add(region_size)
+                .ok_or_else(|| format!("Native image plus libc data overflow for {}", soname))?;
+            if new_image_size as u64 > MAX_NATIVE_IMAGE_BYTES {
+                return Err(format!("Native image plus libc data exceeds the guest image limit for {}", soname));
+            }
+            mapped_image.resize(new_image_size, 0);
+            mapped_image[old_image_size..old_image_size + region.bytes.len()].copy_from_slice(&region.bytes);
+            plan.segment_copies.push(SegmentCopy {
+                file_offset: 0,
+                image_offset: old_image_size as u64,
+                file_size: 0,
+                memory_size: region_size as u64,
+                protection: PageProtection { readable: true, writable: true, executable: false },
+            });
+            plan.pages.push(PlannedPage {
+                image_offset: old_image_size as u64,
+                protection: PageProtection { readable: true, writable: true, executable: false },
+            });
+            plan.image_size = new_image_size as u64;
+            new_data_symbols = region.symbols;
         }
 
         let next_base = guest_base.checked_add(plan.image_size)
@@ -1821,6 +1882,12 @@ impl NativeLinker {
             jni_onload_address,
         };
 
+        if !new_data_symbols.is_empty() {
+            if let (Some(base), Ok(mut libc)) = (new_data_symbols.get("__sF").copied(), self.bionic.libc.lock()) {
+                libc.stdio.std_base = base;
+            }
+            self.data_symbols = new_data_symbols;
+        }
         self.bionic_thunks.extend(module_thunks.into_iter().map(|(name, address)| ((soname.to_owned(), name), address)));
         self.modules.insert(soname.to_string(), module);
         self.next_guest_base = next_base;
@@ -1867,6 +1934,7 @@ impl NativeLinker {
         // Only explicitly typed ABI registrations are callable guest symbols.
         // A Rust closure without a guest entrypoint must remain unresolved.
         self.bionic_thunks.get(&(requester.to_owned(), symbol_name.to_owned())).copied()
+            .or_else(|| self.data_symbols.get(symbol_name).copied())
     }
 
     /// Applies supported ARM/AArch64 relocations transactionally per module.
@@ -2112,6 +2180,7 @@ impl NativeLinker {
             .ok_or_else(|| format!("Native module {} is not loaded", soname))?;
         Ok(module.needed_libraries.iter()
             .filter(|dependency| !self.modules.contains_key(dependency.as_str()))
+            .filter(|dependency| !is_system_library_provided_by_shim(dependency))
             .cloned()
             .collect())
     }
