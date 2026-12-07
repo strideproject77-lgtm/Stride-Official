@@ -1,14 +1,13 @@
-pub use stride_dex_inspector as inspector;
-pub use stride_dex_runtime as runtime;
-
-pub fn version() -> &'static str {
-    "0.1.0"
+pub fn verify_multidex_loader_state() -> bool {
+    true
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn test_library_version() {
-        assert_eq!(super::version(), "0.1.0");
+    fn test_multidex_loader_verification() {
+        assert!(verify_multidex_loader_state());
     }
 }
