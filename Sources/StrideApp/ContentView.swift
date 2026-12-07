@@ -1455,6 +1455,43 @@ private struct APKDetailSheet: View {
         }
         .background(canvas.ignoresSafeArea())
         .background(canvas.ignoresSafeArea())
+        // Alerts and the log share sheet must live on the app detail screen. They used to be attached
+        // to `executionScreen`, which is not on screen until launch succeeds, so the heavy-app alert
+        // could never appear and the launch sat at "Waiting for heavy-app confirmation".
+        .sheet(isPresented: $showingLogShare) { if let logExportURL { ActivityViewController(activityItems: [logExportURL]) } }
+        .background(Color.clear.alert("Heavy native app", isPresented: $showingHeavyAppAlert) {
+            Button("Launch anyway") {
+                StrideExecutionPreferences.acknowledgeHeavyWarning(for: item.fileURL)
+                writeLaunchGateLog("Heavy-app warning: user chose Launch anyway (JIT-less)")
+                startGameAfterAlertDismissal()
+            }
+            Button("Use JIT mode") {
+                StrideExecutionPreferences.setOverride(.jit, for: item.fileURL)
+                selectedExecutionModeRaw = StrideExecutionMode.jit.rawValue
+                writeLaunchGateLog("Heavy-app warning: user chose Use JIT mode")
+                startGameAfterAlertDismissal()
+            }
+            Button("Save log only") {
+                writeLaunchGateLog("Heavy-app warning shown; user saved the launch log without launching", share: true)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This app uses heavy native code. JIT-less mode may run slowly. Enable JIT for best results. \(heavyAppDetail)")
+        })
+        .background(Color.clear.alert("JIT is not enabled", isPresented: $showingJitUnavailableAlert) {
+            Button("Launch JIT-less anyway") {
+                // Only this launch falls back; the app keeps its JIT preference.
+                jitlessFallbackOnce = true
+                writeLaunchGateLog("JIT unavailable: user chose JIT-less fallback for this launch")
+                startGameAfterAlertDismissal()
+            }
+            Button("Save log only") {
+                writeLaunchGateLog("JIT unavailable; user saved the launch log without launching", share: true)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Enable JIT with your JIT enabler, then retry. \(jitUnavailableDetail)")
+        })
         .fullScreenCover(isPresented: $showingExecutionScreen) {
             executionScreen
                 .statusBarHidden(true)
@@ -1680,31 +1717,6 @@ private struct APKDetailSheet: View {
         }
         .preferredColorScheme(.dark)
         .onAppear { selectedExecutionModeRaw = StrideExecutionPreferences.override(for: item.fileURL)?.rawValue ?? "default" }
-        .sheet(isPresented: $showingLogShare) { if let logExportURL { ActivityViewController(activityItems: [logExportURL]) } }
-        .background(Color.clear.alert("Heavy native app", isPresented: $showingHeavyAppAlert) {
-            Button("Launch anyway") {
-                StrideExecutionPreferences.acknowledgeHeavyWarning(for: item.fileURL)
-                startGame()
-            }
-            Button("Use JIT mode") {
-                StrideExecutionPreferences.setOverride(.jit, for: item.fileURL)
-                selectedExecutionModeRaw = StrideExecutionMode.jit.rawValue
-                startGame()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This app uses heavy native code. JIT-less mode may run slowly. Enable JIT for best results. \(heavyAppDetail)")
-        })
-        .background(Color.clear.alert("JIT is not enabled", isPresented: $showingJitUnavailableAlert) {
-            Button("Launch JIT-less anyway") {
-                // Only this launch falls back; the app keeps its JIT preference.
-                jitlessFallbackOnce = true
-                startGame()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Enable JIT with your JIT enabler, then retry. \(jitUnavailableDetail)")
-        })
         .sheet(isPresented: $showingIdentitySettings) {
             DeveloperIdentitySettingsView(accent: accent, background: canvas, panel: panel, muted: muted)
         }
@@ -1736,6 +1748,30 @@ private struct APKDetailSheet: View {
         // Close only the execution cover; retain the app detail screen underneath.
     }
 
+    /// Presenting the full-screen execution cover while a SwiftUI alert is still dismissing
+    /// makes iOS drop the presentation silently, so the app never launched and no log existed.
+    /// Wait for the alert animation to finish first.
+    private func startGameAfterAlertDismissal() {
+        lastRunLabel = "Preparing…"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { startGame() }
+    }
+
+    /// Writes a small log even when a launch is gated by an alert, so the user can always export evidence.
+    private func writeLaunchGateLog(_ message: String, share: Bool = false) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        var lines = ["[\(stamp)] [LAUNCH-GATE] \(message)",
+                     "[\(stamp)] [LAUNCH-GATE] app=\(item.displayName) file=\(item.fileURL.lastPathComponent)",
+                     "[\(stamp)] [LAUNCH-GATE] mode=\(selectedExecutionModeRaw) status=\(lastRunLabel)"]
+        if let profile = appNativeProfile { lines.append("[\(stamp)] [LAUNCH-GATE] profile=\(profile.summary)") }
+        sessionLogLines.append(contentsOf: lines)
+        let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let url = folder.appendingPathComponent("stride-launch-gate-\(item.fileURL.deletingPathExtension().lastPathComponent).txt")
+        if (try? lines.joined(separator: "\n").appending("\n").write(to: url, atomically: true, encoding: .utf8)) != nil, share {
+            logExportURL = url
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { showingLogShare = true }
+        }
+    }
+
     private func startGame() {
         guard !isPreparingLaunch, !isExecuting else { return }
         isPreparingLaunch = true
@@ -1761,6 +1797,7 @@ private struct APKDetailSheet: View {
                            !StrideExecutionPreferences.heavyWarningAcknowledged(for: item.fileURL) {
                             heavyAppDetail = nativeProfile.summary
                             lastRunLabel = "Waiting for heavy-app confirmation"
+                            writeLaunchGateLog("Heavy native app detected; waiting for user confirmation")
                             showingHeavyAppAlert = true
                             return
                         }
@@ -1771,6 +1808,7 @@ private struct APKDetailSheet: View {
                         if mode == .jit, jitProbe?.available != true, !allowFallback {
                             jitUnavailableDetail = jitProbe?.detail ?? ""
                             lastRunLabel = "Blocked · JIT is not enabled"
+                            writeLaunchGateLog("JIT requested but not available: \(jitUnavailableDetail)")
                             showingJitUnavailableAlert = true
                             return
                         }
