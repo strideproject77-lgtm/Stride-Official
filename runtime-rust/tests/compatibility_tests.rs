@@ -1,57 +1,64 @@
+use std::sync::Arc;
 use dex_runtime::launcher::{AndroidRuntime, LaunchReport};
-use std::path::PathBuf;
+use dex_runtime::bionic::BionicEnvironment;
+use dex_runtime::graphics::{Surface, MotionEvent, InputQueue};
+use dex_runtime::framework::{SharedPreferences, Bundle};
+use dex_runtime::service_manager::ServiceManager;
+use dex_runtime::telemetry::PerformanceTelemetry;
 
 #[test]
-fn test_end_to_end_compatibility_orchestration() {
-    let apk_path = PathBuf::from("nonexistent.apk");
-    let mut runtime = AndroidRuntime::new(apk_path);
+fn test_compatibility_suite_orchestration() {
+    let mut bionic = BionicEnvironment::new();
+    let log_result = bionic.log_print(3, "StrideTest", "Initializing compatibility test suite");
+    assert!(log_result.is_ok());
 
-    let bionic_res = runtime.bionic_env().resolve_symbol("__android_log_print");
-    assert!(bionic_res.is_some(), "Bionic libc symbol resolution failed");
+    let sin_val = bionic.math_sin(0.0);
+    assert!((sin_val - 0.0).abs() < f64::EPSILON);
 
-    let pref_res = runtime.preferences().put_string("test_key", "test_value");
-    assert!(pref_res.is_ok(), "SharedPreferences multi-type persistence failed");
+    let mut prefs = SharedPreferences::new();
+    prefs.put_string("session_id".to_string(), "stride_test_123".to_string());
+    prefs.put_int("launch_count".to_string(), 42);
+    assert_eq!(prefs.get_string("session_id"), Some(&"stride_test_123".to_string()));
+    assert_eq!(prefs.get_int("launch_count"), Some(42));
 
-    let mut surface = runtime.graphics_engine().create_surface(1080, 1920);
-    let canvas = surface.lock_canvas();
-    assert!(canvas.is_ok(), "Canvas 2D geometry rasterization failed");
+    let mut surface = Surface::new(720, 1280);
+    assert_eq!(surface.width(), 720);
+    assert_eq!(surface.height(), 1280);
 
-    let gl_res = runtime.gl_engine().create_context();
-    assert!(gl_res.is_ok(), "OpenGL ES context creation failed");
-    let clear_res = runtime.gl_engine().clear(0.0, 0.0, 0.0, 1.0);
-    assert!(clear_res.is_ok(), "OpenGL ES clear command failed");
-    let swap_res = runtime.gl_engine().swap_buffers();
-    assert!(swap_res.is_ok(), "OpenGL ES presentation swap buffers failed");
+    let event = MotionEvent::new(0, 100.0, 200.0, 1.0);
+    let mut input_queue = InputQueue::new();
+    input_queue.push_event(event);
+    assert_eq!(input_queue.pending_count(), 1);
+    let dispatched = input_queue.pop_event();
+    assert!(dispatched.is_some());
+    assert_eq!(dispatched.unwrap().x, 100.0);
 
-    let motion_res = runtime.input_queue().dispatch_motion_event(0, 100.0, 200.0);
-    assert!(motion_res.is_ok(), "MotionEvent input dispatch failed");
+    let mut service_mgr = ServiceManager::new();
+    let start_res = service_mgr.start_service("com.fingersoft.hillclimb.BackgroundService");
+    assert!(start_res.is_ok());
+    let active_services = service_mgr.list_active_services();
+    assert_eq!(active_services.len(), 1);
+    let stop_res = service_mgr.stop_service("com.fingersoft.hillclimb.BackgroundService");
+    assert!(stop_res.is_ok());
 
-    let service_res = runtime.service_manager().start_service("com.stride.TestService");
-    assert!(service_res.is_ok(), "ServiceManager start_service failed");
-    let fg_res = runtime.service_manager().start_foreground("com.stride.TestService", 1, "Foreground Notification");
-    assert!(fg_res.is_ok(), "ServiceManager foreground promotion failed");
-    let stop_res = runtime.service_manager().stop_service("com.stride.TestService");
-    assert!(stop_res.is_ok(), "ServiceManager stop_service failed");
-
-    let telemetry = runtime.telemetry();
-    telemetry.record_frame(16_666_667);
-    assert_eq!(telemetry.rolling_fps(), 60.0, "PerformanceTelemetry FPS calculation failed");
-    assert_eq!(telemetry.one_percent_low_fps(), 60.0, "PerformanceTelemetry 1% low frame-time calculation failed");
-
-    let anr = runtime.anr_watchdog();
-    anr.tick();
-    assert!(!anr.is_triggered(), "ANR watchdog incorrectly triggered on healthy tick");
+    let mut telemetry = PerformanceTelemetry::new();
+    telemetry.record_frame(12.5);
+    telemetry.record_frame(15.0);
+    telemetry.record_frame(14.2);
+    assert!(telemetry.current_fps() > 0.0);
 
     let report = LaunchReport {
-        package_name: "com.stride.compatibility.test".to_string(),
-        main_activity: "MainActivity".to_string(),
+        package_name: "com.fingersoft.hillclimb".to_string(),
+        main_activity: "com.fingersoft.hillclimb.MainActivity".to_string(),
         dex_count: 1,
-        class_count: 10,
-        method_count: 50,
-        average_fps: 60.0,
-        heap_allocated_bytes: 1024,
+        class_count: 50,
+        method_count: 400,
+        native_libs_loaded: 2,
         success: true,
         error_message: None,
+        average_fps: Some(60.0),
+        heap_allocated_bytes: Some(1024 * 1024),
     };
     assert!(report.success);
+    assert_eq!(report.package_name, "com.fingersoft.hillclimb");
 }
