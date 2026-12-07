@@ -148,6 +148,9 @@ pub fn execute_extended(
     if load_store(instruction, cpu, memory)? {
         return Ok(true);
     }
+    if crate::arm64_neon::execute_neon(instruction, cpu, memory)? {
+        return Ok(true);
+    }
     fp_scalar(instruction, cpu)
 }
 
