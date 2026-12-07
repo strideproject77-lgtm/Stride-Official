@@ -121,6 +121,8 @@ pub struct LibcState {
     pub tm_buffer: u64,
     /// TLS keys, `dlerror` state and other process-level state for `libc_sys`.
     pub sys: crate::libc_sys::SysState,
+    /// `FILE*` streams and the guest address of the std stream table.
+    pub stdio: crate::libc_stdio::StdioState,
 }
 
 impl LibcState {
@@ -218,7 +220,7 @@ fn read_text(memory: &GuestMemory, address: u64, name: &str) -> Result<Vec<u8>, 
 }
 
 
-fn guest_static(state: &mut LibcState, memory: &mut GuestMemory, text: &str) -> Result<u64, String> {
+pub(crate) fn guest_static(state: &mut LibcState, memory: &mut GuestMemory, text: &str) -> Result<u64, String> {
     if let Some(address) = state.guest_strings.get(text).copied() {
         if memory.read_u8(address).is_ok() { return Ok(address); }
     }
