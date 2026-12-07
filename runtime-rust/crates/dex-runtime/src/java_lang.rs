@@ -479,12 +479,15 @@ fn register_enum(jni: &mut JniNativeRegistry) {
         let same = args.get(1).and_then(Value::as_object) == Some(enum_object(args)?);
         Ok(Some(Value::Int(i32::from(same))))
     });
-    define!(jni, E, "compareTo", "(Ljava/lang/Object;)I", |env, args| {
-        let other = args.get(1).and_then(Value::as_object).filter(|id| *id != 0)
-            .ok_or("java.lang.NullPointerException: compareTo argument")?;
-        let left = env.get_object_field(enum_object(args)?, "ordinal")?.as_int();
-        Ok(Some(Value::Int(left - env.get_object_field(other, "ordinal")?.as_int())))
-    });
+    // Both the erased bridge form and the Enum-typed form javac/D8 emit for Enum<E>.
+    for proto in ["(Ljava/lang/Object;)I", "(Ljava/lang/Enum;)I"] {
+        define!(jni, E, "compareTo", proto, |env, args| {
+            let other = args.get(1).and_then(Value::as_object).filter(|id| *id != 0)
+                .ok_or("java.lang.NullPointerException: compareTo argument")?;
+            let left = env.get_object_field(enum_object(args)?, "ordinal")?.as_int();
+            Ok(Some(Value::Int(left - env.get_object_field(other, "ordinal")?.as_int())))
+        });
+    }
 }
 
 fn long(args: &[Value], index: usize) -> i64 {
