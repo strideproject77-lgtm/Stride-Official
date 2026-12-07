@@ -64,6 +64,8 @@ pub mod scanf;
 pub mod libc_callback;
 pub mod libc_extra;
 pub mod libc_sys;
+pub mod libc_data;
+pub mod libc_stdio;
 pub mod libc_fs;
 pub mod view;
 pub mod layout;
