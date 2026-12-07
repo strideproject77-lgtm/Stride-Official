@@ -1,120 +1,278 @@
-import os
-import sys
 import json
-import time
+import os
 import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlparse
 import http.client
 
 API_KEY = os.getenv("GEMINI_API_KEY")
 STATUS_WEBHOOK = os.getenv("DISCORD_STATUS_WEBHOOK")
-CHAT_WEBHOOK = os.getenv("DISCORD_CHAT_WEBHOOK")
+MAX_TIME_BUDGET = 5.6 * 60 * 60
+REQUEST_TIMEOUT = 60
+COMMAND_TIMEOUT = 20 * 60
+MAX_PATCH_BYTES = 250_000
+ALLOWED_ROOTS = (Path("runtime-rust/src"), Path("runtime-rust/tests"))
 
-if not all([API_KEY, STATUS_WEBHOOK, CHAT_WEBHOOK]):
-    print("Critical Infrastructure Configuration Deficit Detected!")
-    sys.exit(1)
 
-def send_discord_log(webhook_url, content_text):
+def run_command(args, timeout=COMMAND_TIMEOUT):
+    return subprocess.run(
+        args, capture_output=True, text=True, timeout=timeout, check=False
+    )
+
+
+def send_discord_log(content_text):
+    if not STATUS_WEBHOOK:
+        print(content_text)
+        return
     try:
-        url_segments = webhook_url.replace("https://discord.com", "").split("/")
-        w_id, w_token = url_segments[0], url_segments[1]
-        
-        connection = http.client.HTTPSConnection("discord.com")
+        parsed = urlparse(STATUS_WEBHOOK)
+        if parsed.scheme != "https" or parsed.hostname != "discord.com":
+            raise ValueError("Status webhook must use https://discord.com")
+        connection = http.client.HTTPSConnection(
+            parsed.hostname, timeout=REQUEST_TIMEOUT
+        )
         payload = json.dumps({"content": content_text})
-        headers = {'Content-Type': 'application/json'}
-        connection.request("POST", f"/api/webhooks/{w_id}/{w_token}", payload, headers)
-        connection.getresponse().read() # Fix: Removed variable stacking assignment
-    except Exception as e:
-        print(f"Metrics submission fallback logging failure: {str(e)}")
+        connection.request(
+            "POST", parsed.path, payload, {"Content-Type": "application/json"}
+        )
+        response = connection.getresponse()
+        response.read()
+        if response.status >= 300:
+            print(f"Discord status webhook returned HTTP {response.status}")
+        connection.close()
+    except Exception as exc:
+        print(f"Discord status logging failed: {exc}")
+
 
 def query_gemini_engine(orchestration_prompt):
-    conn = http.client.HTTPSConnection("googleapis.com") # Fix: Accurate host url
+    connection = http.client.HTTPSConnection(
+        "googleapis.com", timeout=REQUEST_TIMEOUT
+    )
     payload = json.dumps({
         "contents": [{"parts": [{"text": orchestration_prompt}]}],
-        "generationConfig": {"temperature": 0.25, "responseMimeType": "application/json"}
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json"
+        }
     })
-    headers = {'Content-Type': 'application/json'}
-    url = f"/v1beta/models/gemini-2.5-flash:generateContent?key={API_KEY}"
-    
-    conn.request("POST", url, payload, headers)
-    response_chunk = conn.getresponse().read().decode("utf-8") # Fix: Replaced syntax string corruption
-    try:
-        return json.loads(response_chunk)['candidates'][0]['content']['parts'][0]['text']
-    except Exception:
-        raise Exception(f"Upstream JSON validation failure: {response_chunk}")
+    path = f"/v1beta/models/gemini-2.5-flash:generateContent?key={API_KEY}"
+    connection.request(
+        "POST", path, payload, {"Content-Type": "application/json"}
+    )
+    response = connection.getresponse()
+    response_text = response.read().decode("utf-8")
+    connection.close()
+    if response.status >= 300:
+        raise RuntimeError(
+            f"Gemini API returned HTTP {response.status}: {response_text[:2000]}"
+        )
+    envelope = json.loads(response_text)
+    candidates = envelope.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(
+            f"Gemini returned no candidates: {json.dumps(envelope)[:2000]}"
+        )
+    return candidates[0]["content"]["parts"][0]["text"]
+
+
+def validate_patch(patch):
+    if not isinstance(patch, dict):
+        raise ValueError("AI response must be a JSON object")
+    if not all(key in patch for key in ("discord_status", "filepath", "code")):
+        raise ValueError("AI response is missing required fields")
+    if not isinstance(patch["discord_status"], str) or not patch["discord_status"].strip():
+        raise ValueError("Patch status must be a non-empty string")
+    if not isinstance(patch["filepath"], str) or not isinstance(patch["code"], str):
+        raise ValueError("Patch filepath and code must be strings")
+    if not patch["code"].strip():
+        raise ValueError("Refusing to write an empty source file")
+    if len(patch["code"].encode("utf-8")) > MAX_PATCH_BYTES:
+        raise ValueError(f"Patch exceeds the {MAX_PATCH_BYTES}-byte safety limit")
+
+    raw_path = Path(patch["filepath"])
+    if raw_path.is_absolute() or ".." in raw_path.parts:
+        raise ValueError("Absolute paths and parent traversal are forbidden")
+    if raw_path.suffix != ".rs":
+        raise ValueError("Autonomous writes are restricted to Rust source files")
+    if not any(raw_path.is_relative_to(root) for root in ALLOWED_ROOTS):
+        raise ValueError(
+            "Autonomous writes are restricted to runtime-rust/src and runtime-rust/tests"
+        )
+
+    resolved = raw_path.resolve()
+    if not any(resolved.is_relative_to(root.resolve()) for root in ALLOWED_ROOTS):
+        raise ValueError("Resolved target escapes the allowed source directories")
+    if raw_path.is_symlink():
+        raise ValueError("Refusing to overwrite a symbolic link")
+    return raw_path
+
+
+def rollback_target(target):
+    tracked = run_command(["git", "ls-files", "--error-unmatch", "--", str(target)])
+    if tracked.returncode == 0:
+        run_command(["git", "restore", "--source=HEAD", "--", str(target)])
+    elif target.exists():
+        target.unlink()
+    parent = target.parent
+    while parent != Path(".") and parent.exists():
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+
 
 def run_project_compilation_checks():
-    rust_diagnostics = subprocess.run(["cargo", "check", "--manifest-path", "runtime-rust/Cargo.toml"], capture_output=True, text=True)
-    if rust_diagnostics.returncode != 0:
-        return False, rust_diagnostics.stderr
-    return True, "Workspace status clean."
+    checks = [
+        ["git", "diff", "--check"],
+        ["cargo", "check", "--manifest-path", "runtime-rust/Cargo.toml"],
+        ["cargo", "test", "--manifest-path", "runtime-rust/Cargo.toml", "--no-fail-fast"],
+    ]
+    diagnostics = []
+    for command in checks:
+        try:
+            result = run_command(command)
+        except subprocess.TimeoutExpired:
+            return False, f"Timed out after {COMMAND_TIMEOUT}s: {' '.join(command)}"
+        output = (result.stdout + "\n" + result.stderr).strip()
+        if result.returncode != 0:
+            diagnostics.append(
+                f"$ {' '.join(command)}\nExit code: {result.returncode}\n{output[-12000:]}"
+            )
+            return False, "\n\n".join(diagnostics)
+        diagnostics.append(f"PASS: {' '.join(command)}")
+    return True, "\n".join(diagnostics)
+
 
 def main():
+    if not API_KEY:
+        print("Missing required GEMINI_API_KEY repository secret.")
+        return 1
+
+    branch = run_command(["git", "branch", "--show-current"])
+    if branch.returncode != 0 or branch.stdout.strip() != "main":
+        print("Safety stop: autonomous worker may only run on main.")
+        return 1
+
+    initial_status = run_command(["git", "status", "--porcelain", "--untracked-files=all"])
+    if initial_status.returncode != 0 or initial_status.stdout.strip():
+        print("Safety stop: checkout is not clean; refusing to touch existing changes.")
+        print(initial_status.stdout)
+        return 1
+
     start_time = time.time()
-    MAX_TIME_BUDGET = 5.6 * 60 * 60 
-    
-    initial_intent = os.getenv("ISSUE_TITLE", "Automated Architecture Expansion Sequence Initiated")
-    initial_details = os.getenv("ISSUE_BODY", "Standard autonomous optimization loop pipeline execution active.")
-    
-    send_discord_log(STATUS_WEBHOOK, f"🏁 **Stride Grand Strategy Pipeline Fully Active.**\n*Objective State:* {initial_intent}\nSystem operating with 6-Hour continuous processing capacity window.")
-    
-    override_instruction = f"Initial Trigger Intent: {initial_intent}\nDetails: {initial_details}"
-    
-    while (time.time() - start_time) < MAX_TIME_BUDGET:
-        current_elapsed_m = int((time.time() - start_time) / 60)
-        
-        workspace_context = ""
-        if os.path.exists("STRIDE_HANDOFF.md"):
-            with open("STRIDE_HANDOFF.md", "r") as f:
-                workspace_context = f"\n--- Critical Project Architecture Baseline Documents ---\n{f.read()}"
-        
-        global_intent_prompt = f"""
-        You are an autonomous Lead Systems Architect managing Stride.
-        Your core mandate is optimizing Stride to achieve ultimate Android App compatibility targets.
-        You are running on a 6-hour continuous computing block. Choose a practical 30-45 minute milestone code optimization chunk.
-        
-        Current Workspace State Context: {workspace_context}
-        Latest External Operational Override Target: {override_instruction}
-        
-        RULE: If 'Latest External Operational Override Target' is empty or completed, evaluate the codebase and determine the NEXT most critical, useful architectural step to build out application support (e.g., FFI bridges, DEX decoding structures, or environment hooks). Do NOT stop, wait, or pause.
-        
-        Output valid code implementation maps.
-        Respond ONLY with a JSON dictionary block:
-        {{"discord_status": "Short concise logging update for the team...", "filepath": "target/path/to/file.rs", "code": "raw source contents here"}}
-        """
-        
+    initial_intent = os.getenv(
+        "ISSUE_TITLE", "Autonomous Stride architecture improvement"
+    )
+    initial_details = os.getenv(
+        "ISSUE_BODY", "Inspect the repository and implement the next safe, testable milestone."
+    )
+    override_instruction = (
+        f"Initial objective: {initial_intent}\nDetails: {initial_details}"
+    )
+    send_discord_log(
+        f"Stride autonomous worker started on main.\nObjective: {initial_intent}\n"
+        "Writes are limited to runtime-rust Rust source/tests; cargo check and cargo test are required."
+    )
+
+    while time.time() - start_time < MAX_TIME_BUDGET:
+        handoff = Path("STRIDE_HANDOFF.md")
+        workspace_context = handoff.read_text(encoding="utf-8")[:30000] if handoff.exists() else ""
+        prompt = f"""
+You are the autonomous lead Rust systems engineer for Stride, an Android application
+compatibility/runtime project. Implement one substantial, coherent, testable milestone
+that improves real APK compatibility. Inspect existing code before proposing changes.
+Do not create demos, placeholder implementations, fake success paths, or duplicate APIs.
+Preserve existing behavior and add/update meaningful tests where practical.
+
+Repository context:
+{workspace_context}
+
+Current task:
+{override_instruction}
+
+Hard constraints:
+- Return exactly one JSON object with keys discord_status, filepath, code.
+- filepath must be one Rust file under runtime-rust/src/ or runtime-rust/tests/.
+- Return the complete contents of that one file, not a diff.
+- Do not modify workflows, scripts, secrets, build configuration, or unrelated files.
+- Do not claim tests passed; the runner will execute cargo check and cargo test.
+- If the task cannot be implemented safely in one file, choose a smaller valid milestone.
+JSON format:
+{{"discord_status":"short implementation summary","filepath":"runtime-rust/src/example.rs","code":"complete Rust source"}}
+"""
         try:
-            raw_ai_payload = query_gemini_engine(global_intent_prompt)
-            execution_patch = json.loads(raw_ai_payload)
-            
-            send_discord_log(STATUS_WEBHOOK, f"🧱 **Processing Architectural Block:** {execution_patch['discord_status']}")
-            
-            target_path = execution_patch["filepath"]
-            os.makedirs(os.path.dirname(target_path), exist_ok=True)
-            with open(target_path, "w") as f:
-                f.write(execution_patch["code"])
-                
-            compiles_cleanly, logging_diagnostics = run_project_compilation_checks()
-            if compiles_cleanly:
-                send_discord_log(STATUS_WEBHOOK, f"⚙️ **Compilation Pass:** Milestone chunk integrated successfully.")
-                subprocess.run(["git", "config", "user.name", "Stride Cloud Engineer"])
-                subprocess.run(["git", "config", "user.email", "engineer@stride.internal"])
-                subprocess.run(["git", "add", "."])
-                subprocess.run(["git", "commit", "-m", f"auto-patch: {execution_patch['discord_status']}"])
-                subprocess.run(["git", "push"])
-                
-                override_instruction = ""
-            else:
-                send_discord_log(STATUS_WEBHOOK, f"⚠️ **Compilation Validation Exception Encountered:** Compiler engine threw errors. Activating dynamic self-repair sequences...")
-                override_instruction = f"CURRENT IMPERATIVE TASK: Fix the structural compilation error you just created in the last step. Diagnostics:\n{logging_diagnostics}"
+            raw = query_gemini_engine(prompt)
+            patch = json.loads(raw)
+            target = validate_patch(patch)
+
+            status = run_command(["git", "status", "--porcelain", "--untracked-files=all"])
+            if status.returncode != 0 or status.stdout.strip():
+                raise RuntimeError("Workspace changed unexpectedly; stopping to protect main.")
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(patch["code"], encoding="utf-8")
+
+            passed, diagnostics = run_project_compilation_checks()
+            if not passed:
+                rollback_target(target)
+                send_discord_log(
+                    f"Validation failed; patch rolled back.\n{patch['discord_status']}\n"
+                    f"{diagnostics[-5000:]}"
+                )
+                override_instruction = (
+                    "Repair the previous attempted milestone. It was rolled back and "
+                    "must be regenerated as a complete single-file implementation.\n"
+                    + diagnostics[-10000:]
+                )
+                time.sleep(30)
                 continue
-                
-        except Exception as pipeline_error:
-            send_discord_log(STATUS_WEBHOOK, f"🚨 **Core Worker Loop Pipeline Delay Exception:** {str(pipeline_error)}")
-            time.sleep(30)
-            
-        time.sleep(45)
-        
-    send_discord_log(STATUS_WEBHOOK, f"🏁 **6-Hour Cloud Compute Window Successfully Completed.** System context clean down routine running.")
+
+            staged = run_command(["git", "add", "--", str(target)])
+            if staged.returncode != 0:
+                rollback_target(target)
+                raise RuntimeError(staged.stderr[-4000:])
+            staged_names = run_command(["git", "diff", "--cached", "--name-only"])
+            if staged_names.returncode != 0 or staged_names.stdout.strip().splitlines() != [str(target)]:
+                run_command(["git", "reset", "--", str(target)])
+                rollback_target(target)
+                raise RuntimeError("Safety stop: staged file list did not match the validated target.")
+
+            run_command(["git", "config", "user.name", "Stride Cloud Engineer"])
+            run_command(["git", "config", "user.email", "engineer@stride.internal"])
+            commit = run_command(
+                ["git", "commit", "-m", f"auto-patch: {patch['discord_status'][:120]}"]
+            )
+            if commit.returncode != 0:
+                rollback_target(target)
+                raise RuntimeError(commit.stderr[-4000:])
+
+            push = run_command(["git", "push", "origin", "HEAD:main"])
+            if push.returncode != 0:
+                send_discord_log(
+                    "Validated commit was created locally but push to main failed. "
+                    "Worker will stop; inspect Actions logs.\n" + push.stderr[-3000:]
+                )
+                return 1
+
+            send_discord_log(
+                f"Committed to main after cargo check and cargo test passed.\n"
+                f"Milestone: {patch['discord_status']}\n{diagnostics}"
+            )
+            override_instruction = (
+                "Continue with the next highest-priority compatibility milestone. "
+                "Inspect the updated repository and avoid repeating completed work."
+            )
+            time.sleep(45)
+        except Exception as exc:
+            send_discord_log(f"Worker iteration failed safely: {exc}")
+            time.sleep(45)
+
+    send_discord_log("Stride autonomous worker reached its configured execution window.")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
