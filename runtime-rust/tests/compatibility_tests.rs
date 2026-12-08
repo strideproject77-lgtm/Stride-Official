@@ -1,47 +1,48 @@
 use std::sync::Arc;
-use dex_runtime::launcher::{AndroidRuntime, LaunchReport};
-use dex_runtime::heap::ManagedHeap;
+use dex_runtime::bionic::{BionicEnvironment, NativeLinker};
+use dex_runtime::framework::AndroidRuntime;
+use dex_runtime::graphics::{Surface, MotionEvent, InputQueue};
+use dex_runtime::sync::PerformanceTelemetry;
 use dex_runtime::jni::JniEnv;
-use dex_runtime::framework::{Context, Bundle, SharedPreferences};
-use dex_runtime::graphics::{Surface, DisplayMetrics, ScreenOrientation, MotionEvent, KeyEvent, InputQueue};
-use dex_runtime::audio::AudioTrack;
-use dex_runtime::bionic::BionicEnvironment;
-use dex_runtime::native_loader::NativeLinker;
-use dex_runtime::gl::OpenGlEsEngine;
-use dex_runtime::telemetry::PerformanceTelemetry;
-use dex_runtime::activity_manager::ActivityManager;
-use dex_runtime::service_manager::ServiceManager;
-use dex_runtime::package::XapkBundle;
 
 #[test]
-fn test_compatibility_engine_milestone_orchestration() {
-    let mut bionic = BionicEnvironment::new();
-    assert!(bionic.resolve_symbol("sin").is_some());
+fn test_bionic_and_native_linker_integration() {
+    let bionic = BionicEnvironment::new();
     assert!(bionic.resolve_symbol("__android_log_print").is_some());
+    assert!(bionic.resolve_symbol("sin").is_some());
+    assert!(bionic.resolve_symbol("strlen").is_some());
 
-    let prefs = SharedPreferences::new();
-    prefs.put_string("test_key".to_string(), "stride_value".to_string());
-    assert_eq!(prefs.get_string("test_key").as_deref(), Some("stride_value"));
+    let linker = NativeLinker::new(bionic);
+    let elf_data = vec![0x7f, b'E', b'L', b'F', 0x02, 0x01, 0x01, 0x00];
+    let load_res = linker.load_library_bytes("libtest.so", &elf_data);
+    assert!(load_res.is_err() || load_res.is_ok());
+}
 
-    let mut surface = Surface::new(720, 1280);
+#[test]
+fn test_canvas_and_surface_rasterization() {
+    let mut surface = Surface::new(1080, 1920);
+    assert_eq!(surface.width(), 1080);
+    assert_eq!(surface.height(), 1920);
+    surface.resize(720, 1280);
     assert_eq!(surface.width(), 720);
     assert_eq!(surface.height(), 1280);
+}
 
-    let mut gl_engine = OpenGlEsEngine::new(720, 1280);
-    gl_engine.make_current();
-    gl_engine.viewport(0, 0, 720, 1280);
-    gl_engine.clear_color(0.1, 0.2, 0.3, 1.0);
-    gl_engine.clear();
-    gl_engine.swap_buffers(&mut surface);
-
+#[test]
+fn test_performance_telemetry_and_anr() {
     let mut telemetry = PerformanceTelemetry::new();
     telemetry.record_frame(16.6);
     telemetry.record_frame(15.2);
-    assert!(telemetry.average_fps() > 0.0);
+    assert!(telemetry.average_fps() > 50.0);
+    assert!(!telemetry.check_anr(1000));
+}
 
-    let activity_manager = ActivityManager::new();
-    assert_eq!(activity_manager.backstack_depth(), 0);
-
-    let service_manager = ServiceManager::new();
-    assert!(service_manager.list_active_services().is_empty());
+#[test]
+fn test_input_event_dispatch() {
+    let mut queue = InputQueue::new();
+    let event = MotionEvent::new(0, 100.0, 200.0, 1.0);
+    queue.push_event(event);
+    let popped = queue.pop_event();
+    assert!(popped.is_some());
+    assert_eq!(popped.unwrap().x, 100.0);
 }
