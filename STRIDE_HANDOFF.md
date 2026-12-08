@@ -1,28 +1,17 @@
 # Stride Handoff
 
-Updated: 2026-12-08 — current operating state reconciled with `main` at `ed7329d2cf5632e4c4aabe25631aef5390c2a68c`. This header and the resume checklist below are authoritative; dated implementation entries later in this file are retained as historical records.
+Updated: 2026-11-15 (Phase 51 Rust suite + physical iOS app compile passed in workflow #918; no IPA packaging; device retest pending)
 
 ## Goal
 
 Build an iOS app that runs a growing, measured set of Android APKs, with a long-term goal of broad compatibility. Every support claim must name the APK/build, ABI, Android API assumptions, iPhone/iOS version, and real-device result. Importing or inspecting an APK does not mean it runs.
 
-## Current repository and agent state
+## Working state
 
 - Repository: https://github.com/strideproject77-lgtm/Stride-Official
-- Active branch: `main` only. Do not create or switch to another branch; never force-push.
-- Current main HEAD at this handoff update: `ed7329d2cf5632e4c4aabe25631aef5390c2a68c`.
-- Autonomous agent: `scripts/stride_agent.py`, model pinned to `gemini-4-hydrogen`; no `/stride model` override.
-- Agent scope: `runtime-rust/crates/**` only. Workspace Rust changes must stay within the allowed crate source/test paths defined in `scripts/STRIDE_AGENT_PROMPT.md`.
-- Batch limits currently configured in the runner: up to 12 files, 350,000 bytes per file, 900,000 bytes total. Use a coherent batch; do not pad batches with unrelated files.
-- Required baseline: JIT-less. JIT remains unavailable until a real block translator and matching execution evidence exist.
-- Validation gate: `git diff --check`, workspace `cargo check`, then workspace `cargo test --no-fail-fast`. Report only results actually returned by the run.
-- Real APK compatibility requires fresh device evidence. CI/unit tests, APK parsing, import, or reaching a screen are not sufficient.
-- Do not touch Updates 36–38 or other user-committed work unless the user explicitly asks. Do not change Swift/UI, IPA workflows, Codemagic, secrets, or log receiver under the autonomous Rust agent's scope.
-- No current device retest or new workflow result is asserted by this documentation update.
-
-## Historical record policy
-
-The dated entries below preserve what the repository's earlier development branch and workflows recorded at the time. References there to `feat/dex-class-method-loader`, PR #1, old main HEADs, or historical "main untouched" statements are historical facts, not current instructions. Do not resume those old branch workflows or reinterpret those entries as the present repository state.
+- Continue on branch: feat/dex-class-method-loader
+- Draft PR: https://github.com/strideproject77-lgtm/Stride-Official/pull/1
+- The branch was reconciled with latest main by a two-parent merge commit, preserving main's newer ELF address-overflow validation.
 
 ## Common Compatibility Engine — current implementation checkpoint (2026-11-13)
 
@@ -204,23 +193,21 @@ This percentage describes only the pinned Hill Climb build, never general Androi
 - Do not merge PR #1 until checks and review pass.
 
 
-## Current next steps
+## Next steps
 
-1. Read the latest main commits, this handoff, and `scripts/STRIDE_AGENT_PROMPT.md` before choosing work.
-2. Inspect current runtime source and actual blocker evidence; prioritize shared fixes that improve multiple APKs.
-3. Implement one substantial, internally consistent multi-file Rust batch within the agent's allowed crate paths. Do not duplicate completed work or add app-specific shortcuts.
-4. Run the configured validation gate at a meaningful checkpoint. If the agent run reports quota/outage/queue failure, state that clearly; do not claim a successful implementation or validation.
-5. Update this handoff with the exact commit, measured diff totals, validation outcome, and remaining real-device checks only after those facts are available.
+1. Continue implementation without routine workflow runs. At a deliberate verification checkpoint, run Rust-only tests first. Enable `build_ios` only when Swift/Xcode linkage needs verification or an IPA is explicitly needed.
+2. Verify the Rust ABI on valid DEX input and exercise malformed/oversized DEX handling. Do not use a real HCR APK as a substitute for a controlled fixture.
+3. Obtain the selected v1.73.2 (1016) ARM64 + ARMv7 Android 7+ bundle; record its SHA-256 and inspect manifest, DEX, native libraries/resources, then write a requirement report. Public metadata alone is insufficient for that gate.
+4. Build a tiny clean-room launch fixture to measure verifier, class-loader, Activity, rendering, and input work before promising HCR dates.
+5. Expand toward the pinned HCR build by implementing observed dependencies; update the target percentage only when acceptance evidence passes.
 
 ## Resume checklist
 
-- Confirm the current `main` HEAD before any write; abort/reconcile if it has advanced.
-- Keep all work on `main`; no extra branches and no force-push.
-- Confirm the autonomous agent remains pinned to Gemini 4 Hydrogen and its allowed file scope before dispatching work.
-- Prefer large coherent batches (normally 3–12 genuinely related files) rather than isolated cosmetic edits.
-- Do not run an IPA build for routine Rust work. Use Codemagic only when the existing build path is needed and GitHub's macOS runner is unavailable/queued, following the user's existing setup.
-- For every completed batch, report changed file count and aggregate additions/removals from the actual commit; distinguish green additions from red removals.
-- Keep CI validation and physical-device APK execution as separate evidence categories.
+- Confirm branch feat/dex-class-method-loader and current workflow status.
+- Read the Hill Climb target gate, current 0% status, and workflow policy above.
+- Recent code step: APK import invokes the Rust DEX inventory FFI with bounded extraction; Rust workspace tests pass in run #120, but Swift/Xcode integration still needs its own device-build checkpoint.
+- Latest implementation: class inventory decodes method instruction streams, validates incoming register-word layout, checks selected register formats including invoke/range lists/windows and selected wide pairs, structurally validates try/catch ranges/handlers and instruction-boundary alignment, checks direct/virtual method classification plus duplicate definitions, and now resolves method_id/field_id entries to declaring-class descriptors, names, prototypes, and field types. This is still static metadata; next build the minimum runtime class/method resolution path against a controlled fixture, then use the exact pinned HCR bundle to determine which framework/native dependencies are actually needed. The invoke/wide/try-catch batch and `ClassRegistry` tests passed in Rust-only CI run #120; never enable `build_ios` for routine Rust checks. The registry resolves exact declared methods and fields and deliberately leaves Android framework/inherited references unresolved. Next implement a controlled static-method invocation/call-frame fixture; keep the current field interpreter limited to integer-like primitive fields. The field parser/registry and integer field-execution bulk passed Rust CI in run #120 (53 unit tests). Static invoke/call-frame support passed run #122 (58 total Rust unit tests). Bounded invoke-direct passed run #125 (61 total). Object allocation plus exact-runtime-class invoke-virtual dispatch passed run #131 (65 total). No managed heap/GC, constructors, superclass/interface dispatch, invoke-super, object-valued returns, wide arguments/results, or exception propagation is implemented. The CI fixes included module-qualified imports, a test return-register correction, field reference count correction, and code-item error propagation/fixture fixes. Review the new Swift tests at a later iOS integration checkpoint. Obtain/pin the exact official APK before writing HCR-specific app-execution code.
+
 
 ## Latest CI failure diagnosis (2026-11-07)
 

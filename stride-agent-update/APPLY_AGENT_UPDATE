@@ -1,0 +1,46 @@
+#!/bin/sh
+set -eu
+
+# Apply the committed Stride agent bundle to the active runtime instructions.
+PACKAGE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$PACKAGE_DIR/.." && pwd)
+
+cd "$REPO_ROOT"
+
+if [ ! -d .git ]; then
+  echo "ERROR: repository root not found." >&2
+  exit 1
+fi
+
+BRANCH=$(git branch --show-current)
+if [ "$BRANCH" != "main" ]; then
+  echo "ERROR: apply only from main (current branch: $BRANCH)." >&2
+  exit 1
+fi
+
+if [ -n "$(git status --porcelain)" ]; then
+  echo "ERROR: working tree is not clean. Commit or safely stash changes first." >&2
+  exit 1
+fi
+
+for file in stride_agent.py STRIDE_AGENT_PROMPT.md; do
+  if [ ! -f "$PACKAGE_DIR/scripts/$file" ]; then
+    echo "ERROR: missing bundle file: scripts/$file" >&2
+    exit 1
+  fi
+done
+
+mkdir -p scripts
+install -m 0644 "$PACKAGE_DIR/scripts/stride_agent.py" scripts/stride_agent.py
+install -m 0644 "$PACKAGE_DIR/scripts/STRIDE_AGENT_PROMPT.md" scripts/STRIDE_AGENT_PROMPT.md
+
+python3 - <<'PY'
+import ast
+from pathlib import Path
+
+ast.parse(Path("scripts/stride_agent.py").read_text(encoding="utf-8"))
+print("Python syntax check: passed")
+PY
+
+git diff --check
+echo "Agent bundle applied. Review the two files under scripts/ and commit the changes on main."
