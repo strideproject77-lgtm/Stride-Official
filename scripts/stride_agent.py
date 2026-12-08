@@ -125,25 +125,106 @@ def discover_dahl_model():
     _DAHL_DISCOVERED_MODEL = candidates[0]
     return _DAHL_DISCOVERED_MODEL
 
+def _extract_dahl_text(data):
+    """Normalize common OpenAI-compatible completion payload variants."""
+    if not isinstance(data, dict):
+        raise RuntimeError("Dahl returned a non-object response.")
+    choices = data.get("choices") or []
+    if choices and isinstance(choices[0], dict):
+        choice = choices[0]
+        message = choice.get("message") or {}
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str) and content.strip():
+            return content
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, str):
+                    parts.append(part)
+                elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+            joined = "\\n".join(part for part in parts if part.strip())
+            if joined.strip():
+                return joined
+        text_value = choice.get("text")
+        if isinstance(text_value, str) and text_value.strip():
+            return text_value
+        # Some OpenAI-compatible reasoning models place their user-facing
+        # completion in a separate field; accept it only as a last resort.
+        for key in ("final", "output_text"):
+            value = message.get(key) if isinstance(message, dict) else None
+            if isinstance(value, str) and value.strip():
+                return value
+        finish = choice.get("finish_reason") or "unknown"
+        message_keys = sorted(message.keys()) if isinstance(message, dict) else []
+        raise RuntimeError(
+            "Dahl completion has no usable message.content "
+            f"(finish_reason={finish}, message_fields={message_keys}, response_fields={sorted(data.keys())})."
+        )
+    output_text = data.get("output_text")
+    if isinstance(output_text, str) and output_text.strip():
+        return output_text
+    raise RuntimeError(
+        "Dahl returned no completion choices "
+        f"(response_fields={sorted(data.keys())})."
+    )
+
+
 def ask_dahl(prompt):
     if not DAHL_API_KEY:
         raise RuntimeError("Missing DAHL_API_KEY GitHub Actions secret.")
     model = discover_dahl_model()
-    payload = json.dumps({"model": model, "messages": [{"role": "system", "content": "Return only valid JSON and follow the requested schema exactly."}, {"role": "user", "content": prompt}], "temperature": 0.15, "response_format": {"type": "json_object"}}).encode("utf-8")
-    request = urllib.request.Request(DAHL_BASE_URL + "/chat/completions", data=payload, method="POST", headers={"Authorization": "Bearer " + DAHL_API_KEY, "Content-Type": "application/json", "Accept": "application/json"})
+    messages = [
+        {"role": "system", "content": "Return only one valid JSON object. Do not use markdown fences or commentary. Follow the requested schema exactly."},
+        {"role": "user", "content": prompt},
+    ]
+    # Keep the request OpenAI-compatible: some gateways silently return an
+    # empty body when response_format=json_object is unsupported by a model.
+    base_payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.1,
+        "max_tokens": 16000,
+        "stream": False,
+    }
+    last_error = None
     for attempt in range(5):
+        payload_obj = dict(base_payload)
+        # GLM reasoning endpoints may emit only an internal reasoning channel
+        # unless thinking is explicitly disabled. Retry once in that mode.
+        if attempt >= 1:
+            payload_obj["thinking"] = {"type": "disabled"}
+        payload = json.dumps(payload_obj).encode("utf-8")
+        request = urllib.request.Request(
+            DAHL_BASE_URL + "/chat/completions",
+            data=payload,
+            method="POST",
+            headers={
+                "Authorization": "Bearer " + DAHL_API_KEY,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
         try:
             with urllib.request.urlopen(request, timeout=180) as response:
-                data = json.loads(response.read().decode("utf-8"))
-            choices = data.get("choices") or []
-            if not choices:
-                raise RuntimeError("Dahl returned no completion choices.")
-            content = choices[0].get("message", {}).get("content")
-            if not isinstance(content, str) or not content.strip():
-                raise RuntimeError("Dahl returned an empty model response.")
-            return content
+                raw = response.read().decode("utf-8", "replace")
+            if not raw.strip():
+                raise RuntimeError("Dahl returned an empty HTTP response body.")
+            data = json.loads(raw)
+            try:
+                return _extract_dahl_text(data)
+            except RuntimeError as exc:
+                last_error = str(exc)
+                if attempt < 4:
+                    time.sleep(min(8 * (2 ** attempt), 60))
+                    continue
+                raise RuntimeError(last_error)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:700]
+            if exc.code in (400, 422) and attempt == 0:
+                # Retry without optional provider-specific output constraints.
+                last_error = f"Dahl rejected optional request parameters: HTTP {exc.code}: {detail}"
+                continue
             if exc.code in (429, 500, 502, 503, 504) and attempt < 4:
                 try:
                     delay = float(exc.headers.get("Retry-After") or 10 * (2 ** attempt))
@@ -153,11 +234,18 @@ def ask_dahl(prompt):
                 continue
             raise RuntimeError(f"Dahl API returned HTTP {exc.code}: {detail}")
         except (urllib.error.URLError, TimeoutError) as exc:
+            last_error = f"Dahl API connection failed: {exc}"
             if attempt < 4:
-                time.sleep(min(10 * (2 ** attempt), 120))
+                time.sleep(min(10 * (2 ** attempt), 60))
                 continue
-            raise RuntimeError(f"Dahl API connection failed: {exc}")
-    raise RuntimeError("Dahl API retry budget exhausted.")
+            raise RuntimeError(last_error)
+        except (json.JSONDecodeError, UnicodeError) as exc:
+            last_error = f"Dahl returned malformed JSON: {exc}"
+            if attempt < 4:
+                time.sleep(min(8 * (2 ** attempt), 60))
+                continue
+            raise RuntimeError(last_error)
+    raise RuntimeError("Dahl API retry budget exhausted: " + str(last_error or "unknown response error"))
 
 def ask_model(prompt):
     if LLM_PROVIDER == "dahl":
