@@ -9,10 +9,10 @@ import urllib.error
 from pathlib import Path
 
 API_KEY = os.getenv("GEMINI_API_KEY")
-DAHL_API_KEY = os.getenv("DAHL_API_KEY")
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "dahl").strip().lower()
-DAHL_BASE_URL = os.getenv("DAHL_BASE_URL", "https://inference.dahl.global/v1").rstrip("/")
-DAHL_MODEL = os.getenv("DAHL_MODEL", "").strip()
+CODECRAFT_API_KEY = os.getenv("CODECRAFT_API_KEY")
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "codecraft").strip().lower()
+CODECRAFT_BASE_URL = os.getenv("CODECRAFT_BASE_URL", "https://codecraftapi.com/v1").rstrip("/")
+CODECRAFT_MODEL = os.getenv("CODECRAFT_MODEL", "claude-opus-5.5").strip()
 _DAHL_DISCOVERED_MODEL = None
 TOKEN = os.getenv("GITHUB_TOKEN")
 REPO = os.getenv("GITHUB_REPOSITORY")
@@ -206,12 +206,12 @@ def _is_dahl_capacity_error(code, message):
     )
 
 
-def ask_dahl(prompt):
-    if not DAHL_API_KEY:
-        raise RuntimeError("Missing DAHL_API_KEY GitHub Actions secret.")
+def ask_codecraft(prompt):
+    if not CODECRAFT_API_KEY:
+        raise RuntimeError("Missing CODECRAFT_API_KEY GitHub Actions secret.")
 
     # Use exactly one configured model. No fallback chain.
-    model = DAHL_MODEL or discover_dahl_model()
+    model = CODECRAFT_MODEL or discover_CodeCraft_model()
     messages = [
         {"role": "system", "content": "Return only one valid JSON object. Do not use markdown fences or commentary. Follow the requested schema exactly."},
         {"role": "user", "content": prompt},
@@ -220,39 +220,39 @@ def ask_dahl(prompt):
     for attempt in range(4):
         payload = {"model": model, "messages": messages, "temperature": 0.1, "max_tokens": 16000, "stream": False}
         request = urllib.request.Request(
-            DAHL_BASE_URL + "/chat/completions",
+            CODECRAFT_BASE_URL + "/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
             method="POST",
-            headers={"Authorization": "Bearer " + DAHL_API_KEY, "Content-Type": "application/json", "Accept": "application/json"},
+            headers={"Authorization": "Bearer " + CODECRAFT_API_KEY, "Content-Type": "application/json", "Accept": "application/json"},
         )
         try:
             with urllib.request.urlopen(request, timeout=240) as response:
                 raw = response.read().decode("utf-8", "replace")
             if not raw.strip():
-                raise RuntimeError("Dahl returned an empty HTTP response body.")
-            return _extract_dahl_text(json.loads(raw))
+                raise RuntimeError("CodeCraft returned an empty HTTP response body.")
+            return _extract_CodeCraft_text(json.loads(raw))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:1200]
-            error_code, error_message = _dahl_error_details(detail)
+            error_code, error_message = _CodeCraft_error_details(detail)
             last_error = f"{model}: HTTP {exc.code}: {error_message}"
-            if exc.code == 429 and _is_dahl_capacity_error(error_code, error_message):
-                delay = _dahl_retry_after(exc.headers, 30)
+            if exc.code == 429 and _is_CodeCraft_capacity_error(error_code, error_message):
+                delay = _CodeCraft_retry_after(exc.headers, 30)
                 if attempt < 3 and delay <= 120:
-                    status(f"Dahl model {model} is at concurrency capacity; waiting {int(delay)} seconds before retry {attempt + 2}/4. No fallback model will be used.")
+                    status(f"CodeCraft model {model} is at concurrency capacity; waiting {int(delay)} seconds before retry {attempt + 2}/4. No fallback model will be used.")
                     time.sleep(max(5, delay))
                     continue
                 raise RuntimeError(
-                    f"Dahl model {model} remains at concurrency capacity after bounded retries. "
+                    f"CodeCraft model {model} remains at concurrency capacity after bounded retries. "
                     "Worker is stopping safely; this is a provider admission/capacity limit, not a runtime build failure. "
                     + last_error
                 )
             if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
-                delay = _dahl_retry_after(exc.headers, 8 * (2 ** attempt))
+                delay = _CodeCraft_retry_after(exc.headers, 8 * (2 ** attempt))
                 time.sleep(min(max(delay, 5), 90))
                 continue
             raise RuntimeError(last_error)
         except (urllib.error.URLError, TimeoutError) as exc:
-            last_error = f"{model}: Dahl connection failed: {exc}"
+            last_error = f"{model}: CodeCraft connection failed: {exc}"
             if attempt < 3:
                 time.sleep(min(8 * (2 ** attempt), 45))
                 continue
@@ -260,11 +260,11 @@ def ask_dahl(prompt):
             last_error = f"{model}: invalid or empty completion: {exc}"
             if attempt < 3:
                 time.sleep(min(5 * (2 ** attempt), 30))
-    raise RuntimeError(f"Dahl model {model} request failed after four bounded attempts. {last_error or 'Unknown provider response.'}")
+    raise RuntimeError(f"CodeCraft model {model} request failed after four bounded attempts. {last_error or 'Unknown provider response.'}")
 
 def ask_model(prompt):
-    if LLM_PROVIDER == "dahl":
-        return ask_dahl(prompt)
+    if LLM_PROVIDER == "codecraft":
+        return ask_codecraft(prompt)
     if LLM_PROVIDER != "gemini":
         raise RuntimeError(f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}")
     if not API_KEY:
@@ -380,13 +380,13 @@ def continue_run():
 
 
 def main():
-    if LLM_PROVIDER == "dahl" and not DAHL_API_KEY:
-        print("Missing DAHL_API_KEY.")
+    if LLM_PROVIDER == "codecraft" and not CODECRAFT_API_KEY:
+        print("Missing CODECRAFT_API_KEY.")
         return 1
     if LLM_PROVIDER == "gemini" and not API_KEY:
         print("Missing GEMINI_API_KEY.")
         return 1
-    if LLM_PROVIDER not in ("dahl", "gemini"):
+    if LLM_PROVIDER not in ("codecraft", "gemini"):
         print(f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}")
         return 1
     branch = run(["git", "branch", "--show-current"])
@@ -403,7 +403,7 @@ def main():
     started = time.time()
     objective = os.getenv("ISSUE_TITLE", "Autonomous Stride runtime improvement")
     task = f"Initial objective: {objective}\n{os.getenv('ISSUE_BODY', '')}"
-    selected_model = (DAHL_MODEL or "auto-discover DeepSeek V4 Flash") if LLM_PROVIDER == "dahl" else MODEL
+    selected_model = CODECRAFT_MODEL if LLM_PROVIDER == "codecraft" else MODEL
     status(f"Stride multi-file autonomous worker started on main. Provider: {LLM_PROVIDER}; Model: {selected_model}. Objective: {objective}")
     while time.time() - started < BUDGET:
         if not wait_control():
