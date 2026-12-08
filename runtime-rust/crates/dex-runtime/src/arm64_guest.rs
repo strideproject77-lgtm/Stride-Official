@@ -90,6 +90,9 @@ pub struct GuestMemory {
     heap_next: u64,
     heap_allocations: BTreeMap<u64, usize>,
     heap_free: BTreeMap<u64, usize>,
+    /// Most recent fault description (address/width/permission or host-call failure) so a bare
+    /// `MemoryOutOfBounds` can be diagnosed from device logs.
+    last_fault: std::cell::RefCell<Option<String>>,
 }
 
 impl GuestMemory {
@@ -99,13 +102,13 @@ impl GuestMemory {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size).map_err(|_| Arm64Error::MemoryLimit)?;
         bytes.resize(size, 0);
-        Ok(Self { base, bytes, protected_ranges: Vec::new(), last_range: [std::cell::Cell::new(0), std::cell::Cell::new(0)], strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new() })
+        Ok(Self { base, bytes, protected_ranges: Vec::new(), last_range: [std::cell::Cell::new(0), std::cell::Cell::new(0)], strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new(), last_fault: std::cell::RefCell::new(None) })
     }
 
     pub fn from_bytes(base: u64, bytes: Vec<u8>) -> Result<Self, Arm64Error> {
         if bytes.len() > MAX_GUEST_MEMORY { return Err(Arm64Error::MemoryLimit); }
         base.checked_add(bytes.len() as u64).ok_or(Arm64Error::AddressOverflow)?;
-        Ok(Self { base, bytes, protected_ranges: Vec::new(), last_range: [std::cell::Cell::new(0), std::cell::Cell::new(0)], strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new() })
+        Ok(Self { base, bytes, protected_ranges: Vec::new(), last_range: [std::cell::Cell::new(0), std::cell::Cell::new(0)], strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new(), last_fault: std::cell::RefCell::new(None) })
     }
 
     pub fn base(&self) -> u64 { self.base }
@@ -188,6 +191,10 @@ impl GuestMemory {
         Ok(new_address)
     }
 
+    pub fn record_fault(&self, message: String) { *self.last_fault.borrow_mut() = Some(message); }
+    pub fn take_fault(&self) -> Option<String> { self.last_fault.borrow_mut().take() }
+    pub fn peek_fault(&self) -> Option<String> { self.last_fault.borrow().clone() }
+
     /// Enable page/segment permission enforcement. Unmapped bytes become inaccessible.
     pub fn enable_strict_protections(&mut self) { self.strict_protections = true; }
 
@@ -217,22 +224,35 @@ impl GuestMemory {
             Some(region) => region,
             None => {
                 let index = self.protected_ranges.partition_point(|region| region.start <= address);
-                let candidate = index.checked_sub(1).ok_or(Arm64Error::MemoryOutOfBounds)?;
+                let Some(candidate) = index.checked_sub(1) else {
+                    self.record_fault(format!("{} of {} byte(s) at {:#x}: below every mapped range", if executable { "fetch" } else if write { "write" } else { "read" }, width, address));
+                    return Err(Arm64Error::MemoryOutOfBounds);
+                };
                 let region = &self.protected_ranges[candidate];
-                if !(address >= region.start && end <= region.end) { return Err(Arm64Error::MemoryOutOfBounds); }
+                if !(address >= region.start && end <= region.end) {
+                    self.record_fault(format!("{} of {} byte(s) at {:#x}: unmapped (nearest range {:#x}..{:#x})", if executable { "fetch" } else if write { "write" } else { "read" }, width, address, region.start, region.end));
+                    return Err(Arm64Error::MemoryOutOfBounds);
+                }
                 self.last_range[executable as usize].set(candidate);
                 region
             }
         };
         let allowed = if executable { region.protection.executable } else if write { region.protection.writable } else { region.protection.readable };
-        if allowed { Ok(()) } else { Err(Arm64Error::MemoryOutOfBounds) }
+        if allowed { Ok(()) } else {
+            self.record_fault(format!("{} of {} byte(s) at {:#x}: range {:#x}..{:#x} is not {}", if executable { "fetch" } else if write { "write" } else { "read" }, width, address, region.start, region.end, if executable { "executable" } else if write { "writable" } else { "readable" }));
+            Err(Arm64Error::MemoryOutOfBounds)
+        }
     }
 
     fn range(&self, address: u64, width: usize) -> Result<std::ops::Range<usize>, Arm64Error> {
-        let offset = address.checked_sub(self.base).ok_or(Arm64Error::MemoryOutOfBounds)?;
-        let start = usize::try_from(offset).map_err(|_| Arm64Error::MemoryOutOfBounds)?;
+        let fail = || {
+            self.record_fault(format!("access of {} byte(s) at {:#x} is outside guest memory {:#x}..{:#x}", width, address, self.base, self.base.saturating_add(self.bytes.len() as u64)));
+            Arm64Error::MemoryOutOfBounds
+        };
+        let offset = address.checked_sub(self.base).ok_or_else(fail)?;
+        let start = usize::try_from(offset).map_err(|_| fail())?;
         let end = start.checked_add(width).filter(|end| *end <= self.bytes.len())
-            .ok_or(Arm64Error::MemoryOutOfBounds)?;
+            .ok_or_else(fail)?;
         Ok(start..end)
     }
 
@@ -572,7 +592,32 @@ pub fn run_aarch64(
 /// instructions at the guest ABI boundary. The handler receives the 16-bit
 /// SVC immediate and mutable guest CPU/memory; no host function pointer is
 /// ever placed in guest memory. Returning an error stops execution closed.
+/// Runs guest code and, on failure, attaches the faulting pc, instruction word and key registers
+/// to the memory's fault record so device logs can name the exact failing instruction.
 pub fn run_aarch64_with_trap_handler<F>(
+    cpu: &mut Arm64Cpu,
+    memory: &mut GuestMemory,
+    code_start: u64,
+    instruction_budget: u64,
+    trap_handler: F,
+) -> Result<Arm64RunReport, Arm64Error>
+where
+    F: FnMut(u16, &mut Arm64Cpu, &mut GuestMemory) -> Result<(), Arm64Error>,
+{
+    let result = run_aarch64_with_trap_handler_inner(cpu, memory, code_start, instruction_budget, trap_handler);
+    if let Err(error) = &result {
+        let pc = cpu.pc.wrapping_sub(4);
+        let word = memory.fetch_instruction(pc).map(|w| format!("{:#010x}", w)).unwrap_or_else(|_| "unreadable".into());
+        let detail = memory.peek_fault().unwrap_or_else(|| "no memory fault recorded".into());
+        memory.record_fault(format!(
+            "{:?} at pc={:#x} insn={} | {} | x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x29={:#x} lr={:#x} sp={:#x}",
+            error, pc, word, detail, cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[8], cpu.x[29], cpu.x[30], cpu.sp
+        ));
+    }
+    result
+}
+
+fn run_aarch64_with_trap_handler_inner<F>(
     cpu: &mut Arm64Cpu,
     memory: &mut GuestMemory,
     code_start: u64,
