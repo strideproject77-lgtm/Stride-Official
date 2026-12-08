@@ -1,1 +1,1 @@
-// Stride runtime library stub
+// Stride paused per instruction
