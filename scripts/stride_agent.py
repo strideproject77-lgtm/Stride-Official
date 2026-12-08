@@ -13,7 +13,7 @@ TOKEN = os.getenv("GITHUB_TOKEN")
 REPO = os.getenv("GITHUB_REPOSITORY")
 ISSUE = os.getenv("STRIDE_CONTROL_ISSUE")
 LAST_ID = int(os.getenv("STRIDE_START_COMMENT_ID", "0") or "0")
-MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
+MODEL = "gemini-4-hydrogen"
 PAUSED = False
 STOPPED = False
 TASKS = []
@@ -84,9 +84,6 @@ def poll():
             STOPPED = True
             PAUSED = False
             status("Agent will stop at safe checkpoint.")
-        elif cmd == "model" and arg.startswith("gemini-"):
-            MODEL = arg.split()[0]
-            status(f"Active Gemini model: {MODEL}")
         elif cmd == "task" and arg:
             TASKS.append(arg)
             status("Task queued: " + arg[:500])
