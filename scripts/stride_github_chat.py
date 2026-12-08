@@ -92,7 +92,8 @@ def active_worker_exists(current_run_id):
     )
     return any(
         str(run.get("id")) != str(current_run_id)
-        and run.get("event") != "issue_comment"
+        and run.get("event") == "repository_dispatch"
+        and run.get("status") == "in_progress"
         for run in result.get("workflow_runs", [])
     )
 
