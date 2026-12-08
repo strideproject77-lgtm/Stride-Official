@@ -1,1 +1,1 @@
-pub fn stride_placeholder_jit_gate() -> bool { true }
+pub fn stride_dummy() {}
