@@ -21,7 +21,7 @@ MAX_TIME_BUDGET = 5.6 * 60 * 60
 REQUEST_TIMEOUT = 60
 COMMAND_TIMEOUT = 20 * 60
 MAX_PATCH_BYTES = 250_000
-ALLOWED_ROOTS = (Path("runtime-rust/src"), Path("runtime-rust/tests"))
+ALLOWED_ROOTS = (Path("runtime-rust/crates"), Path("runtime-rust/src"), Path("runtime-rust/tests"))
 
 
 def run_command(args, timeout=COMMAND_TIMEOUT):
@@ -209,7 +209,7 @@ def validate_patch(patch):
         raise ValueError("Autonomous writes are restricted to Rust source files")
     if not any(raw_path.is_relative_to(root) for root in ALLOWED_ROOTS):
         raise ValueError(
-            "Autonomous writes are restricted to runtime-rust/src and runtime-rust/tests"
+            "Autonomous writes are restricted to runtime-rust/crates, runtime-rust/src, and runtime-rust/tests"
         )
 
     resolved = raw_path.resolve()
@@ -361,7 +361,7 @@ Current task:
 
 Hard constraints:
 - Return exactly one JSON object with keys summary, filepath, code.
-- filepath must be one Rust file under runtime-rust/src/ or runtime-rust/tests/.
+- filepath must be one Rust file under runtime-rust/crates/*/src/, runtime-rust/src/, or runtime-rust/tests/.
 - Return the complete contents of that one file, not a diff.
 - Do not modify workflows, scripts, secrets, build configuration, or unrelated files.
 - Do not claim tests passed; the runner will execute cargo check and cargo test.
