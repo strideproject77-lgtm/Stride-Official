@@ -258,22 +258,45 @@ def run_project_compilation_checks():
 
 
 def dispatch_continuation():
-    """Queue another bounded Actions run after this run's time window."""
-    if AGENT_STOPPED or not CONTROL_ISSUE:
+    """Queue another bounded Actions run without losing pending Control Room commands."""
+    control = poll_agent_control()
+    if control.get("stopped") or AGENT_STOPPED:
+        send_status("Worker stopped at a safe checkpoint; no continuation queued.")
         return False
-    send_status("Execution window reached; validated commits are on main. Queueing the next JIT-first worker run.")
-    comments = github_api("GET", f"/repos/{GITHUB_REPOSITORY}/issues/{CONTROL_ISSUE}/comments?per_page=100&sort=created&direction=desc") or []
-    latest_id = max((int(item.get("id", 0)) for item in comments), default=0)
+    if control.get("paused") or AGENT_PAUSED:
+        send_status(
+            "Stride paused at a safe checkpoint. No continuation was queued. "
+            "You can issue /stride task or /stride model, then /stride resume."
+        )
+        return False
+    if not CONTROL_ISSUE:
+        send_status("Continuation unavailable: Control Room issue is not configured.")
+        return False
+
+    queued_tasks = list(PENDING_TASKS)
+    continuation_task = (
+        "Continue STRIDE_HANDOFF.md strictly in order. Fully JIT first; do not "
+        "implement JIT-less until real-device JIT acceptance passes. Resume from "
+        "the latest validated main checkpoint, use real third-party APKs, and "
+        "continue until /stride pause or /stride stop."
+    )
+    if queued_tasks:
+        continuation_task += "\\n\\nQueued Control Room tasks to execute in order:\\n- "
+        continuation_task += "\\n- ".join(queued_tasks)
+
     github_api("POST", f"/repos/{GITHUB_REPOSITORY}/dispatches", {
         "event_type": "stride_github_task",
         "client_payload": {
             "issue_number": int(CONTROL_ISSUE),
-            "comment_id": latest_id,
-            "task": "Continue STRIDE_HANDOFF.md strictly in order. Fully JIT first; do not implement JIT-less until real-device JIT acceptance passes. Resume latest main checkpoint, use real third-party APKs, and continue until /stride pause or /stride stop.",
+            "comment_id": LAST_COMMENT_ID,
+            "task": continuation_task,
             "model": ACTIVE_MODEL,
         },
     })
-    send_status("Automatic continuation queued on main. /stride pause and /stride stop remain available.")
+    send_status(
+        "Automatic continuation queued on main. Processed command IDs were preserved; "
+        "/stride pause and /stride stop remain available."
+    )
     return True
 
 
