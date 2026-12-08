@@ -326,7 +326,24 @@ impl AndroidRuntime {
                 );
                 continue;
             }
+            // The linker already holds one mapped copy of every module. The isolated
+            // fallback would duplicate it, so very large images are not copied: on iOS the
+            // second copy of a ~80 MB module is what gets Stride killed by jetsam.
+            const ISOLATED_IMAGE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
             if self.native_process.is_none() && !self.native_images.contains_key(soname) {
+                let image_bytes = self.native_linker.modules.get(soname)
+                    .map(|module| module.mapped_image.len()).unwrap_or(0);
+                if image_bytes > ISOLATED_IMAGE_BUDGET_BYTES {
+                    self.diagnostics.record_detailed(
+                        DiagnosticSeverity::MissingApi,
+                        "NativeExecution",
+                        "ISOLATED_IMAGE_SKIPPED_MEMORY_BUDGET",
+                        &format!("Skipping isolated guest-image copy of {} ({} bytes) to protect host memory", soname, image_bytes),
+                        Some(&format!("budget={} bytes; the module stays linked but cannot run until the full dependency graph links into the shared process", ISOLATED_IMAGE_BUDGET_BYTES)),
+                        Some("Resolve the remaining DT_NEEDED/relocation blockers so the shared process (which does not duplicate images) can be built"),
+                    );
+                    continue;
+                }
                 match crate::native_execution::NativeGuestImage::from_native_linker(&self.native_linker, soname) {
                     Ok(guest_image) => {
                         let stage_name = guest_image.stage.as_str();
