@@ -462,6 +462,36 @@ fn enum_object(args: &[Value]) -> Result<u32, String> {
         .ok_or_else(|| "java.lang.NullPointerException: enum receiver".to_owned())
 }
 
+/// java.lang.Object methods for receivers whose static type is Object (e.g. a String
+/// reached through a generic collection). Strings compare by content, others by identity.
+fn register_object_basics(jni: &mut JniNativeRegistry) {
+    const O: &str = "Ljava/lang/Object;";
+    define!(jni, O, "equals", "(Ljava/lang/Object;)Z", |env, args| {
+        let left = args.first().and_then(Value::as_object).filter(|id| *id != 0)
+            .ok_or_else(|| "java.lang.NullPointerException: Object.equals receiver".to_owned())?;
+        let right = args.get(1).and_then(Value::as_object).filter(|id| *id != 0);
+        let same = match right {
+            None => false,
+            Some(r) if r == left => true,
+            Some(r) => match (env.get_string_utf(left), env.get_string_utf(r)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            },
+        };
+        Ok(Some(Value::Int(i32::from(same))))
+    });
+    define!(jni, O, "hashCode", "()I", |env, args| {
+        let id = args.first().and_then(Value::as_object).filter(|id| *id != 0)
+            .ok_or_else(|| "java.lang.NullPointerException: Object.hashCode receiver".to_owned())?;
+        if let Ok(text) = env.get_string_utf(id) {
+            let mut h: i32 = 0;
+            for unit in text.encode_utf16() { h = h.wrapping_mul(31).wrapping_add(unit as i32); }
+            return Ok(Some(Value::Int(h)));
+        }
+        Ok(Some(Value::Int(id as i32)))
+    });
+}
+
 fn register_enum(jni: &mut JniNativeRegistry) {
     const E: &str = "Ljava/lang/Enum;";
     define!(jni, E, "<init>", "(Ljava/lang/String;I)V", |env, args| {
@@ -621,6 +651,7 @@ pub(crate) fn register_java_lang(jni: &mut JniNativeRegistry) {
     register_math_and_bits(jni);
     crate::java_util::register_java_util(jni);
     register_enum(jni);
+    register_object_basics(jni);
     register_string(jni);
     register_numbers(jni);
     crate::string_builder::register_string_builders(jni);
