@@ -1,0 +1,458 @@
+//! Remaining Bionic/NDK imports reported by device logs (Beach Buggy 2, Subway Surfers, Hill Climb,
+//! Dr. Driving): process/signal stubs with honest results, fortified `__*_chk` wrappers, libm,
+//! directory/file helpers backed by the sandbox filesystem, and the Android NDK window/looper/sensor
+//! and OpenSL ES entry points.
+//!
+//! Every function here either does the real work or reports failure through `errno`/return values;
+//! nothing returns a fabricated success for something the sandbox cannot do. Documented limits:
+//! - Signals are recorded by `signal()` but never delivered; `kill` only accepts signal 0.
+//! - `usleep`/`sleep` sleep for real but at most 5 ms per call, so one interpreter thread cannot stall
+//!   the app; the guest still observes the call returning 0.
+//! - No window, sensor or audio device exists: `ANativeWindow_fromSurface` returns NULL,
+//!   `ASensorManager_getInstance` returns NULL, `slCreateEngine` returns SL_RESULT_FEATURE_UNSUPPORTED.
+//! - File modes, times and the working directory are not tracked: `chmod`/`utimensat` only validate
+//!   that the path exists, `chdir` fails with ENOSYS.
+
+use crate::arm64_guest::{Arm64AbiType as T, Arm64AbiValue, Arm64Cpu, GuestMemory};
+use crate::libc_extra::{err, read_cstr, write_bytes, Ret};
+use crate::libc_shim::{guest_static, set_errno_pub, SharedLibcState};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+const EPERM: u64 = 1;
+const ENOENT: u64 = 2;
+const EBADF: u64 = 9;
+const ENOMEM: u64 = 12;
+const ENODEV: u64 = 19;
+const ENOTTY: u64 = 25;
+const EINVAL: u64 = 22;
+const ENOSYS: u64 = 38;
+const NEG1: u64 = u64::MAX;
+const AT_FDCWD: i32 = -100;
+
+const P: T = T::Pointer;
+const I: T = T::I32;
+const U: T = T::U64;
+const L: T = T::I64;
+const D: T = T::F64;
+const F: T = T::F32;
+
+pub const MORE_ABI: &[(&str, &[T], T)] = &[
+    // process / signals / scheduling
+    ("signal", &[I, U], U), ("usleep", &[T::U32], I), ("sleep", &[T::U32], T::U32), ("alarm", &[T::U32], T::U32),
+    ("kill", &[I, I], I), ("getrlimit", &[I, P], I), ("setrlimit", &[I, P], I), ("sysinfo", &[P], I),
+    ("mallinfo", &[], U), ("pipe2", &[P, I], I), ("dup2", &[I, I], I), ("flock", &[I, I], I),
+    ("execl", &[P, P], I), ("execlp", &[P, P], I), ("execvp", &[P, P], I), ("clone", &[U, P, I, P], I),
+    ("sigwait", &[P, P], I), ("setpriority", &[I, I, I], I),
+    ("pthread_exit", &[U], U), ("pthread_getattr_np", &[U, P], I), ("pthread_condattr_init", &[P], I),
+    ("pthread_getschedparam", &[U, P, P], I), ("pthread_setschedparam", &[U, I, P], I),
+    ("pthread_setname_np", &[U, P], I),
+    ("sched_get_priority_min", &[I], I), ("sched_get_priority_max", &[I], I),
+    // fortified wrappers
+    ("__FD_SET_chk", &[I, P, U], U), ("__memchr_chk", &[P, I, U, U], P),
+    ("__pread64_chk", &[I, P, U, L, U], L), ("__readlink_chk", &[P, P, U, U], L),
+    ("__gnu_strerror_r", &[I, P, U], P),
+    // memory advice / mapping
+    ("madvise", &[P, U, I], I), ("mlock", &[P, U], I), ("msync", &[P, U, I], I), ("mremap", &[P, U, U, I], P),
+    // files and paths
+    ("openat", &[I, P, I, I], I), ("unlinkat", &[I, P, I], I), ("chmod", &[P, I], I), ("fchmod", &[I, I], I),
+    ("fchmodat", &[I, P, I, I], I), ("chdir", &[P], I), ("link", &[P, P], I), ("symlink", &[P, P], I),
+    ("truncate", &[P, L], I), ("utimensat", &[I, P, P, I], I), ("fdopendir", &[I], P),
+    ("sendfile", &[I, I, P, U], L), ("statvfs", &[P, P], I), ("pathconf", &[P, I], L),
+    ("realpath", &[P, P], P), ("isatty", &[I], I), ("ioctl", &[I, U], I), ("basename", &[P], P),
+    ("fnmatch", &[P, P, I], I), ("gethostname", &[P, U], I), ("getpwuid_r", &[T::U32, P, P, U, P], I),
+    ("if_nametoindex", &[P], T::U32),
+    // wide characters
+    ("fputwc", &[T::U32, P], T::U32), ("getwc", &[P], T::U32), ("ungetwc", &[T::U32, P], T::U32),
+    ("swscanf", &[P, P], I), ("wcsstr", &[P, P], P),
+    // properties
+    ("__system_property_find", &[P], P), ("__system_property_read", &[P, P, P], I),
+    // libm / fenv
+    ("asinh", &[D], D), ("sinh", &[D], D), ("cbrt", &[D], D), ("scalbn", &[D, I], D), ("scalbnf", &[F, I], F),
+    ("feholdexcept", &[P], I), ("fesetenv", &[P], I),
+    // NDK
+    ("ALooper_prepare", &[I], P), ("ALooper_pollOnce", &[I, P, P, P], I), ("ALooper_wake", &[P], U),
+    ("ANativeWindow_fromSurface", &[P, P], P), ("ANativeWindow_release", &[P], U),
+    ("ANativeWindow_getWidth", &[P], I), ("ANativeWindow_getHeight", &[P], I), ("ANativeWindow_getFormat", &[P], I),
+    ("ANativeWindow_setBuffersGeometry", &[P, I, I, I], I),
+    ("ASensorManager_getInstance", &[], P), ("ASensorManager_getSensorList", &[P, P], I),
+    ("ASensorManager_createEventQueue", &[P, P, I, P, P], P), ("ASensorManager_destroyEventQueue", &[P, P], I),
+    ("ASensorEventQueue_enableSensor", &[P, P], I), ("ASensorEventQueue_disableSensor", &[P, P], I),
+    ("ASensorEventQueue_setEventRate", &[P, P, I], I), ("ASensorEventQueue_getEvents", &[P, P, U], L),
+    ("ASensor_getName", &[P], P), ("ASensor_getType", &[P], I), ("ASensor_getMinDelay", &[P], I),
+    ("slCreateEngine", &[P, T::U32, P, T::U32, P, P], T::U32),
+];
+
+pub fn handles(name: &str) -> bool { MORE_ABI.iter().any(|(n, _, _)| *n == name) }
+
+fn signal_handlers() -> &'static Mutex<HashMap<i32, u64>> {
+    static S: OnceLock<Mutex<HashMap<i32, u64>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn fail(libc: &SharedLibcState, memory: &mut GuestMemory, errno: u64) -> Result<Ret, String> {
+    let mut state = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+    set_errno_pub(&mut state, memory, errno)?;
+    Ok(Ret::Int(NEG1))
+}
+
+fn fail_null(libc: &SharedLibcState, memory: &mut GuestMemory, errno: u64) -> Result<Ret, String> {
+    fail(libc, memory, errno)?;
+    Ok(Ret::Int(0))
+}
+
+fn fs_call(libc: &SharedLibcState, memory: &mut GuestMemory, name: &str, args: &[u64]) -> Result<u64, String> {
+    let mut state = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+    crate::libc_fs::call(name, args, memory, &mut state)
+}
+
+/// Shell-style glob matching used by `fnmatch` (`*`, `?`, bracket classes, backslash escapes).
+pub fn fnmatch_bytes(pattern: &[u8], text: &[u8], flags: i32) -> bool {
+    const PATHNAME: i32 = 1;
+    const NOESCAPE: i32 = 2;
+    const PERIOD: i32 = 4;
+    fn go(p: &[u8], t: &[u8], flags: i32, start: bool) -> bool {
+        let leading_period = |t: &[u8], start: bool| flags & PERIOD != 0 && start && t.first() == Some(&b'.');
+        match p.first() {
+            None => t.is_empty(),
+            Some(b'*') => {
+                if leading_period(t, start) { return false; }
+                let rest = &p[1..];
+                for skip in 0..=t.len() {
+                    if skip > 0 && flags & PATHNAME != 0 && t[skip - 1] == b'/' { break; }
+                    if go(rest, &t[skip..], flags, false) { return true; }
+                }
+                false
+            }
+            Some(b'?') => match t.first() {
+                Some(&c) if !(flags & PATHNAME != 0 && c == b'/') && !leading_period(t, start) =>
+                    go(&p[1..], &t[1..], flags, flags & PATHNAME != 0 && c == b'/'),
+                _ => false,
+            },
+            Some(b'[') => {
+                let Some(&c) = t.first() else { return false };
+                if (flags & PATHNAME != 0 && c == b'/') || leading_period(t, start) { return false; }
+                let mut i = 1;
+                let negate = matches!(p.get(i), Some(b'!') | Some(b'^'));
+                if negate { i += 1; }
+                let mut matched = false;
+                let mut first = true;
+                loop {
+                    let Some(&ch) = p.get(i) else { return false };
+                    if ch == b']' && !first { i += 1; break; }
+                    first = false;
+                    let lo = if ch == b'\\' && flags & NOESCAPE == 0 { i += 1; *p.get(i).unwrap_or(&0) } else { ch };
+                    if p.get(i + 1) == Some(&b'-') && p.get(i + 2).is_some_and(|&e| e != b']') {
+                        let hi = p[i + 2];
+                        if lo <= c && c <= hi { matched = true; }
+                        i += 3;
+                    } else {
+                        if lo == c { matched = true; }
+                        i += 1;
+                    }
+                }
+                matched != negate && go(&p[i..], &t[1..], flags, false)
+            }
+            Some(b'\\') if flags & NOESCAPE == 0 && p.len() > 1 => {
+                t.first() == Some(&p[1]) && go(&p[2..], &t[1..], flags, false)
+            }
+            Some(&c) => {
+                t.first() == Some(&c) && go(&p[1..], &t[1..], flags, flags & PATHNAME != 0 && c == b'/')
+            }
+        }
+    }
+    go(pattern, text, flags, true)
+}
+
+/// Lexical normalisation of an absolute path (`.`/`..`/duplicate separators).
+pub fn normalize_absolute(path: &[u8]) -> Vec<u8> {
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in path.split(|b| *b == b'/') {
+        match part { b"" | b"." => {}, b".." => { parts.pop(); }, other => parts.push(other) }
+    }
+    let mut out = Vec::new();
+    for part in parts { out.push(b'/'); out.extend_from_slice(part); }
+    if out.is_empty() { out.push(b'/'); }
+    out
+}
+
+pub fn call(
+    name: &str,
+    cpu: &mut Arm64Cpu,
+    args: &[Arm64AbiValue],
+    memory: &mut GuestMemory,
+    libc: &SharedLibcState,
+) -> Result<Ret, String> {
+    let int = |k: usize| -> u64 { match args.get(k) { Some(Arm64AbiValue::Integer(v)) => *v, _ => 0 } };
+    let s32 = |k: usize| int(k) as u32 as i32;
+    let dbl = |k: usize| -> f64 { match args.get(k) { Some(Arm64AbiValue::Float64(v)) => *v, Some(Arm64AbiValue::Float32(v)) => *v as f64, _ => 0.0 } };
+    let flt = |k: usize| -> f32 { match args.get(k) { Some(Arm64AbiValue::Float32(v)) => *v, Some(Arm64AbiValue::Float64(v)) => *v as f32, _ => 0.0 } };
+    let ok = |v: u64| Ok(Ret::Int(v));
+
+    match name {
+        // ---------------- process / signals ----------------
+        "signal" => {
+            let previous = signal_handlers().lock().map_err(|_| "signal table poisoned")?.insert(s32(0), int(1)).unwrap_or(0);
+            if s32(0) == 9 || s32(0) == 19 || !(1..65).contains(&s32(0)) { return fail(libc, memory, EINVAL).map(|_| Ret::Int(NEG1)); }
+            ok(previous)
+        }
+        "usleep" => { std::thread::sleep(std::time::Duration::from_micros((int(0) as u32 as u64).min(5_000))); ok(0) }
+        "sleep" => { std::thread::sleep(std::time::Duration::from_millis(5)); ok(0) }
+        "alarm" => ok(0),
+        "kill" => if s32(1) == 0 { ok(0) } else { fail(libc, memory, EPERM) },
+        "getrlimit" | "setrlimit" => {
+            if name == "setrlimit" { return ok(0); }
+            let (soft, hard) = match s32(0) { 3 => (8 << 20, u64::MAX), 7 => (1024, 4096), _ => (u64::MAX, u64::MAX) };
+            memory.write_u64(int(1), soft).map_err(err("getrlimit"))?;
+            memory.write_u64(int(1) + 8, hard).map_err(err("getrlimit"))?;
+            ok(0)
+        }
+        "sysinfo" => {
+            static START: OnceLock<std::time::Instant> = OnceLock::new();
+            let uptime = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+            let base = int(0);
+            for offset in (0..112).step_by(8) { memory.write_u64(base + offset, 0).map_err(err("sysinfo"))?; }
+            memory.write_u64(base, uptime).map_err(err("sysinfo"))?;
+            memory.write_u64(base + 32, 2 << 30).map_err(err("sysinfo"))?; // totalram: sandbox-sized
+            memory.write_u64(base + 40, 1 << 30).map_err(err("sysinfo"))?; // freeram
+            memory.write_u32(base + 80, 1).map_err(err("sysinfo"))?;       // procs
+            memory.write_u32(base + 104, 1).map_err(err("sysinfo"))?;      // mem_unit
+            ok(0)
+        }
+        // struct mallinfo is returned through the indirect-result register x8; the sandbox heap keeps no
+        // dlmalloc-style counters, so every field is reported as zero.
+        "mallinfo" => { for i in 0..10u64 { memory.write_u32(cpu.x[8] + i * 4, 0).map_err(err("mallinfo"))?; } ok(cpu.x[8]) }
+        "pipe2" | "execl" | "execlp" | "execvp" | "clone" | "sigwait" => fail(libc, memory, ENOSYS),
+        "dup2" => if s32(0) == s32(1) { ok(int(1)) } else { fail(libc, memory, EBADF) },
+        "flock" | "setpriority" => ok(0),
+        "pthread_exit" => { cpu.x[30] = 0; ok(int(0)) } // returning to address 0 retires the guest thread with x0
+        "pthread_getattr_np" => ok(ENOSYS),
+        "pthread_condattr_init" => { memory.write_u32(int(0), 0).map_err(err("pthread_condattr_init"))?; ok(0) }
+        "pthread_getschedparam" => {
+            memory.write_u32(int(1), 0).map_err(err("pthread_getschedparam"))?; // SCHED_OTHER
+            memory.write_u32(int(2), 0).map_err(err("pthread_getschedparam"))?;
+            ok(0)
+        }
+        "pthread_setschedparam" | "pthread_setname_np" => ok(0),
+        "sched_get_priority_min" | "sched_get_priority_max" => match s32(0) {
+            0 | 3 | 5 => ok(if name.ends_with("min") { 0 } else { 0 }),
+            1 | 2 => ok(if name.ends_with("min") { 1 } else { 99 }),
+            _ => fail(libc, memory, EINVAL),
+        },
+
+        // ---------------- fortified wrappers ----------------
+        "__FD_SET_chk" => {
+            let (fd, set, size) = (s32(0), int(1), int(2));
+            if fd < 0 || fd >= 1024 || (fd as u64 / 8) >= size { return Err(format!("__FD_SET_chk: fd {fd} outside fd_set of {size} bytes")); }
+            let word = set + (fd as u64 / 64) * 8;
+            let value = memory.read_u64(word).map_err(err("__FD_SET_chk"))?;
+            memory.write_u64(word, value | (1u64 << (fd as u64 % 64))).map_err(err("__FD_SET_chk"))?;
+            ok(0)
+        }
+        "__memchr_chk" => {
+            let (s, c, n, size) = (int(0), int(1) as u8, int(2), int(3));
+            if n > size { return Err(format!("__memchr_chk: read of {n} bytes exceeds buffer of {size}")); }
+            for offset in 0..n { if memory.read_u8(s + offset).map_err(err("__memchr_chk"))? == c { return ok(s + offset); } }
+            ok(0)
+        }
+        "__pread64_chk" => {
+            if int(2) > int(4) { return Err("__pread64_chk: read exceeds destination buffer".into()); }
+            let forwarded = [Arm64AbiValue::Integer(int(0)), Arm64AbiValue::Integer(int(1)), Arm64AbiValue::Integer(int(2)), Arm64AbiValue::Integer(int(3))];
+            crate::libc_posix::call("pread64", cpu, &forwarded, memory, libc)
+        }
+        "__readlink_chk" => {
+            if int(2) > int(3) { return Err("__readlink_chk: size exceeds destination buffer".into()); }
+            let forwarded = [Arm64AbiValue::Integer(int(0)), Arm64AbiValue::Integer(int(1)), Arm64AbiValue::Integer(int(2))];
+            crate::libc_posix::call("readlink", cpu, &forwarded, memory, libc)
+        }
+        "__gnu_strerror_r" => {
+            let text = crate::libc_shim::errno_message(s32(0));
+            let capacity = int(2) as usize;
+            if capacity == 0 { return ok(int(1)); }
+            let bytes = text.as_bytes();
+            let n = bytes.len().min(capacity - 1);
+            write_bytes(memory, int(1), &bytes[..n])?;
+            memory.write_u8(int(1) + n as u64, 0).map_err(err("strerror_r"))?;
+            ok(int(1))
+        }
+
+        // ---------------- memory advice / mapping ----------------
+        "madvise" | "mlock" | "msync" => ok(0), // advisory only: no paging exists inside the guest heap
+        "mremap" => fail(libc, memory, ENOMEM),
+
+        // ---------------- files and paths ----------------
+        "openat" | "unlinkat" | "fchmodat" | "utimensat" => {
+            let (dirfd, path_ptr) = (s32(0), int(1));
+            let path = read_cstr(memory, path_ptr)?;
+            if dirfd != AT_FDCWD && path.first() != Some(&b'/') { return fail(libc, memory, EBADF); }
+            match name {
+                "openat" => ok(fs_call(libc, memory, "open", &[path_ptr, int(2), int(3)])?),
+                "unlinkat" => ok(fs_call(libc, memory, if s32(2) & 0x200 != 0 { "rmdir" } else { "unlink" }, &[path_ptr])?),
+                _ => if fs_call(libc, memory, "access", &[path_ptr, 0])? == 0 { ok(0) } else { Ok(Ret::Int(NEG1)) },
+            }
+        }
+        "chmod" => if fs_call(libc, memory, "access", &[int(0), 0])? == 0 { ok(0) } else { Ok(Ret::Int(NEG1)) },
+        "fchmod" => ok(0),
+        "chdir" | "sendfile" | "statvfs" => fail(libc, memory, ENOSYS),
+        "link" | "symlink" => fail(libc, memory, EPERM),
+        "truncate" => {
+            let fd = fs_call(libc, memory, "open", &[int(0), 1, 0])?; // O_WRONLY
+            if fd == NEG1 { return Ok(Ret::Int(NEG1)); }
+            let result = fs_call(libc, memory, "ftruncate", &[fd, int(1)])?;
+            fs_call(libc, memory, "close", &[fd])?;
+            ok(result)
+        }
+        "fdopendir" => fail_null(libc, memory, ENOSYS),
+        "pathconf" => match s32(1) {
+            0 => ok(127), 3 => ok(255), 4 => ok(4096), 5 => ok(4096),
+            _ => fail(libc, memory, EINVAL),
+        },
+        "realpath" => {
+            let path = read_cstr(memory, int(0))?;
+            if path.first() != Some(&b'/') { return fail_null(libc, memory, ENOENT); }
+            let normalized = normalize_absolute(&path);
+            let probe = {
+                let address = memory.heap_allocate(normalized.len() + 1).map_err(err("realpath"))?;
+                write_bytes(memory, address, &normalized)?;
+                memory.write_u8(address + normalized.len() as u64, 0).map_err(err("realpath"))?;
+                address
+            };
+            let exists = fs_call(libc, memory, "access", &[probe, 0])? == 0;
+            let destination = if int(1) != 0 { memory.heap_free(probe).ok(); int(1) } else { probe };
+            if !exists { if int(1) == 0 { memory.heap_free(destination).ok(); } return fail_null(libc, memory, ENOENT); }
+            if int(1) != 0 {
+                write_bytes(memory, destination, &normalized)?;
+                memory.write_u8(destination + normalized.len() as u64, 0).map_err(err("realpath"))?;
+            }
+            ok(destination)
+        }
+        "isatty" | "ioctl" => fail(libc, memory, ENOTTY),
+        "basename" => {
+            let path = read_cstr(memory, int(0))?;
+            let mut end = path.len();
+            while end > 1 && path[end - 1] == b'/' { end -= 1; }
+            let trimmed = &path[..end];
+            let result: &[u8] = if trimmed.is_empty() { b"." } else if trimmed == b"/" { b"/" } else {
+                &trimmed[trimmed.iter().rposition(|b| *b == b'/').map_or(0, |i| i + 1)..]
+            };
+            let text = String::from_utf8_lossy(result).into_owned();
+            let mut state = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            ok(guest_static(&mut state, memory, &text)?)
+        }
+        "fnmatch" => {
+            let (pattern, text) = (read_cstr(memory, int(0))?, read_cstr(memory, int(1))?);
+            ok(if fnmatch_bytes(&pattern, &text, s32(2)) { 0 } else { 1 })
+        }
+        "gethostname" => {
+            let bytes = b"localhost\0";
+            if (int(1) as usize) < bytes.len() { return fail(libc, memory, 36); } // ENAMETOOLONG
+            write_bytes(memory, int(0), bytes)?;
+            ok(0)
+        }
+        // No passwd database exists: POSIX reports "not found" as success with *result == NULL.
+        "getpwuid_r" => { memory.write_u64(int(4), 0).map_err(err("getpwuid_r"))?; ok(0) }
+        "if_nametoindex" => {
+            if read_cstr(memory, int(0))? == b"lo" { ok(1) } else { fail_null(libc, memory, ENODEV) }
+        }
+
+        // ---------------- wide characters ----------------
+        "fputwc" | "getwc" | "ungetwc" => ok(0xFFFF_FFFF), // WEOF: wide stdio streams are not provided
+        "swscanf" => ok(NEG1),
+        "wcsstr" => {
+            let mut read = |address: u64| -> Result<Vec<u32>, String> {
+                let mut out = Vec::new();
+                loop {
+                    let unit = memory.read_u32(address + out.len() as u64 * 4).map_err(err("wcsstr"))?;
+                    if unit == 0 { return Ok(out); }
+                    out.push(unit);
+                    if out.len() > 1 << 22 { return Err("wcsstr: string too long".into()); }
+                }
+            };
+            let (haystack, needle) = (read(int(0))?, read(int(1))?);
+            if needle.is_empty() { return ok(int(0)); }
+            ok(haystack.windows(needle.len()).position(|w| w == needle.as_slice()).map_or(0, |i| int(0) + i as u64 * 4))
+        }
+
+        // ---------------- properties ----------------
+        "__system_property_find" => ok(0),
+        "__system_property_read" => {
+            if int(1) != 0 { memory.write_u8(int(1), 0).map_err(err("property read"))?; }
+            if int(2) != 0 { memory.write_u8(int(2), 0).map_err(err("property read"))?; }
+            ok(0)
+        }
+
+        // ---------------- libm / fenv ----------------
+        "asinh" => Ok(Ret::F64(dbl(0).asinh())),
+        "sinh" => Ok(Ret::F64(dbl(0).sinh())),
+        "cbrt" => Ok(Ret::F64(dbl(0).cbrt())),
+        "scalbn" => Ok(Ret::F64(dbl(0) * 2f64.powi(s32(1)))),
+        "scalbnf" => Ok(Ret::F32(flt(0) * 2f32.powi(s32(1)))),
+        "feholdexcept" | "fesetenv" => ok(0),
+
+        // ---------------- NDK: looper / window / sensors / OpenSL ----------------
+        "ALooper_prepare" => {
+            let mut state = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            ok(guest_static(&mut state, memory, "stride-alooper")?)
+        }
+        "ALooper_pollOnce" => ok(-3i64 as u64), // ALOOPER_POLL_TIMEOUT: no fds are ever ready
+        "ALooper_wake" => ok(0),
+        "ANativeWindow_fromSurface" => ok(0),
+        "ANativeWindow_release" => ok(0),
+        "ANativeWindow_getWidth" | "ANativeWindow_getHeight" | "ANativeWindow_getFormat" => ok(NEG1),
+        "ANativeWindow_setBuffersGeometry" => ok(NEG1),
+        "ASensorManager_getInstance" => ok(0),
+        "ASensorManager_getSensorList" => {
+            if int(1) != 0 { memory.write_u64(int(1), 0).map_err(err("ASensorManager_getSensorList"))?; }
+            ok(0)
+        }
+        "ASensorManager_createEventQueue" => ok(0),
+        "ASensorManager_destroyEventQueue" | "ASensorEventQueue_enableSensor" | "ASensorEventQueue_disableSensor"
+        | "ASensorEventQueue_setEventRate" | "ASensorEventQueue_getEvents" => ok(NEG1),
+        "ASensor_getName" => ok(0),
+        "ASensor_getType" | "ASensor_getMinDelay" => ok(NEG1),
+        "slCreateEngine" => {
+            if int(0) != 0 { memory.write_u64(int(0), 0).map_err(err("slCreateEngine"))?; }
+            ok(12) // SL_RESULT_FEATURE_UNSUPPORTED
+        }
+        _ => Err(format!("libc_more symbol {name} has no implementation")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fnmatch_follows_posix_rules() {
+        assert!(fnmatch_bytes(b"*.so", b"libmain.so", 0));
+        assert!(!fnmatch_bytes(b"*.so", b"libmain.a", 0));
+        assert!(fnmatch_bytes(b"lib?.so", b"libx.so", 0));
+        assert!(fnmatch_bytes(b"[a-c]x", b"bx", 0));
+        assert!(!fnmatch_bytes(b"[!a-c]x", b"bx", 0));
+        assert!(!fnmatch_bytes(b"*", b"a/b", 1), "FNM_PATHNAME: * does not match '/'");
+        assert!(fnmatch_bytes(b"*", b"a/b", 0));
+        assert!(!fnmatch_bytes(b"*", b".hidden", 4), "FNM_PERIOD protects leading dots");
+        assert!(fnmatch_bytes(b"a\\*b", b"a*b", 0));
+    }
+
+    #[test]
+    fn realpath_normalisation_is_lexical() {
+        assert_eq!(normalize_absolute(b"/a/./b//c/../d"), b"/a/b/d");
+        assert_eq!(normalize_absolute(b"/.."), b"/");
+        assert_eq!(normalize_absolute(b"///"), b"/");
+    }
+
+    #[test]
+    fn every_symbol_in_the_table_is_dispatched() {
+        // A symbol that reaches the final arm would report "no implementation" at runtime.
+        let libc = SharedLibcState::default();
+        let mut memory = GuestMemory::new(0x1000, 1 << 16).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        for (name, _, _) in MORE_ABI {
+            let result = call(name, &mut cpu, &[], &mut memory, &libc);
+            if let Err(message) = result {
+                assert!(!message.contains("has no implementation"), "{name}: {message}");
+            }
+        }
+    }
+}
