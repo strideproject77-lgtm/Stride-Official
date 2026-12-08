@@ -48,12 +48,12 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: Verify Dahl configuration
+      - name: Verify CodeCraft configuration
         env:
-          DAHL_API_KEY: ${{ secrets.DAHL_API_KEY }}
+          CODECRAFT_API_KEY: ${{ secrets.CODECRAFT_API_KEY }}
         run: |
-          if [ -z "$DAHL_API_KEY" ]; then
-            echo "::error::DAHL_API_KEY secret is missing. Add it in repository Actions secrets."
+          if [ -z "$CODECRAFT_API_KEY" ]; then
+            echo "::error::CODECRAFT_API_KEY secret is missing. Add it in repository Actions secrets."
             exit 1
           fi
 
@@ -75,11 +75,11 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           STRIDE_CONTROL_ISSUE: ${{ github.event.issue.number || github.event.client_payload.issue_number || '6' }}
           STRIDE_START_COMMENT_ID: ${{ github.event.client_payload.comment_id || '0' }}
-          DAHL_API_KEY: ${{ secrets.DAHL_API_KEY }}
-          LLM_PROVIDER: dahl
+          CODECRAFT_API_KEY: ${{ secrets.CODECRAFT_API_KEY }}
+          LLM_PROVIDER: codecraft
           PYTHONUNBUFFERED: '1'
-          DAHL_BASE_URL: https://inference.dahl.global/v1
-          DAHL_MODEL: zai-org/GLM-5.3-Flash
+          CODECRAFT_BASE_URL: https://codecraftapi.com/v1
+          CODECRAFT_MODEL: claude-opus-5.5
           GEMINI_MODEL: ${{ github.event.client_payload.model || 'gemini-4-hydrogen' }}
           ISSUE_TITLE: ${{ github.event.issue.title || github.event.client_payload.command_title || 'Manual workflow dispatch' }}
           ISSUE_BODY: ${{ github.event.client_payload.task || github.event.issue.body || github.event.client_payload.command_body || 'Inspect the repository and implement the next safe, testable milestone.' }}
