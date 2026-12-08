@@ -57,7 +57,8 @@ pub fn build(base: u64) -> DataRegion {
         offset
     };
 
-    place(&mut bytes, "__sF", FILE_SIZE as usize * 3);
+    let sf_offset = place(&mut bytes, "__sF", FILE_SIZE as usize * 3);
+    let sf = base + sf_offset as u64;
     let guard = place(&mut bytes, "__stack_chk_guard", 8);
     // Fixed, non-zero canary with a zero low byte (stops C-string overruns), as glibc does.
     bytes[guard..guard + 8].copy_from_slice(&0x5A17_C0DE_B16B_0A00u64.to_le_bytes());
@@ -95,6 +96,28 @@ pub fn build(base: u64) -> DataRegion {
     let signame = place(&mut bytes, "sys_signame", SIGNAL_COUNT * 8);
     for (index, address) in signal_strings.iter().enumerate() {
         bytes[signame + index * 8..signame + index * 8 + 8].copy_from_slice(&address.to_le_bytes());
+    }
+    // stdio stream variables point into the shared `__sF` array.
+    for (index, name) in ["stdin", "stdout", "stderr"].iter().enumerate() {
+        let at = place(&mut bytes, name, 8);
+        bytes[at..at + 8].copy_from_slice(&(sf + FILE_SIZE * index as u64).to_le_bytes());
+    }
+    // `environ` points at an empty NULL-terminated vector until the guest sets variables.
+    let empty_env = place(&mut bytes, "__stride_empty_environ", 8);
+    let empty_env_address = base + empty_env as u64;
+    for name in ["environ", "__environ"] {
+        let at = place(&mut bytes, name, 8);
+        bytes[at..at + 8].copy_from_slice(&empty_env_address.to_le_bytes());
+    }
+    // OpenSL ES interface IDs are pointers to unique 16-byte identity structures.
+    for name in ["SL_IID_ENGINE", "SL_IID_PLAY", "SL_IID_RECORD", "SL_IID_VOLUME", "SL_IID_ANDROIDSIMPLEBUFFERQUEUE",
+                 "SL_IID_BUFFERQUEUE", "SL_IID_ANDROIDCONFIGURATION"] {
+        let id = place(&mut bytes, &format!("__stride_iid_{name}"), 16);
+        let tag = name.bytes().fold(0u64, |h, b| h.wrapping_mul(131).wrapping_add(b as u64));
+        bytes[id..id + 8].copy_from_slice(&tag.to_le_bytes());
+        let id_address = base + id as u64;
+        let at = place(&mut bytes, name, 8);
+        bytes[at..at + 8].copy_from_slice(&id_address.to_le_bytes());
     }
     while bytes.len() % 16 != 0 { bytes.push(0); }
     DataRegion { bytes, symbols }
