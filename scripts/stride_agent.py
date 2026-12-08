@@ -9,6 +9,11 @@ import urllib.error
 from pathlib import Path
 
 API_KEY = os.getenv("GEMINI_API_KEY")
+DAHL_API_KEY = os.getenv("DAHL_API_KEY")
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "dahl").strip().lower()
+DAHL_BASE_URL = os.getenv("DAHL_BASE_URL", "https://inference.dahl.global/v1").rstrip("/")
+DAHL_MODEL = os.getenv("DAHL_MODEL", "").strip()
+_DAHL_DISCOVERED_MODEL = None
 TOKEN = os.getenv("GITHUB_TOKEN")
 REPO = os.getenv("GITHUB_REPOSITORY")
 ISSUE = os.getenv("STRIDE_CONTROL_ISSUE")
@@ -100,9 +105,68 @@ def wait_control():
         time.sleep(15)
 
 
+def discover_dahl_model():
+    global _DAHL_DISCOVERED_MODEL
+    if DAHL_MODEL:
+        return DAHL_MODEL
+    if _DAHL_DISCOVERED_MODEL:
+        return _DAHL_DISCOVERED_MODEL
+    request = urllib.request.Request(DAHL_BASE_URL + "/models", headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            catalog = json.loads(response.read().decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"Dahl model discovery failed: {exc}")
+    models = catalog.get("data", []) if isinstance(catalog, dict) else []
+    candidates = [item.get("id", "") for item in models if isinstance(item, dict) and "deepseek" in item.get("id", "").lower() and "v4" in item.get("id", "").lower() and "flash" in item.get("id", "").lower()]
+    if not candidates:
+        available = ", ".join(item.get("id", "") for item in models[:30] if isinstance(item, dict))
+        raise RuntimeError("Dahl currently lists no DeepSeek V4 Flash model. Available IDs: " + available)
+    _DAHL_DISCOVERED_MODEL = candidates[0]
+    return _DAHL_DISCOVERED_MODEL
+
+def ask_dahl(prompt):
+    if not DAHL_API_KEY:
+        raise RuntimeError("Missing DAHL_API_KEY GitHub Actions secret.")
+    model = discover_dahl_model()
+    payload = json.dumps({"model": model, "messages": [{"role": "system", "content": "Return only valid JSON and follow the requested schema exactly."}, {"role": "user", "content": prompt}], "temperature": 0.15, "response_format": {"type": "json_object"}}).encode("utf-8")
+    request = urllib.request.Request(DAHL_BASE_URL + "/chat/completions", data=payload, method="POST", headers={"Authorization": "Bearer " + DAHL_API_KEY, "Content-Type": "application/json", "Accept": "application/json"})
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(request, timeout=180) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            choices = data.get("choices") or []
+            if not choices:
+                raise RuntimeError("Dahl returned no completion choices.")
+            content = choices[0].get("message", {}).get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise RuntimeError("Dahl returned an empty model response.")
+            return content
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:700]
+            if exc.code in (429, 500, 502, 503, 504) and attempt < 4:
+                try:
+                    delay = float(exc.headers.get("Retry-After") or 10 * (2 ** attempt))
+                except (TypeError, ValueError):
+                    delay = 10 * (2 ** attempt)
+                time.sleep(min(max(delay, 5), 120))
+                continue
+            raise RuntimeError(f"Dahl API returned HTTP {exc.code}: {detail}")
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if attempt < 4:
+                time.sleep(min(10 * (2 ** attempt), 120))
+                continue
+            raise RuntimeError(f"Dahl API connection failed: {exc}")
+    raise RuntimeError("Dahl API retry budget exhausted.")
+
 def ask_model(prompt):
-    payload = json.dumps({"contents": [{"parts": [{"text": prompt}]}],
-                          "generationConfig": {"temperature": 0.15, "responseMimeType": "application/json"}})
+    if LLM_PROVIDER == "dahl":
+        return ask_dahl(prompt)
+    if LLM_PROVIDER != "gemini":
+        raise RuntimeError(f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}")
+    if not API_KEY:
+        raise RuntimeError("Missing GEMINI_API_KEY.")
+    payload = json.dumps({"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.15, "responseMimeType": "application/json"}})
     path = f"/v1beta/models/{MODEL}:generateContent?key={API_KEY}"
     for attempt in range(5):
         conn = http.client.HTTPSConnection("generativelanguage.googleapis.com", timeout=90)
@@ -115,33 +179,23 @@ def ask_model(prompt):
         finally:
             conn.close()
         if code < 300:
-            data = json.loads(body)
-            candidates = data.get("candidates") or []
+            candidates = json.loads(body).get("candidates") or []
             if not candidates:
                 raise RuntimeError("Gemini returned no candidates.")
             return candidates[0]["content"]["parts"][0]["text"]
-        if code == 429:
-            try:
-                detail = json.loads(body).get("error", {}).get("message", body)
-            except Exception:
-                detail = body
-            lowered = str(detail).lower()
-            if "per day" in lowered or "daily" in lowered or "free_tier_requests" in lowered or "quota exceeded" in lowered:
-                raise RuntimeError(f"Gemini daily quota exhausted for model {MODEL}; stopping instead of retrying useless iterations: {str(detail)[:500]}")
+        detail = json.loads(body).get("error", {}).get("message", body) if body else f"HTTP {code}"
+        lowered = str(detail).lower()
+        if code == 429 and ("per day" in lowered or "daily" in lowered or "free_tier_requests" in lowered or "quota exceeded" in lowered):
+            raise RuntimeError(f"Gemini daily quota exhausted for model {MODEL}: {str(detail)[:500]}")
         if code in (429, 500, 502, 503, 504) and attempt < 4:
             try:
                 delay = float(retry_after) if retry_after else 15 * (2 ** attempt)
-            except ValueError:
+            except (TypeError, ValueError):
                 delay = 15 * (2 ** attempt)
             time.sleep(min(max(delay, 5), 180))
             continue
-        try:
-            detail = json.loads(body).get("error", {}).get("message", f"HTTP {code}")
-        except Exception:
-            detail = f"HTTP {code}"
-        raise RuntimeError(f"Gemini API returned {code}: {detail[:500]}")
+        raise RuntimeError(f"Gemini API returned {code}: {str(detail)[:500]}")
     raise RuntimeError("Gemini retry budget exhausted.")
-
 
 def parse_batch(raw):
     raw = raw.strip()
@@ -223,8 +277,14 @@ def continue_run():
 
 
 def main():
-    if not API_KEY:
+    if LLM_PROVIDER == "dahl" and not DAHL_API_KEY:
+        print("Missing DAHL_API_KEY.")
+        return 1
+    if LLM_PROVIDER == "gemini" and not API_KEY:
         print("Missing GEMINI_API_KEY.")
+        return 1
+    if LLM_PROVIDER not in ("dahl", "gemini"):
+        print(f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}")
         return 1
     branch = run(["git", "branch", "--show-current"])
     clean = run(["git", "status", "--porcelain", "--untracked-files=all"])
@@ -238,7 +298,8 @@ def main():
     started = time.time()
     objective = os.getenv("ISSUE_TITLE", "Autonomous Stride runtime improvement")
     task = f"Initial objective: {objective}\n{os.getenv('ISSUE_BODY', '')}"
-    status(f"Stride multi-file autonomous worker started on main. Model: {MODEL}. Objective: {objective}")
+    selected_model = (DAHL_MODEL or "auto-discover DeepSeek V4 Flash") if LLM_PROVIDER == "dahl" else MODEL
+    status(f"Stride multi-file autonomous worker started on main. Provider: {LLM_PROVIDER}; Model: {selected_model}. Objective: {objective}")
     while time.time() - started < BUDGET:
         if not wait_control():
             status("Worker stopped safely.")
