@@ -11,7 +11,8 @@ from pathlib import Path
 API_KEY = os.getenv("GEMINI_API_KEY")
 CODECRAFT_API_KEY = os.getenv("CODECRAFT_API_KEY")
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "codecraft").strip().lower()
-CODECRAFT_BASE_URL = os.getenv("CODECRAFT_BASE_URL", "https://codecraftapi.com/v1").rstrip("/")
+CODECRAFT_BASE_URL = os.getenv("CODECRAFT_BASE_URL", "https://www.codecraftapi.com/v1").rstrip("/")
+_CODECRAFT_VERIFIED_MODELS = None
 CODECRAFT_MODEL = os.getenv("CODECRAFT_MODEL", "claude-opus-5.5").strip()
 _DAHL_DISCOVERED_MODEL = None
 TOKEN = os.getenv("GITHUB_TOKEN")
@@ -206,9 +207,73 @@ def _is_dahl_capacity_error(code, message):
     )
 
 
+def _verify_codecraft_model():
+    """Verify endpoint reachability, key scope, and exact configured model once."""
+    global _CODECRAFT_VERIFIED_MODELS
+    if _CODECRAFT_VERIFIED_MODELS is not None:
+        return
+    request = urllib.request.Request(
+        CODECRAFT_BASE_URL + "/models",
+        method="GET",
+        headers={
+            "Authorization": "Bearer " + CODECRAFT_API_KEY,
+            "Accept": "application/json",
+            "User-Agent": "Stride-Autonomous-Agent/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=45) as response:
+            raw = response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:1600]
+        if "text/html" in (exc.headers.get("Content-Type", "") or "").lower() or "<html" in detail.lower():
+            raise RuntimeError(
+                f"CodeCraft API preflight received an HTML/Cloudflare response (HTTP {exc.code}) "
+                f"from {CODECRAFT_BASE_URL}/models. This is not a normal API-key JSON error. "
+                "The provider edge is blocking this request; check the provider's API hostname/service. "
+                "Response preview: " + detail[:300]
+            )
+        code, message = _dahl_error_details(detail)
+        if exc.code == 403 and ("insufficient_scope" in code or "scope" in message.lower()):
+            raise RuntimeError(
+                "CodeCraft API key lacks models:read scope for /models. Enable models:read and "
+                "inference scopes in the CodeCraft dashboard. " + message[:500]
+            )
+        raise RuntimeError(f"CodeCraft /models preflight failed (HTTP {exc.code}): {message[:700]}")
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise RuntimeError(f"CodeCraft /models preflight connection failed at {CODECRAFT_BASE_URL}: {exc}")
+    if not raw.strip():
+        raise RuntimeError("CodeCraft /models preflight returned an empty response.")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"CodeCraft /models returned invalid JSON; endpoint={CODECRAFT_BASE_URL}/models; "
+            f"response preview={raw[:300]!r}"
+        ) from exc
+    entries = data.get("data", []) if isinstance(data, dict) else []
+    available = sorted({
+        item.get("id") for item in entries
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    })
+    if not available:
+        raise RuntimeError("CodeCraft /models returned no usable model IDs; refusing completion request.")
+    if CODECRAFT_MODEL not in available:
+        raise RuntimeError(
+            f"Configured CodeCraft model '{CODECRAFT_MODEL}' is not available to this key. "
+            f"Exact IDs returned by /models: {', '.join(available[:50])}"
+        )
+    _CODECRAFT_VERIFIED_MODELS = available
+    status(
+        f"CodeCraft API preflight passed: /models reachable and configured model "
+        f"'{CODECRAFT_MODEL}' is listed."
+    )
+
+
 def ask_codecraft(prompt):
     if not CODECRAFT_API_KEY:
         raise RuntimeError("Missing CODECRAFT_API_KEY GitHub Actions secret.")
+    _verify_codecraft_model()
 
     # Use exactly one configured model. No fallback chain.
     model = CODECRAFT_MODEL
@@ -223,7 +288,7 @@ def ask_codecraft(prompt):
             CODECRAFT_BASE_URL + "/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
             method="POST",
-            headers={"Authorization": "Bearer " + CODECRAFT_API_KEY, "Content-Type": "application/json", "Accept": "application/json"},
+            headers={"Authorization": "Bearer " + CODECRAFT_API_KEY, "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "Stride-Autonomous-Agent/1.0"},
         )
         try:
             with urllib.request.urlopen(request, timeout=240) as response:

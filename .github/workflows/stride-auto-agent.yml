@@ -78,7 +78,7 @@ jobs:
           CODECRAFT_API_KEY: ${{ secrets.CODECRAFT_API_KEY }}
           LLM_PROVIDER: codecraft
           PYTHONUNBUFFERED: '1'
-          CODECRAFT_BASE_URL: https://codecraftapi.com/v1
+          CODECRAFT_BASE_URL: https://www.codecraftapi.com/v1
           CODECRAFT_MODEL: claude-opus-5.5
           GEMINI_MODEL: ${{ github.event.client_payload.model || 'gemini-4-hydrogen' }}
           ISSUE_TITLE: ${{ github.event.issue.title || github.event.client_payload.command_title || 'Manual workflow dispatch' }}
