@@ -211,7 +211,7 @@ def ask_codecraft(prompt):
         raise RuntimeError("Missing CODECRAFT_API_KEY GitHub Actions secret.")
 
     # Use exactly one configured model. No fallback chain.
-    model = CODECRAFT_MODEL or discover_CodeCraft_model()
+    model = CODECRAFT_MODEL
     messages = [
         {"role": "system", "content": "Return only one valid JSON object. Do not use markdown fences or commentary. Follow the requested schema exactly."},
         {"role": "user", "content": prompt},
@@ -230,13 +230,13 @@ def ask_codecraft(prompt):
                 raw = response.read().decode("utf-8", "replace")
             if not raw.strip():
                 raise RuntimeError("CodeCraft returned an empty HTTP response body.")
-            return _extract_CodeCraft_text(json.loads(raw))
+            return _extract_dahl_text(json.loads(raw))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:1200]
-            error_code, error_message = _CodeCraft_error_details(detail)
+            error_code, error_message = _dahl_error_details(detail)
             last_error = f"{model}: HTTP {exc.code}: {error_message}"
-            if exc.code == 429 and _is_CodeCraft_capacity_error(error_code, error_message):
-                delay = _CodeCraft_retry_after(exc.headers, 30)
+            if exc.code == 429 and _is_dahl_capacity_error(error_code, error_message):
+                delay = _dahl_retry_after(exc.headers, 30)
                 if attempt < 3 and delay <= 120:
                     status(f"CodeCraft model {model} is at concurrency capacity; waiting {int(delay)} seconds before retry {attempt + 2}/4. No fallback model will be used.")
                     time.sleep(max(5, delay))
@@ -247,7 +247,7 @@ def ask_codecraft(prompt):
                     + last_error
                 )
             if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
-                delay = _CodeCraft_retry_after(exc.headers, 8 * (2 ** attempt))
+                delay = _dahl_retry_after(exc.headers, 8 * (2 ** attempt))
                 time.sleep(min(max(delay, 5), 90))
                 continue
             raise RuntimeError(last_error)
