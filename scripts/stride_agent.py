@@ -170,6 +170,42 @@ def _extract_dahl_text(data):
     )
 
 
+def _dahl_retry_after(headers, fallback):
+    value = headers.get("Retry-After") if headers else None
+    try:
+        return max(0.0, float(value)) if value is not None else float(fallback)
+    except (TypeError, ValueError):
+        return float(fallback)
+
+
+def _dahl_error_details(detail):
+    try:
+        data = json.loads(detail)
+    except (TypeError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        return "", str(detail)
+    error = data.get("error", {})
+    if isinstance(error, dict):
+        code = str(error.get("code") or error.get("type") or "").lower()
+        message = str(error.get("message") or detail)
+    else:
+        code = str(data.get("code") or data.get("type") or "").lower()
+        message = str(error or data.get("message") or detail)
+    return code, message
+
+
+def _is_dahl_capacity_error(code, message):
+    text = (str(code) + " " + str(message)).lower().replace("-", "_")
+    return (
+        "model_concurrency" in text
+        or "concurrency capacity" in text
+        or "at concurrency" in text
+        or "concurrency limit" in text
+        or "model is busy" in text
+    )
+
+
 def ask_dahl(prompt):
     if not DAHL_API_KEY:
         raise RuntimeError("Missing DAHL_API_KEY GitHub Actions secret.")
@@ -197,29 +233,21 @@ def ask_dahl(prompt):
             return _extract_dahl_text(json.loads(raw))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:1200]
-            try:
-                error_data = json.loads(detail)
-            except (TypeError, ValueError):
-                error_data = {}
-            error_obj = error_data.get("error", {}) if isinstance(error_data, dict) else {}
-            error_code = str(error_obj.get("code", "")).lower()
-            error_message = str(error_obj.get("message", detail))
+            error_code, error_message = _dahl_error_details(detail)
             last_error = f"{model}: HTTP {exc.code}: {error_message}"
-            if exc.code == 429 and error_code == "model_concurrency":
-                try:
-                    delay = float(exc.headers.get("Retry-After") or 30)
-                except (TypeError, ValueError):
-                    delay = 30
+            if exc.code == 429 and _is_dahl_capacity_error(error_code, error_message):
+                delay = _dahl_retry_after(exc.headers, 30)
                 if attempt < 3 and delay <= 120:
-                    status(f"DeepSeek V4 Flash concurrency limit; waiting {int(delay)} seconds before retry {attempt + 2}/4. No other model will be used.")
+                    status(f"Dahl model {model} is at concurrency capacity; waiting {int(delay)} seconds before retry {attempt + 2}/4. No fallback model will be used.")
                     time.sleep(max(5, delay))
                     continue
-                raise RuntimeError("DeepSeek V4 Flash remains at concurrency capacity after bounded retries. Worker is stopping rather than looping or switching models. " + last_error)
+                raise RuntimeError(
+                    f"Dahl model {model} remains at concurrency capacity after bounded retries. "
+                    "Worker is stopping safely; this is a provider admission/capacity limit, not a runtime build failure. "
+                    + last_error
+                )
             if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
-                try:
-                    delay = float(exc.headers.get("Retry-After") or 8 * (2 ** attempt))
-                except (TypeError, ValueError):
-                    delay = 8 * (2 ** attempt)
+                delay = _dahl_retry_after(exc.headers, 8 * (2 ** attempt))
                 time.sleep(min(max(delay, 5), 90))
                 continue
             raise RuntimeError(last_error)
@@ -232,8 +260,7 @@ def ask_dahl(prompt):
             last_error = f"{model}: invalid or empty completion: {exc}"
             if attempt < 3:
                 time.sleep(min(5 * (2 ** attempt), 30))
-                continue
-    raise RuntimeError(f"DeepSeek V4 Flash request failed after four bounded attempts. {last_error or 'Unknown provider response.'}")
+    raise RuntimeError(f"Dahl model {model} request failed after four bounded attempts. {last_error or 'Unknown provider response.'}")
 
 def ask_model(prompt):
     if LLM_PROVIDER == "dahl":
