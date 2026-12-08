@@ -174,113 +174,66 @@ def ask_dahl(prompt):
     if not DAHL_API_KEY:
         raise RuntimeError("Missing DAHL_API_KEY GitHub Actions secret.")
 
-    primary = discover_dahl_model()
-    configured_fallbacks = os.getenv(
-        "DAHL_FALLBACK_MODELS",
-        "deepseek-ai/DeepSeek-V4-Flash-0731,MiniMaxAI/MiniMax-M2.7",
-    )
-    models = [primary]
-    for candidate in configured_fallbacks.split(","):
-        candidate = candidate.strip()
-        if candidate and candidate not in models:
-            models.append(candidate)
-
+    # Use exactly one configured model. No fallback chain.
+    model = DAHL_MODEL or discover_dahl_model()
     messages = [
         {"role": "system", "content": "Return only one valid JSON object. Do not use markdown fences or commentary. Follow the requested schema exactly."},
         {"role": "user", "content": prompt},
     ]
     last_error = None
-
-    for model_index, model in enumerate(models):
-        # A model-concurrency 429 is not fixed by repeatedly retrying the same
-        # model. Move directly to the provider-advertised fallback instead.
-        for attempt in range(4):
-            payload_obj = {
-                "model": model,
-                "messages": messages,
-                "temperature": 0.1,
-                "max_tokens": 16000,
-                "stream": False,
-            }
-            if attempt >= 1:
-                payload_obj["thinking"] = {"type": "disabled"}
-            request = urllib.request.Request(
-                DAHL_BASE_URL + "/chat/completions",
-                data=json.dumps(payload_obj).encode("utf-8"),
-                method="POST",
-                headers={
-                    "Authorization": "Bearer " + DAHL_API_KEY,
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                },
-            )
+    for attempt in range(4):
+        payload = {"model": model, "messages": messages, "temperature": 0.1, "max_tokens": 16000, "stream": False}
+        request = urllib.request.Request(
+            DAHL_BASE_URL + "/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={"Authorization": "Bearer " + DAHL_API_KEY, "Content-Type": "application/json", "Accept": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=240) as response:
+                raw = response.read().decode("utf-8", "replace")
+            if not raw.strip():
+                raise RuntimeError("Dahl returned an empty HTTP response body.")
+            return _extract_dahl_text(json.loads(raw))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:1200]
             try:
-                with urllib.request.urlopen(request, timeout=180) as response:
-                    raw = response.read().decode("utf-8", "replace")
-                if not raw.strip():
-                    raise RuntimeError("Dahl returned an empty HTTP response body.")
-                data = json.loads(raw)
+                error_data = json.loads(detail)
+            except (TypeError, ValueError):
+                error_data = {}
+            error_obj = error_data.get("error", {}) if isinstance(error_data, dict) else {}
+            error_code = str(error_obj.get("code", "")).lower()
+            error_message = str(error_obj.get("message", detail))
+            last_error = f"{model}: HTTP {exc.code}: {error_message}"
+            if exc.code == 429 and error_code == "model_concurrency":
                 try:
-                    result = _extract_dahl_text(data)
-                    if model_index:
-                        status(f"Dahl primary model unavailable; successfully switched to fallback model: {model}")
-                    return result
-                except RuntimeError as exc:
-                    last_error = f"{model}: {exc}"
-                    if attempt < 3:
-                        time.sleep(min(5 * (2 ** attempt), 30))
-                        continue
-                    break
-            except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", "replace")[:900]
-                try:
-                    error_data = json.loads(detail)
+                    delay = float(exc.headers.get("Retry-After") or 30)
                 except (TypeError, ValueError):
-                    error_data = {}
-                error_obj = error_data.get("error", {}) if isinstance(error_data, dict) else {}
-                error_code = str(error_obj.get("code", "")).lower()
-                error_message = str(error_obj.get("message", detail))
-                if exc.code == 429 and error_code == "model_concurrency":
-                    last_error = f"{model} is at concurrency capacity: {error_message}"
-                    break
-                if exc.code in (400, 422) and attempt == 0:
-                    last_error = f"{model} rejected optional request parameters: HTTP {exc.code}: {detail}"
+                    delay = 30
+                if attempt < 3 and delay <= 120:
+                    status(f"DeepSeek V4 Flash concurrency limit; waiting {int(delay)} seconds before retry {attempt + 2}/4. No other model will be used.")
+                    time.sleep(max(5, delay))
                     continue
-                if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
-                    try:
-                        delay = float(exc.headers.get("Retry-After") or 8 * (2 ** attempt))
-                    except (TypeError, ValueError):
-                        delay = 8 * (2 ** attempt)
-                    last_error = f"{model}: HTTP {exc.code}: {detail}"
-                    time.sleep(min(max(delay, 5), 90))
-                    continue
-                last_error = f"{model}: Dahl API returned HTTP {exc.code}: {detail}"
-                break
-            except (urllib.error.URLError, TimeoutError) as exc:
-                last_error = f"{model}: Dahl API connection failed: {exc}"
-                if attempt < 3:
-                    time.sleep(min(8 * (2 ** attempt), 45))
-                    continue
-                break
-            except (json.JSONDecodeError, UnicodeError) as exc:
-                last_error = f"{model}: Dahl returned malformed JSON: {exc}"
-                if attempt < 3:
-                    time.sleep(min(5 * (2 ** attempt), 30))
-                    continue
-                break
-            except RuntimeError as exc:
-                last_error = f"{model}: {exc}"
-                if attempt < 3:
-                    time.sleep(min(5 * (2 ** attempt), 30))
-                    continue
-                break
-
-        if model_index + 1 < len(models):
-            next_model = models[model_index + 1]
-            status(f"Dahl model {model} failed or is saturated; trying fallback: {next_model}")
-            continue
-
-    raise RuntimeError("All configured Dahl models failed. " + str(last_error or "Unknown provider response."))
+                raise RuntimeError("DeepSeek V4 Flash remains at concurrency capacity after bounded retries. Worker is stopping rather than looping or switching models. " + last_error)
+            if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
+                try:
+                    delay = float(exc.headers.get("Retry-After") or 8 * (2 ** attempt))
+                except (TypeError, ValueError):
+                    delay = 8 * (2 ** attempt)
+                time.sleep(min(max(delay, 5), 90))
+                continue
+            raise RuntimeError(last_error)
+        except (urllib.error.URLError, TimeoutError) as exc:
+            last_error = f"{model}: Dahl connection failed: {exc}"
+            if attempt < 3:
+                time.sleep(min(8 * (2 ** attempt), 45))
+                continue
+        except (json.JSONDecodeError, UnicodeError, RuntimeError) as exc:
+            last_error = f"{model}: invalid or empty completion: {exc}"
+            if attempt < 3:
+                time.sleep(min(5 * (2 ** attempt), 30))
+                continue
+    raise RuntimeError(f"DeepSeek V4 Flash request failed after four bounded attempts. {last_error or 'Unknown provider response.'}")
 
 def ask_model(prompt):
     if LLM_PROVIDER == "dahl":
@@ -418,6 +371,8 @@ def main():
         print(f"Missing required prompt: {PROMPT}")
         return 1
 
+    consecutive_failures = 0
+    validation_failures = 0
     started = time.time()
     objective = os.getenv("ISSUE_TITLE", "Autonomous Stride runtime improvement")
     task = f"Initial objective: {objective}\n{os.getenv('ISSUE_BODY', '')}"
@@ -455,8 +410,12 @@ def main():
             passed, report = validate()
             if not passed:
                 restore(snapshot)
-                status(f"Batch rolled back after validation failure: {batch['summary']}\n{report[-8000:]}")
+                validation_failures += 1
+                status(f"Batch rolled back after validation failure ({validation_failures}/3): {batch['summary']}\n{report[-8000:]}")
                 task = "Fix the failed batch using these diagnostics; the previous batch was fully rolled back.\n" + report[-10000:]
+                if validation_failures >= 3:
+                    status("Worker stopped after three consecutive validation failures. No unvalidated changes were committed.")
+                    return 1
                 time.sleep(30)
                 continue
             staged = run(["git", "add", "--", *changed])
@@ -501,6 +460,8 @@ def main():
                 if len(cols) >= 2 and cols[0].isdigit() and cols[1].isdigit():
                     added += int(cols[0])
                     removed += int(cols[1])
+            consecutive_failures = 0
+            validation_failures = 0
             status(f"Validated batch committed to main.\n{batch['summary']}\nFiles: {len(changed)} | +{added} / -{removed}\n{report}\nNext: {batch.get('next_focus', '')[:1200]}")
             task = "Continue with the next highest-impact JIT-less runtime compatibility milestone. Inspect updated main and avoid repeating completed work."
             time.sleep(45)
@@ -511,7 +472,11 @@ def main():
             if snapshot:
                 run(["git", "reset", "--"])
                 restore(snapshot)
-            status(f"Worker iteration failed safely: {str(exc)[:1000]}")
+            consecutive_failures += 1
+            status(f"Worker iteration failed safely ({consecutive_failures}/4): {str(exc)[:1000]}")
+            if "concurrency capacity" in str(exc).lower() or consecutive_failures >= 4:
+                status("Worker stopped after provider-capacity failure or four consecutive failed iterations. It will not remain active without producing commits.")
+                return 1
             task = "Inspect the last failure and current source, then choose a different concrete JIT-less runtime blocker. Do not submit unchanged files. Failure: " + str(exc)[:5000]
             time.sleep(45)
     continue_run()
