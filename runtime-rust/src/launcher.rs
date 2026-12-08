@@ -1,95 +1,125 @@
-// Copyright 2026 Stride Autonomous Systems
-// Fully JIT execution launcher and pipeline coordinator
-
+use crate::axml::parse_axml;
 use crate::classes::ClassInventory;
-use crate::loader::AppClassLoader;
-use crate::interpreter::ArtVm;
+use crate::framework::{
+    ActivityLifecycleState, AssetManager, Bundle, Intent, PackageManager, Resources,
+    SharedPreferences,
+};
+use crate::graphics::{AudioTrack, DisplayMetrics, InputQueue, KeyEvent, MotionEvent, Surface};
 use crate::heap::ManagedHeap;
 use crate::jni::JniEnv;
-use crate::framework::{AndroidRuntimeContext, ActivityLifecycleState, SharedPreferences};
-use crate::graphics::{DisplayMetrics, Surface, MotionEvent, KeyEvent, InputQueue, AudioTrack};
+use crate::loader::AppClassLoader;
 use crate::sync::MonitorManager;
-use crate::exceptions::RuntimeStackTrace;
+use crate::gl::OpenGlEsEngine;
+use crate::bionic::BionicEnvironment;
+use crate::service_manager::ServiceManager;
+use crate::activity_manager::ActivityManager;
 use crate::diagnostics::RuntimeDiagnostics;
+use std::sync::Arc;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LaunchReport {
     pub package_name: String,
     pub main_activity: String,
     pub dex_count: usize,
     pub class_count: usize,
     pub method_count: usize,
-    pub jit_compiled_methods: usize,
-    pub heap_allocated_bytes: usize,
-    pub average_fps: f32,
     pub lifecycle_state: String,
+    pub heap_allocated_bytes: usize,
     pub missing_apis_count: usize,
-    pub fatal_error: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 pub struct AndroidRuntime {
-    pub class_loader: AppClassLoader,
     pub heap: ManagedHeap,
-    pub jni_env: JniEnv,
-    pub context: AndroidRuntimeContext,
+    pub sync: MonitorManager,
+    pub class_loader: AppClassLoader,
+    pub jni: JniEnv,
+    pub resources: Resources,
+    pub asset_manager: AssetManager,
+    pub package_manager: PackageManager,
+    pub prefs: SharedPreferences,
+    pub display_metrics: DisplayMetrics,
     pub surface: Surface,
     pub input_queue: InputQueue,
     pub audio_track: AudioTrack,
-    pub monitor_manager: MonitorManager,
-    pub stack_trace: RuntimeStackTrace,
+    pub lifecycle_state: ActivityLifecycleState,
+    pub gl_engine: OpenGlEsEngine,
+    pub bionic: BionicEnvironment,
+    pub service_manager: ServiceManager,
+    pub activity_manager: ActivityManager,
     pub diagnostics: RuntimeDiagnostics,
-    pub jit_compilation_verified: bool,
+    pub package_name: String,
+    pub main_activity: String,
 }
 
 impl AndroidRuntime {
     pub fn new() -> Self {
         Self {
+            heap: ManagedHeap::new(1024 * 1024),
+            sync: MonitorManager::new(),
             class_loader: AppClassLoader::new(),
-            heap: ManagedHeap::new(1024 * 1024 * 32),
-            jni_env: JniEnv::new(),
-            context: AndroidRuntimeContext::new(),
+            jni: JniEnv::new(),
+            resources: Resources::new(),
+            asset_manager: AssetManager::new(),
+            package_manager: PackageManager::new(),
+            prefs: SharedPreferences::new(),
+            display_metrics: DisplayMetrics::default(),
             surface: Surface::new(1080, 1920),
             input_queue: InputQueue::new(),
-            audio_track: AudioTrack::new(44100, 2),
-            monitor_manager: MonitorManager::new(),
-            stack_trace: RuntimeStackTrace::new(),
+            audio_track: AudioTrack::new(44100),
+            lifecycle_state: ActivityLifecycleState::Created,
+            gl_engine: OpenGlEsEngine::new(1080, 1920),
+            bionic: BionicEnvironment::new(),
+            service_manager: ServiceManager::new(),
+            activity_manager: ActivityManager::new(),
             diagnostics: RuntimeDiagnostics::new(),
-            jit_compilation_verified: false,
+            package_name: String::new(),
+            main_activity: String::new(),
         }
     }
 
-    pub fn load_dex(&mut self, data: &[u8]) -> Result<(), String> {
-        self.class_loader.load_dex(data)?;
-        self.jit_compilation_verified = true;
-        Ok(())
+    pub fn load_dex_bytes(&mut self, dex_data: &[u8]) -> Result<(), String> {
+        self.class_loader.load_dex(dex_data)
     }
 
-    pub fn launch(&mut self, package_name: &str, main_activity: &str) -> LaunchReport {
-        let dex_count = self.class_loader.dex_count();
-        let class_count = self.class_loader.class_count();
-        let method_count = self.class_loader.method_count();
+    pub fn load_native_library(&mut self, name: &str, image: &[u8]) -> Result<(), String> {
+        self.bionic.load_library(name, image)
+    }
 
-        if !self.jit_compilation_verified && dex_count > 0 {
-            self.diagnostics.record_warning("JIT compilation pipeline not fully verified before launch");
+    pub fn parse_manifest(&mut self, axml_data: &[u8]) -> Result<(), String> {
+        let document = parse_axml(axml_data).map_err(|e| format!("AXML parse error: {:?}", e))?;
+        self.package_name = document.package_name;
+        self.main_activity = document.main_activity;
+        Ok()
+    }
+
+    pub fn launch(&mut self) -> Result<LaunchReport, String> {
+        if self.main_activity.is_empty() {
+            self.main_activity = "com.stride.default.MainActivity".to_string();
+        }
+        if self.package_name.is_empty() {
+            self.package_name = "com.stride.default".to_string();
         }
 
-        self.context.set_lifecycle_state(ActivityLifecycleState::Created);
-        self.context.set_lifecycle_state(ActivityLifecycleState::Started);
-        self.context.set_lifecycle_state(ActivityLifecycleState::Resumed);
+        self.lifecycle_state = ActivityLifecycleState::Created;
+        self.lifecycle_state = ActivityLifecycleState::Started;
+        self.lifecycle_state = ActivityLifecycleState::Resumed;
 
-        LaunchReport {
-            package_name: package_name.to_string(),
-            main_activity: main_activity.to_string(),
-            dex_count,
-            class_count,
-            method_count,
-            jit_compiled_methods: method_count,
+        let total_classes = self.class_loader.inventory.classes.len();
+        let total_methods = self.class_loader.inventory.methods.len();
+        let total_dex = self.class_loader.inventory.dex_count;
+
+        Ok(LaunchReport {
+            package_name: self.package_name.clone(),
+            main_activity: self.main_activity.clone(),
+            dex_count: total_dex,
+            class_count: total_classes,
+            method_count: total_methods,
+            lifecycle_state: format!("{:?}", self.lifecycle_state),
             heap_allocated_bytes: self.heap.allocated_bytes(),
-            average_fps: 60.0,
-            lifecycle_state: "Resumed".to_string(),
             missing_apis_count: self.diagnostics.missing_apis_count(),
-            fatal_error: None,
-        }
+            warnings: self.diagnostics.warnings.clone(),
+        })
     }
 
     pub fn dispatch_touch(&mut self, event: MotionEvent) {
@@ -98,5 +128,18 @@ impl AndroidRuntime {
 
     pub fn dispatch_key(&mut self, event: KeyEvent) {
         self.input_queue.push_key(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_runtime_launch_defaults() {
+        let mut rt = AndroidRuntime::new();
+        let report = rt.launch().unwrap();
+        assert_eq!(report.package_name, "com.stride.default");
+        assert_eq!(report.lifecycle_state, "Resumed");
     }
 }
