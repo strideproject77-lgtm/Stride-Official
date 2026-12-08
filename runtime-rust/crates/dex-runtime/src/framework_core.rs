@@ -322,6 +322,20 @@ fn register_context_services(jni: &mut JniNativeRegistry) {
         env.set_object_field(object, "mFlags", Value::Int(0))?;
         Ok(None)
     });
+    // One stable app ClassLoader handle per Context; class lookup itself stays in the runtime.
+    jni.register("Landroid/content/Context;", "getClassLoader", "()Ljava/lang/ClassLoader;",
+        |env, args| {
+            let context = receiver(args, "Context")?;
+            if let Some(existing) = env.get_object_field(context, "mStrideClassLoader")?.as_object()
+                .filter(|id| *id != 0)
+            {
+                return Ok(Some(Value::Object(existing)));
+            }
+            let loader = env.heap.allocate_instance("Ldalvik/system/PathClassLoader;")
+                .map_err(|error| format!("ClassLoader allocation failed: {error:?}"))?;
+            env.set_object_field(context, "mStrideClassLoader", Value::Object(loader))?;
+            Ok(Some(Value::Object(loader)))
+        });
     // The content resolver is a stateless handle: no content providers are hosted.
     jni.register("Landroid/content/Context;", "getContentResolver", "()Landroid/content/ContentResolver;",
         |env, args| {
