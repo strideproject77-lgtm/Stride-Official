@@ -21,7 +21,8 @@ BUDGET = 5.6 * 60 * 60
 TIMEOUT = 20 * 60
 MAX_FILES = 12
 MAX_BYTES = 350_000
-ROOTS = (Path("runtime-rust/crates"), Path("runtime-rust/src"), Path("runtime-rust/tests"))
+ROOTS = (Path("runtime-rust/crates"),)
+MAX_BATCH_TOTAL_BYTES = 900_000
 PROMPT = Path("scripts/STRIDE_AGENT_PROMPT.md")
 
 
@@ -153,15 +154,25 @@ def parse_batch(raw):
         if path.is_absolute() or ".." in path.parts or path.suffix != ".rs":
             raise ValueError(f"Unsafe target: {name}")
         if not any(path.is_relative_to(root) for root in ROOTS):
-            raise ValueError(f"Target outside Rust source/test roots: {name}")
-        if not any(path.resolve().is_relative_to(root.resolve()) for root in ROOTS) or path.is_symlink():
-            raise ValueError(f"Resolved path or symlink rejected: {name}")
+            raise ValueError(f"Target outside runtime-rust/crates: {name}")
+        parts = path.parts
+        if len(parts) < 5 or parts[0] != "runtime-rust" or parts[1] != "crates" or parts[3] not in ("src", "tests"):
+            raise ValueError(f"Only workspace crate src/tests files are allowed: {name}")
+        if not (Path("runtime-rust/crates") / parts[2] / "Cargo.toml").is_file():
+            raise ValueError(f"Target crate is not a workspace crate: {name}")
+        if not any(path.resolve().is_relative_to(root.resolve()) for root in ROOTS):
+            raise ValueError(f"Resolved target escapes runtime-rust/crates: {name}")
+        if any(parent.is_symlink() for parent in (path, *path.parents) if parent.exists()):
+            raise ValueError(f"Symlink path rejected: {name}")
         if name in seen:
             raise ValueError(f"Duplicate target: {name}")
-        if len(code.encode()) > MAX_BYTES:
+        encoded = code.encode("utf-8")
+        if len(encoded) > MAX_BYTES:
             raise ValueError(f"File too large: {name}")
         seen.add(name)
-        result.append((path, code.encode("utf-8")))
+        result.append((path, encoded))
+    if sum(len(content) for _, content in result) > MAX_BATCH_TOTAL_BYTES:
+        raise ValueError(f"Batch exceeds {MAX_BATCH_TOTAL_BYTES}-byte total safety limit")
     return batch, result
 
 

@@ -1,1 +1,0 @@
-// Stride paused per instruction
