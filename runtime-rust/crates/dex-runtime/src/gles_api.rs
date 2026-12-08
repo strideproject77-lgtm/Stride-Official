@@ -89,6 +89,10 @@ impl GlesObjects {
 }
 
 pub const GLES_ABI: &[(&str, &[T], T)] = &[
+    ("glBlendColor", &[F, F, F, F], V), ("glBlendEquationSeparate", &[U, U], V),
+    ("glCompressedTexImage2D", &[U, I, U, I, I, I, I, P], V),
+    ("glGetActiveAttrib", &[U, U, I, P, P, P, P], V), ("glGetActiveUniform", &[U, U, I, P, P, P, P], V),
+    ("glUniform1iv", &[I, I, P], V), ("glShaderBinary", &[I, P, U, P, I], V),
     ("glGetError", &[], U), ("glGetString", &[U], P), ("glGetIntegerv", &[U, P], V), ("glGetFloatv", &[U, P], V),
     ("glGetBooleanv", &[U, P], V), ("glIsEnabled", &[U], U), ("glEnable", &[U], V), ("glDisable", &[U], V),
     ("glHint", &[U, U], V), ("glFlush", &[], V), ("glFinish", &[], V),
@@ -399,6 +403,14 @@ pub fn call(name: &str, args: &[Arm64AbiValue], memory: &mut GuestMemory, libc: 
             if !gl.programs.contains_key(&uint(0)) { gl.raise(GL_INVALID_VALUE); } else { gl.raise(GL_INVALID_OPERATION); }
             ok(u64::MAX)
         }
+        // No shader compiler exists, so there is never an active attribute/uniform, no shader
+        // binary format is accepted and no compressed texture format is advertised.
+        "glGetActiveAttrib" | "glGetActiveUniform" | "glShaderBinary" | "glCompressedTexImage2D" => {
+            gl.raise(if name == "glGetActiveAttrib" || name == "glGetActiveUniform" { GL_INVALID_VALUE } else { GL_INVALID_ENUM });
+            ok(0)
+        }
+        "glBlendColor" | "glBlendEquationSeparate" => ok(0),
+        "glUniform1iv" => { if sint(0) != -1 { gl.raise(GL_INVALID_OPERATION); } ok(0) }
         "glUniform1i" | "glUniform1f" | "glUniform2f" | "glUniform3f" | "glUniform4f" | "glUniform1fv" | "glUniform2fv"
         | "glUniform3fv" | "glUniform4fv" | "glUniformMatrix2fv" | "glUniformMatrix3fv" | "glUniformMatrix4fv" => {
             // Location -1 is silently ignored by the spec; anything else needs a current program.
