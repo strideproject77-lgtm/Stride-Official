@@ -378,6 +378,14 @@ JSON format:
             if status.returncode != 0 or status.stdout.strip():
                 raise RuntimeError("Workspace changed unexpectedly; stopping to protect main.")
 
+            previous_code = target.read_text(encoding="utf-8") if target.exists() else None
+            if previous_code == patch["code"]:
+                raise ValueError(
+                    "No-op implementation rejected: the proposed file is byte-for-byte "
+                    "unchanged. Select the next concrete missing JIT milestone; do not "
+                    "create a commit that only claims progress."
+                )
+
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(patch["code"], encoding="utf-8")
 
@@ -479,6 +487,13 @@ JSON format:
         except Exception as exc:
             message = str(exc)
             send_status(f"Worker iteration failed safely: {message[:700]}")
+            override_instruction = (
+                "The previous attempt did not produce a valid new implementation. "
+                "Do not repeat it. Inspect the current source and choose the next "
+                "concrete, non-duplicate Fully JIT blocker. Never submit unchanged "
+                "source or claim real-device success without evidence. Failure: "
+                + message[:5000]
+            )
             if message.startswith("Gemini API returned HTTP 4"):
                 send_status(
                     "Worker stopped because Gemini rejected the request (HTTP 4xx). "
