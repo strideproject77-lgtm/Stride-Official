@@ -73,12 +73,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          STRIDE_CONTROL_ISSUE: ${{ github.event.client_payload.issue_number || '6' }}
+          STRIDE_CONTROL_ISSUE: ${{ github.event.issue.number || github.event.client_payload.issue_number || '6' }}
           STRIDE_START_COMMENT_ID: ${{ github.event.client_payload.comment_id || '0' }}
           DAHL_API_KEY: ${{ secrets.DAHL_API_KEY }}
           LLM_PROVIDER: dahl
+          PYTHONUNBUFFERED: '1'
           DAHL_BASE_URL: https://inference.dahl.global/v1
-          DAHL_MODEL: deepseek-ai/DeepSeek-V4-Flash-0731
+          DAHL_MODEL: zai-org/GLM-5.3-Flash
           GEMINI_MODEL: ${{ github.event.client_payload.model || 'gemini-4-hydrogen' }}
           ISSUE_TITLE: ${{ github.event.issue.title || github.event.client_payload.command_title || 'Manual workflow dispatch' }}
           ISSUE_BODY: ${{ github.event.client_payload.task || github.event.issue.body || github.event.client_payload.command_body || 'Inspect the repository and implement the next safe, testable milestone.' }}
