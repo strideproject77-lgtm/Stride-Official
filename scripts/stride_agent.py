@@ -257,6 +257,26 @@ def run_project_compilation_checks():
     return True, "\n".join(diagnostics)
 
 
+def dispatch_continuation():
+    """Queue another bounded Actions run after this run's time window."""
+    if AGENT_STOPPED or not CONTROL_ISSUE:
+        return False
+    send_status("Execution window reached; validated commits are on main. Queueing the next JIT-first worker run.")
+    comments = github_api("GET", f"/repos/{GITHUB_REPOSITORY}/issues/{CONTROL_ISSUE}/comments?per_page=100&sort=created&direction=desc") or []
+    latest_id = max((int(item.get("id", 0)) for item in comments), default=0)
+    github_api("POST", f"/repos/{GITHUB_REPOSITORY}/dispatches", {
+        "event_type": "stride_github_task",
+        "client_payload": {
+            "issue_number": int(CONTROL_ISSUE),
+            "comment_id": latest_id,
+            "task": "Continue STRIDE_HANDOFF.md strictly in order. Fully JIT first; do not implement JIT-less until real-device JIT acceptance passes. Resume latest main checkpoint, use real third-party APKs, and continue until /stride pause or /stride stop.",
+            "model": ACTIVE_MODEL,
+        },
+    })
+    send_status("Automatic continuation queued on main. /stride pause and /stride stop remain available.")
+    return True
+
+
 def main():
     if not API_KEY:
         print("Missing required GEMINI_API_KEY repository secret.")
@@ -298,9 +318,15 @@ def main():
         handoff = Path("STRIDE_HANDOFF.md")
         workspace_context = handoff.read_text(encoding="utf-8")[:30000] if handoff.exists() else ""
         prompt = f"""
-You are the autonomous lead Rust systems engineer for Stride, an Android application
-compatibility/runtime project. Implement one substantial, coherent, testable milestone
-that improves real APK compatibility. Inspect existing code before proposing changes.
+You are the autonomous lead Rust systems engineer for Stride. Implement substantial real APK compatibility milestones. Inspect code first.
+MANDATORY ROADMAP ORDER:
+- JIT FIRST. No JIT-less implementation until Fully JIT passes real-device acceptance.
+- Fully JIT: real DEX execution/compilation, ARM64/ARM32 execution, executable code cache/invalidation, ELF loading and REL/RELA/RELR relocations, symbol/dependency resolution, ABI/JNI/Bionic, Android framework, threads/memory/exceptions, graphics/audio/touch/input/storage/lifecycle.
+- Test real third-party APKs in order: 2048, Hill Climb Racing, Dr Driving, Subway Surfers, Beach Buggy Racing 2. Record exact APK/build/package/ABI/device/iOS, launch and sustained gameplay, rendering/input/audio, missing APIs, fatal errors and logs.
+- JIT gate: 2048 plus multiple materially different games must remain playable in real-device sessions, with rendering/touch verified, audio checked where applicable, and no fatal runtime failures. CI/unit tests alone do not pass.
+- ONLY AFTER the gate passes, implement JIT-less for the same app matrix, then close framework/graphics/audio/input/storage/thread/lifecycle gaps and optimize.
+- Expand compatibility by measured tiers; never claim universal support without a tested matrix.
+- Main only, no extra branches, no force-push, no demos/placeholders/fake success. Use substantial coherent batches and report aggregate additions/deletions.
 Do not create demos, placeholder implementations, fake success paths, or duplicate APIs.
 Preserve existing behavior and add/update meaningful tests where practical.
 
@@ -438,7 +464,11 @@ JSON format:
                 return 1
             time.sleep(45)
 
-    send_status("Stride autonomous worker reached its configured execution window.")
+    control = poll_agent_control()
+    if control.get("stopped"):
+        send_status("Worker stopped by /stride stop; no continuation queued.")
+        return 0
+    dispatch_continuation()
     return 0
 
 

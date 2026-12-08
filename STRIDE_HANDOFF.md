@@ -1,3 +1,35 @@
+# STRIDE AUTONOMOUS ROADMAP — AUTHORITATIVE ORDER
+
+This directive overrides stale branch and sequencing notes later in this handoff.
+
+## Phase A — Fully JIT FIRST
+Do not spend implementation time on JIT-less until Fully JIT passes the acceptance gate below.
+1. Audit current JIT/DEX dispatch, ARM64/ARM32 execution, executable memory, code cache/invalidation, exceptions, threading and host capability detection.
+2. Complete DEX method dispatch/compilation, guest state/register mapping, observed ARM64/ARM32 instruction coverage, executable code management, safe unsupported-instruction handling, call/return and exception semantics, memory protection and cache coherency.
+3. Complete real ELF32/ELF64 loading: PT_LOAD mapping, dependencies, dynamic symbols, REL/RELA/RELR relocations, TLS where required, constructors/destructors, JNI_OnLoad and ABI calling conventions. Bionic/libc/libm/libdl/liblog must use real implementations, not placeholder pointers.
+4. Implement Android runtime dependencies observed in target apps: class loading/verifier, JNI refs/method/field calls, framework APIs, threads/synchronization, timers, storage/preferences, package/resources, Activity/Service lifecycle and permissions.
+5. Complete real graphics/interaction: EGL/GLES presentation, Canvas/software rendering, orientation, touch/multitouch, keyboard/back, audio, pause/resume and lifecycle.
+6. Test real APKs in order: 2048, Hill Climb Racing, Dr Driving, Subway Surfers, Beach Buggy Racing 2. Prioritize measured blockers from real logs.
+
+### Mandatory Fully JIT acceptance gate
+Do not start JIT-less until 2048 and multiple materially different third-party games launch and sustain playable sessions on a real supported iPhone/iOS device; rendering and touch are visibly verified; audio is checked where applicable; and no fatal runtime failures occur. Record APK/build/package, ABI, device/iOS, mode, session duration, gameplay result, missing APIs, fatal errors and logs. Rust tests/CI are necessary but are not real-device acceptance.
+
+## Phase B — JIT-less (only after Phase A passes)
+Make no-JIT execution reliable for the same APK matrix. Then close interpreter, JNI/framework, graphics, audio, input, storage, threading and lifecycle gaps; finally optimize latency, memory, stability and game performance. Track JIT and JIT-less separately.
+
+## Phase C — Broad app compatibility
+Expand by measured tiers: launches, functional UI, interactive app, playable game, sustained stability. Add apps based on demand and observed blockers. Never claim universal all-app support; publish tested matrix and unsupported APIs/ABIs.
+
+## Autonomous rules
+- Main only. No extra branches and no force-push.
+- Use large coherent batches where safe; inspect call sites, add meaningful tests, run format/check/test and validate before commit.
+- Each Actions run is bounded. Commit only validated progress, then automatically queue the next run. Continue until authorized /stride pause or /stride stop, or a hard infrastructure/provider failure.
+- Keep this handoff checkpoint current: phase, completed items, blockers, latest commit, exact APK/device results and next batch.
+- Never claim support from scaffolding, toy physics, fake GL output, unit tests, APK import or build success alone.
+- Report total changed files and aggregate added/removed lines per batch; distinguish code, CI and real-device evidence.
+
+---
+
 # Stride Handoff
 
 Updated: 2026-11-15 (Phase 51 Rust suite + physical iOS app compile passed in workflow #918; no IPA packaging; device retest pending)
