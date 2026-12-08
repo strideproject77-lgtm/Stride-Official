@@ -72,7 +72,7 @@ jobs:
           DAHL_API_KEY: ${{ secrets.DAHL_API_KEY }}
           LLM_PROVIDER: dahl
           DAHL_BASE_URL: https://inference.dahl.global/v1
-          DAHL_MODEL: ${{ vars.DAHL_MODEL || '' }}
+          DAHL_MODEL: ${{ vars.DAHL_MODEL || 'zai-org/GLM-5.3-Flash' }}
           GEMINI_MODEL: ${{ github.event.client_payload.model || 'gemini-4-hydrogen' }}
           ISSUE_TITLE: ${{ github.event.issue.title || github.event.client_payload.command_title || 'Manual workflow dispatch' }}
           ISSUE_BODY: ${{ github.event.client_payload.task || github.event.issue.body || github.event.client_payload.command_body || 'Inspect the repository and implement the next safe, testable milestone.' }}
