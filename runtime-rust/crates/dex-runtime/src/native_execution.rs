@@ -591,7 +591,7 @@ impl NativeGuestProcess {
                 if dispatch_process_pthread(
                     call_id, &bionic, guest_cpu, guest_memory,
                     threads, next_thread_id, &executable_ranges,
-                ).map_err(|_| Arm64Error::MemoryOutOfBounds)? {
+                ).map_err(|error| { guest_memory.record_fault(format!("process ABI call {} failed: {:?}", call_id, error)); Arm64Error::MemoryOutOfBounds })? {
                     return Ok(());
                 }
                 bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|_| {
@@ -856,7 +856,7 @@ impl NativeGuestProcess {
                 if dispatch_process_pthread(
                     call_id, &bionic, guest_cpu, guest_memory,
                     threads, next_thread_id, &executable_ranges,
-                ).map_err(|_| Arm64Error::MemoryOutOfBounds)? {
+                ).map_err(|error| { guest_memory.record_fault(format!("process ABI call {} failed: {:?}", call_id, error)); Arm64Error::MemoryOutOfBounds })? {
                     return Ok(());
                 }
                 bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|_| {
