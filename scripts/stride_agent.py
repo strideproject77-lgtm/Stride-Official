@@ -305,6 +305,9 @@ def main():
             task = "Continue with the next highest-impact JIT-less runtime compatibility milestone. Inspect updated main and avoid repeating completed work."
             time.sleep(45)
         except Exception as exc:
+            if snapshot:
+                run(["git", "reset", "--"])
+                restore(snapshot)
             status(f"Worker iteration failed safely: {str(exc)[:1000]}")
             task = "Inspect the last failure and current source, then choose a different concrete JIT-less runtime blocker. Do not submit unchanged files. Failure: " + str(exc)[:5000]
             time.sleep(45)
