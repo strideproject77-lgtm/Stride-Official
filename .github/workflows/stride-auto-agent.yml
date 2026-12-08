@@ -59,7 +59,7 @@ jobs:
           GITHUB_EVENT_PATH: ${{ github.event_path }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: ${{ vars.STRIDE_GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
+          GEMINI_MODEL: gemini-4-hydrogen
         run: python scripts/stride_github_chat.py
 
       - name: Run guarded autonomous worker
@@ -70,7 +70,7 @@ jobs:
           STRIDE_CONTROL_ISSUE: ${{ github.event.client_payload.issue_number || '6' }}
           STRIDE_START_COMMENT_ID: ${{ github.event.client_payload.comment_id || '0' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: ${{ github.event.client_payload.model || vars.STRIDE_GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
+          GEMINI_MODEL: gemini-4-hydrogen
           ISSUE_TITLE: ${{ github.event.issue.title || github.event.client_payload.command_title || 'Manual workflow dispatch' }}
           ISSUE_BODY: ${{ github.event.client_payload.task || github.event.issue.body || github.event.client_payload.command_body || 'Inspect the repository and implement the next safe, testable milestone.' }}
         run: python scripts/stride_agent.py
