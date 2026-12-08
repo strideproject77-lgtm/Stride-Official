@@ -13,16 +13,16 @@ TOKEN = os.getenv("GITHUB_TOKEN")
 REPO = os.getenv("GITHUB_REPOSITORY")
 ISSUE = os.getenv("STRIDE_CONTROL_ISSUE")
 LAST_ID = int(os.getenv("STRIDE_START_COMMENT_ID", "0") or "0")
-MODEL = "gemini-4-hydrogen"
+MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
 PAUSED = False
 STOPPED = False
 TASKS = []
 BUDGET = 5.6 * 60 * 60
 TIMEOUT = 20 * 60
-MAX_FILES = 12
+MAX_FILES = 24
 MAX_BYTES = 350_000
 ROOTS = (Path("runtime-rust/crates"),)
-MAX_BATCH_TOTAL_BYTES = 900_000
+MAX_BATCH_TOTAL_BYTES = 1_800_000
 PROMPT = Path("scripts/STRIDE_AGENT_PROMPT.md")
 
 
@@ -120,6 +120,14 @@ def ask_model(prompt):
             if not candidates:
                 raise RuntimeError("Gemini returned no candidates.")
             return candidates[0]["content"]["parts"][0]["text"]
+        if code == 429:
+            try:
+                detail = json.loads(body).get("error", {}).get("message", body)
+            except Exception:
+                detail = body
+            lowered = str(detail).lower()
+            if "per day" in lowered or "daily" in lowered or "free_tier_requests" in lowered or "quota exceeded" in lowered:
+                raise RuntimeError(f"Gemini daily quota exhausted for model {MODEL}; stopping instead of retrying useless iterations: {str(detail)[:500]}")
         if code in (429, 500, 502, 503, 504) and attempt < 4:
             try:
                 delay = float(retry_after) if retry_after else 15 * (2 ** attempt)
@@ -144,7 +152,7 @@ def parse_batch(raw):
     if not isinstance(batch.get("summary"), str) or not batch["summary"].strip():
         raise ValueError("Batch summary missing.")
     if not isinstance(files, list) or not files or len(files) > MAX_FILES:
-        raise ValueError(f"Batch must contain 1 to {MAX_FILES} files.")
+        raise ValueError(f"Batch must contain 1 to {MAX_FILES} files (received {len(files) if isinstance(files, list) else 0}).")
     result, seen = [], set()
     for item in files:
         name, code = item.get("filepath"), item.get("code")
@@ -230,7 +238,7 @@ def main():
     started = time.time()
     objective = os.getenv("ISSUE_TITLE", "Autonomous Stride runtime improvement")
     task = f"Initial objective: {objective}\n{os.getenv('ISSUE_BODY', '')}"
-    status(f"Stride multi-file autonomous worker started on main. Objective: {objective}")
+    status(f"Stride multi-file autonomous worker started on main. Model: {MODEL}. Objective: {objective}")
     while time.time() - started < BUDGET:
         if not wait_control():
             status("Worker stopped safely.")
@@ -313,6 +321,9 @@ def main():
             task = "Continue with the next highest-impact JIT-less runtime compatibility milestone. Inspect updated main and avoid repeating completed work."
             time.sleep(45)
         except Exception as exc:
+            if "daily quota exhausted" in str(exc).lower():
+                status(f"Worker paused because the configured Gemini model has exhausted its daily quota. No source files were changed by this failed iteration. Model: {MODEL}. Details: {str(exc)[:900]}")
+                return 1
             if snapshot:
                 run(["git", "reset", "--"])
                 restore(snapshot)
