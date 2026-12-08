@@ -173,79 +173,114 @@ def _extract_dahl_text(data):
 def ask_dahl(prompt):
     if not DAHL_API_KEY:
         raise RuntimeError("Missing DAHL_API_KEY GitHub Actions secret.")
-    model = discover_dahl_model()
+
+    primary = discover_dahl_model()
+    configured_fallbacks = os.getenv(
+        "DAHL_FALLBACK_MODELS",
+        "deepseek-ai/DeepSeek-V4-Flash-0731,MiniMaxAI/MiniMax-M2.7",
+    )
+    models = [primary]
+    for candidate in configured_fallbacks.split(","):
+        candidate = candidate.strip()
+        if candidate and candidate not in models:
+            models.append(candidate)
+
     messages = [
         {"role": "system", "content": "Return only one valid JSON object. Do not use markdown fences or commentary. Follow the requested schema exactly."},
         {"role": "user", "content": prompt},
     ]
-    # Keep the request OpenAI-compatible: some gateways silently return an
-    # empty body when response_format=json_object is unsupported by a model.
-    base_payload = {
-        "model": model,
-        "messages": messages,
-        "temperature": 0.1,
-        "max_tokens": 16000,
-        "stream": False,
-    }
     last_error = None
-    for attempt in range(5):
-        payload_obj = dict(base_payload)
-        # GLM reasoning endpoints may emit only an internal reasoning channel
-        # unless thinking is explicitly disabled. Retry once in that mode.
-        if attempt >= 1:
-            payload_obj["thinking"] = {"type": "disabled"}
-        payload = json.dumps(payload_obj).encode("utf-8")
-        request = urllib.request.Request(
-            DAHL_BASE_URL + "/chat/completions",
-            data=payload,
-            method="POST",
-            headers={
-                "Authorization": "Bearer " + DAHL_API_KEY,
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=180) as response:
-                raw = response.read().decode("utf-8", "replace")
-            if not raw.strip():
-                raise RuntimeError("Dahl returned an empty HTTP response body.")
-            data = json.loads(raw)
+
+    for model_index, model in enumerate(models):
+        # A model-concurrency 429 is not fixed by repeatedly retrying the same
+        # model. Move directly to the provider-advertised fallback instead.
+        for attempt in range(4):
+            payload_obj = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0.1,
+                "max_tokens": 16000,
+                "stream": False,
+            }
+            if attempt >= 1:
+                payload_obj["thinking"] = {"type": "disabled"}
+            request = urllib.request.Request(
+                DAHL_BASE_URL + "/chat/completions",
+                data=json.dumps(payload_obj).encode("utf-8"),
+                method="POST",
+                headers={
+                    "Authorization": "Bearer " + DAHL_API_KEY,
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+            )
             try:
-                return _extract_dahl_text(data)
-            except RuntimeError as exc:
-                last_error = str(exc)
-                if attempt < 4:
-                    time.sleep(min(8 * (2 ** attempt), 60))
-                    continue
-                raise RuntimeError(last_error)
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:700]
-            if exc.code in (400, 422) and attempt == 0:
-                # Retry without optional provider-specific output constraints.
-                last_error = f"Dahl rejected optional request parameters: HTTP {exc.code}: {detail}"
-                continue
-            if exc.code in (429, 500, 502, 503, 504) and attempt < 4:
+                with urllib.request.urlopen(request, timeout=180) as response:
+                    raw = response.read().decode("utf-8", "replace")
+                if not raw.strip():
+                    raise RuntimeError("Dahl returned an empty HTTP response body.")
+                data = json.loads(raw)
                 try:
-                    delay = float(exc.headers.get("Retry-After") or 10 * (2 ** attempt))
+                    result = _extract_dahl_text(data)
+                    if model_index:
+                        status(f"Dahl primary model unavailable; successfully switched to fallback model: {model}")
+                    return result
+                except RuntimeError as exc:
+                    last_error = f"{model}: {exc}"
+                    if attempt < 3:
+                        time.sleep(min(5 * (2 ** attempt), 30))
+                        continue
+                    break
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", "replace")[:900]
+                try:
+                    error_data = json.loads(detail)
                 except (TypeError, ValueError):
-                    delay = 10 * (2 ** attempt)
-                time.sleep(min(max(delay, 5), 120))
-                continue
-            raise RuntimeError(f"Dahl API returned HTTP {exc.code}: {detail}")
-        except (urllib.error.URLError, TimeoutError) as exc:
-            last_error = f"Dahl API connection failed: {exc}"
-            if attempt < 4:
-                time.sleep(min(10 * (2 ** attempt), 60))
-                continue
-            raise RuntimeError(last_error)
-        except (json.JSONDecodeError, UnicodeError) as exc:
-            last_error = f"Dahl returned malformed JSON: {exc}"
-            if attempt < 4:
-                time.sleep(min(8 * (2 ** attempt), 60))
-                continue
-            raise RuntimeError(last_error)
-    raise RuntimeError("Dahl API retry budget exhausted: " + str(last_error or "unknown response error"))
+                    error_data = {}
+                error_obj = error_data.get("error", {}) if isinstance(error_data, dict) else {}
+                error_code = str(error_obj.get("code", "")).lower()
+                error_message = str(error_obj.get("message", detail))
+                if exc.code == 429 and error_code == "model_concurrency":
+                    last_error = f"{model} is at concurrency capacity: {error_message}"
+                    break
+                if exc.code in (400, 422) and attempt == 0:
+                    last_error = f"{model} rejected optional request parameters: HTTP {exc.code}: {detail}"
+                    continue
+                if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
+                    try:
+                        delay = float(exc.headers.get("Retry-After") or 8 * (2 ** attempt))
+                    except (TypeError, ValueError):
+                        delay = 8 * (2 ** attempt)
+                    last_error = f"{model}: HTTP {exc.code}: {detail}"
+                    time.sleep(min(max(delay, 5), 90))
+                    continue
+                last_error = f"{model}: Dahl API returned HTTP {exc.code}: {detail}"
+                break
+            except (urllib.error.URLError, TimeoutError) as exc:
+                last_error = f"{model}: Dahl API connection failed: {exc}"
+                if attempt < 3:
+                    time.sleep(min(8 * (2 ** attempt), 45))
+                    continue
+                break
+            except (json.JSONDecodeError, UnicodeError) as exc:
+                last_error = f"{model}: Dahl returned malformed JSON: {exc}"
+                if attempt < 3:
+                    time.sleep(min(5 * (2 ** attempt), 30))
+                    continue
+                break
+            except RuntimeError as exc:
+                last_error = f"{model}: {exc}"
+                if attempt < 3:
+                    time.sleep(min(5 * (2 ** attempt), 30))
+                    continue
+                break
+
+        if model_index + 1 < len(models):
+            next_model = models[model_index + 1]
+            status(f"Dahl model {model} failed or is saturated; trying fallback: {next_model}")
+            continue
+
+    raise RuntimeError("All configured Dahl models failed. " + str(last_error or "Unknown provider response."))
 
 def ask_model(prompt):
     if LLM_PROVIDER == "dahl":
