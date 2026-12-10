@@ -2104,3 +2104,30 @@ Tests added (5, all real-input assertions):
 Validation: `cargo test --offline --workspace` x86-64 Linux: **686 passed / 0 failed / 6 ignored** (12 axml + 6 elf-inspector + 77 native-loader + 577+6i dex-runtime + 1 dex-ffi + 13 native-loader-extra). Workspace warnings are pre-existing (unused imports/variables), none introduced by this batch.
 
 Not device-verified: this batch changes what diagnostics report, not guest-visible semantics — the HCR/Dr. Driving/BB2 constructor still needs a device run to see whether the enriched fault names the true root cause (previous session logs showed only `GuestMemory(MemoryOutOfBounds)`; new runs will show pc/insn/region and, for ABI failures, the exact call and reason). No Swift/Xcode/CI build was run (Linux host).
+
+## Update 29 (runtime) — A2 static TLS: PT_TLS templates, all four TLS relocations, per-thread TLS blocks
+
+Closes the main A2 gap found by the launch-blocker audit (single linker image, shared bionic family, DT_NEEDED logging and RELR were already in place; module TLS was not modeled at all, so any lib with `__thread`/STT_TLS or TLSDESC/TPOFF relocations failed closed with "unsupported AArch64 relocation").
+
+What changed (one coherent batch):
+
+- **elf-inspector**: `ElfProgramInfo.tls_segment: Option<TlsSegment>` — PT_TLS (type 7) is now parsed with template bounds (file_offset/vaddr/file_size/memory_size/alignment); non-power-of-two alignment and filesz>memsz are rejected as InvalidSegment; a memsz==0 PT_TLS is not a template.
+- **native-loader**: `NativeImagePlan.tls_template: Option<TlsTemplate>` — the template's in-image location, validated to lie fully inside the mapped image (out-of-image or tail-crossing PT_TLS fails with SegmentOutsideImage); minimum alignment forced to 16.
+- **bionic.rs**:
+  - `LoadedNativeModule` gains `tls_template` and `tls_symbols` (STT_TLS name -> st_value). TLS symbols are excluded from `exported_symbols` (they are template offsets, never guest addresses).
+  - `NativeLinker` gains `tlsdesc_resolvers`, `tls_layout` (module -> (id, block offset, block size)) and `tls_total_size`. `apply_relocations` computes the process-wide static layout once (load order, per-template alignment, 16-byte block granularity).
+  - Every module with a PT_TLS template gets a real guest TLSDESC resolver thunk appended next to the ABI thunk page: `ldr x0,[x0,#8]; ret` (bionic `__tlsdesc_static` semantics; verified bytes in tests).
+  - All four AArch64 TLS relocations are resolved: TLS_DTPMOD(1028)=TLS module id, TLS_DTPREL(1029)=st_value+addend, TLS_TPOFF(1030)=block_offset+st_value+addend-tls_total, TLSDESC(1031)=(resolver thunk, TPOFF value) 16-byte descriptor. Cross-module TLS imports resolve through the defining module's tls_symbols; anything unresolved fails closed with an exact diagnostic and the module image stays unpatched (transactional).
+- **native_execution.rs**: `NativeGuestProcess` gains a main-thread static-TLS region — heap-allocated [module TLS blocks][TCB 4 KiB], template bytes copied once; `tls_tp` = region base + tls_total. `pthread_create`/`create_guest_thread` allocate the same layout per thread and copy the combined template, so relocation-baked TP-relative offsets are valid on every thread. `guest_thread_tls(id)` diagnostic accessor.
+- **native_process_linker.rs**: assembles the combined template from each module's mapped image and initializes the process TLS after `from_modules`.
+- **launcher.rs**: the main-thread CPU (`native_cpu.tpidr_el0`) is set to `process.tls_tp` when the shared native process is built, so exports, constructors and JNI_OnLoad all see a real TP.
+
+Tests added (15, all real-input assertions; workspace 701 passed / 0 failed / 6 ignored, x86-64 Linux):
+- elf-inspector (5): PT_TLS parsed with exact bounds; absent/empty PT_TLS ignored; filesz>memsz and non-pow2 alignment rejected.
+- native-loader (3): template planned inside the image; out-of-image and tail-crossing templates rejected.
+- bionic.rs `bionic_tls_tests` (6): TPOFF/DTPMOD/DTPREL/TLSDESC values and resolver bytes for one module; two modules get separate blocks/ids and correct offsets; unresolved TLS import and no-template referencing fail closed transactionally; a complete hand-built ELF64 AArch64 library (PT_TLS + STT_TLS + DT_HASH + RELA + MRS TPIDR_EL0 access code) loads through the full path and relocates correctly; end-to-end shared-process execution: `get_counter`/`set_counter` run as real guest code through MRS TPIDR_EL0 + baked GOT offsets on the main thread, and a guest thread gets its own block with a fresh template copy.
+- native_execution.rs (1): pthread_create gives each thread its own [TLS][TCB] block, TP = base+total, fresh template copy, distinct blocks per thread.
+
+Also fixed two real bugs found while writing the tests: the test ELF's `set_counter` originally clobbered the AAPCS argument register (x0) with the GOT value — rewritten to keep x0 untouched; one ADD encoding (0x8B030061 vs 0x8B030021) was mis-encoded and would have faulted — both now verified by execution.
+
+Not device-verified: TLS semantics are proven by unit tests with real ELF bytes and real guest execution, but no on-device app run has exercised it yet (HCR/Dr. Driving/BB2 constructors may or may not need TLS — the enriched A1 fault records from Update 28 will now name TLS relocations explicitly if they were the blocker). Symbol versioning (DT_VERSYM/DT_VERDEF) is deliberately not modeled: bionic itself does not version app-library symbols; if a real device log shows a versioned-symbol failure, that will be implemented from the log. JIT-less execution only; no Swift/Xcode/CI build was run (Linux host). `cargo check -p stride-dex-runtime --target aarch64-apple-ios`: 0 errors.

@@ -5,7 +5,10 @@
 #[derive(Debug,Clone,Copy,PartialEq,Eq)] pub enum ElfByteOrder{Little,Big}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)] pub struct ElfIdentity{pub class:ElfClass,pub architecture:ElfArchitecture}
 #[derive(Debug,Clone,PartialEq,Eq)] pub struct LoadSegment{pub file_offset:u64,pub virtual_address:u64,pub file_size:u64,pub memory_size:u64,pub flags:u32,pub alignment:u64}
-#[derive(Debug,Clone,PartialEq,Eq)] pub struct ElfProgramInfo{pub identity:ElfIdentity,pub byte_order:ElfByteOrder,pub entry:u64,pub segments:Vec<LoadSegment>,pub dynamic_segment:Option<(u64,u64)>}
+#[derive(Debug,Clone,PartialEq,Eq)] pub struct ElfProgramInfo{pub identity:ElfIdentity,pub byte_order:ElfByteOrder,pub entry:u64,pub segments:Vec<LoadSegment>,pub dynamic_segment:Option<(u64,u64)>,pub tls_segment:Option<TlsSegment>}
+/// PT_TLS template: the initial bytes of the module's thread-local storage and its size.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct TlsSegment{pub file_offset:u64,pub virtual_address:u64,pub file_size:u64,pub memory_size:u64,pub alignment:u64}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)] pub enum ElfError{Truncated,InvalidMagic,UnsupportedClass(u8),UnsupportedByteOrder(u8),UnsupportedVersion(u8),InvalidHeader,ProgramHeadersOutOfBounds,InvalidSegment}
 fn u16v(b:&[u8],o:usize,e:ElfByteOrder)->Result<u16,ElfError>{let s=b.get(o..o.checked_add(2).ok_or(ElfError::Truncated)?).ok_or(ElfError::Truncated)?;Ok(match e{ElfByteOrder::Little=>u16::from_le_bytes([s[0],s[1]]),ElfByteOrder::Big=>u16::from_be_bytes([s[0],s[1]])})}
 fn u32v(b:&[u8],o:usize,e:ElfByteOrder)->Result<u32,ElfError>{let s=b.get(o..o.checked_add(4).ok_or(ElfError::Truncated)?).ok_or(ElfError::Truncated)?;Ok(match e{ElfByteOrder::Little=>u32::from_le_bytes(s.try_into().unwrap()),ElfByteOrder::Big=>u32::from_be_bytes(s.try_into().unwrap())})}
@@ -27,7 +30,7 @@ pub fn inspect_elf(bytes:&[u8])->Result<ElfProgramInfo,ElfError>{
  let start=usize::try_from(phoff).map_err(|_|ElfError::ProgramHeadersOutOfBounds)?;
  let total=(phentsize as usize).checked_mul(phnum as usize).ok_or(ElfError::ProgramHeadersOutOfBounds)?;
  let end=start.checked_add(total).filter(|e|*e<=bytes.len()).ok_or(ElfError::ProgramHeadersOutOfBounds)?;
- let mut segments=Vec::new();let mut dynamic=None;
+ let mut segments=Vec::new();let mut dynamic=None;let mut tls=None;
  for i in 0..phnum as usize{
   let p=start+i*phentsize as usize;
   let (kind,flags,off,va,filesz,memsz,align)=match class{
@@ -40,9 +43,15 @@ pub fn inspect_elf(bytes:&[u8])->Result<ElfProgramInfo,ElfError>{
    segments.push(LoadSegment{file_offset:off,virtual_address:va,file_size:filesz,memory_size:memsz,flags,alignment:align});
   }
   if kind==2{if dynamic.is_some(){return Err(ElfError::InvalidSegment);}dynamic=Some((off,filesz));}
+  if kind==7{
+   if memsz>0{
+    if align>1&&!align.is_power_of_two(){return Err(ElfError::InvalidSegment);}
+    tls=Some(TlsSegment{file_offset:off,virtual_address:va,file_size:filesz,memory_size:memsz,alignment:align});
+   }
+  }
  }
  let _=end;
- Ok(ElfProgramInfo{identity:ElfIdentity{class,architecture},byte_order:order,entry,segments,dynamic_segment:dynamic})
+ Ok(ElfProgramInfo{identity:ElfIdentity{class,architecture},byte_order:order,entry,segments,dynamic_segment:dynamic,tls_segment:tls})
 }
 
 
@@ -200,5 +209,88 @@ pub fn inspect_elf_dynamic(bytes:&[u8],info:&ElfProgramInfo)->Result<ElfDynamicI
 #[cfg(test)]
 mod dynamic_tests {
  use super::*;
- #[test] fn rejects_missing_dynamic_segment(){let i=ElfProgramInfo{identity:ElfIdentity{class:ElfClass::Elf64,architecture:ElfArchitecture::Aarch64},byte_order:ElfByteOrder::Little,entry:0,segments:vec![],dynamic_segment:None};assert_eq!(inspect_elf_dynamic(&[],&i),Err(DynamicError::MissingDynamicSegment));}
+ #[test] fn rejects_missing_dynamic_segment(){let i=ElfProgramInfo{identity:ElfIdentity{class:ElfClass::Elf64,architecture:ElfArchitecture::Aarch64},byte_order:ElfByteOrder::Little,entry:0,segments:vec![],dynamic_segment:None,tls_segment:None};assert_eq!(inspect_elf_dynamic(&[],&i),Err(DynamicError::MissingDynamicSegment));}
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    /// Minimal ELF64 LE AArch64 file with PT_LOAD, PT_DYNAMIC, PT_TLS headers.
+    fn elf_with_pt_tls() -> Vec<u8> {
+        let mut elf = vec![0u8; 0x400];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; elf[5] = 1; elf[6] = 1;
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&3u16.to_le_bytes());
+        // PT_LOAD
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&5u32.to_le_bytes());
+        elf[72..80].copy_from_slice(&0x100u64.to_le_bytes());
+        elf[80..88].copy_from_slice(&0x100u64.to_le_bytes());
+        elf[96..104].copy_from_slice(&0x100u64.to_le_bytes());
+        elf[104..112].copy_from_slice(&0x100u64.to_le_bytes());
+        elf[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+        // PT_DYNAMIC
+        elf[120..124].copy_from_slice(&2u32.to_le_bytes());
+        elf[128..136].copy_from_slice(&0x200u64.to_le_bytes());
+        elf[144..152].copy_from_slice(&0x10u64.to_le_bytes());
+        elf[160..168].copy_from_slice(&8u64.to_le_bytes());
+        // PT_TLS: tdata 16 bytes + tbss 16, align 16
+        elf[176..180].copy_from_slice(&7u32.to_le_bytes());
+        elf[184..192].copy_from_slice(&0x300u64.to_le_bytes());
+        elf[192..200].copy_from_slice(&0x300u64.to_le_bytes());
+        elf[208..216].copy_from_slice(&0x10u64.to_le_bytes());
+        elf[216..224].copy_from_slice(&0x20u64.to_le_bytes());
+        elf[224..232].copy_from_slice(&0x10u64.to_le_bytes());
+        elf
+    }
+
+    #[test]
+    fn parses_pt_tls_segment_with_template_bounds() {
+        let elf = elf_with_pt_tls();
+        let info = inspect_elf(&elf).unwrap();
+        assert_eq!(info.segments.len(), 1, "PT_LOAD only; PT_TLS is not a load segment");
+        let tls = info.tls_segment.expect("PT_TLS recorded");
+        assert_eq!(tls.file_offset, 0x300);
+        assert_eq!(tls.virtual_address, 0x300);
+        assert_eq!(tls.file_size, 0x10);
+        assert_eq!(tls.memory_size, 0x20);
+        assert_eq!(tls.alignment, 0x10);
+    }
+
+    #[test]
+    fn no_tls_segment_when_phnum_has_no_pt_tls() {
+        let mut elf = elf_with_pt_tls();
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // drop the PT_TLS phdr
+        let info = inspect_elf(&elf).unwrap();
+        assert!(info.tls_segment.is_none());
+    }
+
+    #[test]
+    fn pt_tls_with_zero_sizes_is_not_a_template() {
+        let mut elf = elf_with_pt_tls();
+        elf[208..216].copy_from_slice(&0u64.to_le_bytes()); // p_filesz = 0
+        elf[216..224].copy_from_slice(&0u64.to_le_bytes()); // p_memsz = 0
+        let info = inspect_elf(&elf).unwrap();
+        assert!(info.tls_segment.is_none(), "empty PT_TLS carries no template");
+    }
+
+    #[test]
+    fn pt_tls_with_file_size_over_memory_size_is_rejected() {
+        let mut elf = elf_with_pt_tls();
+        elf[216..224].copy_from_slice(&8u64.to_le_bytes()); // p_memsz < p_filesz
+        assert_eq!(inspect_elf(&elf), Err(ElfError::InvalidSegment));
+    }
+
+    #[test]
+    fn pt_tls_with_non_power_of_two_alignment_is_rejected() {
+        let mut elf = elf_with_pt_tls();
+        elf[224..232].copy_from_slice(&48u64.to_le_bytes()); // align 48
+        assert_eq!(inspect_elf(&elf), Err(ElfError::InvalidSegment));
+    }
 }

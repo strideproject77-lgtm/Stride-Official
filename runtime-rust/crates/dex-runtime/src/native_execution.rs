@@ -264,6 +264,16 @@ pub struct NativeGuestProcess {
     guest_threads: HashMap<u64, NativeGuestThread>,
     next_guest_thread_id: u64,
     pub bionic: BionicEnvironment,
+    /// Static TLS: combined module-TLS bytes per thread plus the thread pointer.
+    /// Every thread allocates [module TLS blocks][TCB]; TP sits at base+total so
+    /// all relocation-baked TP-relative offsets work identically on every thread.
+    pub tls_region_base: u64,
+    pub tls_total_size: u64,
+    /// Main-thread TP. 0 when no loaded module has a PT_TLS template.
+    pub tls_tp: u64,
+    /// Combined module-TLS template image (tls_total_size bytes) copied into
+    /// each new thread's TLS block.
+    tls_template_image: Vec<u8>,
 }
 
 
@@ -278,6 +288,8 @@ fn dispatch_process_pthread(
     threads: &mut HashMap<u64, NativeGuestThread>,
     next_thread_id: &mut u64,
     executable_ranges: &[(u64, u64)],
+    tls_total_size: u64,
+    tls_template_image: &[u8],
 ) -> Result<bool, Arm64Error> {
     let create_id = bionic.abi_call_id("pthread_create");
     let join_id = bionic.abi_call_id("pthread_join");
@@ -298,7 +310,12 @@ fn dispatch_process_pthread(
             return Ok(true);
         };
         let stack_size = GUEST_NATIVE_STACK_SIZE;
-        let tls_size = 4096usize;
+        // Per-thread static TLS: [module TLS blocks][TCB]. The same TP-relative
+        // offsets baked into the GOT at load time work because TP always sits
+        // tls_total_size bytes above the block region.
+        let tls_size = 4096usize.checked_add(usize::try_from(tls_total_size)
+            .map_err(|_| Arm64Error::MemoryLimit)?)
+            .ok_or(Arm64Error::MemoryLimit)?;
         let stack_base = match memory.heap_allocate(stack_size) {
             Ok(address) => address,
             Err(_) => { cpu.x[0] = 11; return Ok(true); }
@@ -323,12 +340,15 @@ fn dispatch_process_pthread(
             cpu.x[0] = 11;
             return Ok(true);
         };
+        if !tls_template_image.is_empty() {
+            memory.write_bytes(tls_base, tls_template_image)?;
+        }
         let mut thread_cpu = Arm64Cpu::default();
         thread_cpu.pc = entry;
         thread_cpu.sp = stack_top;
         thread_cpu.x[0] = argument;
         thread_cpu.x[30] = 0;
-        thread_cpu.tpidr_el0 = tls_base;
+        thread_cpu.tpidr_el0 = tls_base + tls_total_size;
         threads.insert(id, NativeGuestThread {
             id, cpu: thread_cpu, stack_base, stack_top, tls_base,
             state: NativeGuestThreadState::Runnable,
@@ -510,7 +530,42 @@ impl NativeGuestProcess {
             module_initializers, initialized_modules: HashSet::new(),
             jni_onload_executed: HashSet::new(), registered_natives: HashMap::new(),
             guest_threads: HashMap::new(), next_guest_thread_id: 1, bionic,
+            tls_region_base: 0, tls_total_size: 0, tls_tp: 0, tls_template_image: Vec::new(),
         })
+    }
+
+    /// Allocate the process-wide static-TLS region and build the combined
+    /// module template image. Called after from_modules, once the linker has
+    /// computed the layout. tls_total == 0 (no module has PT_TLS) is a no-op.
+    pub fn initialize_tls(
+        &mut self,
+        template_entries: &[(u64, u64, Vec<u8>)],
+        tls_total: u64,
+    ) -> Result<(), NativeExecutionError> {
+        if tls_total == 0 { return Ok(()); }
+        let total = usize::try_from(tls_total)
+            .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
+        let region_size = total.checked_add(4096)
+            .ok_or(NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
+        let base = self.memory.heap_allocate(region_size)
+            .map_err(NativeExecutionError::GuestMemory)?;
+        let mut image = vec![0u8; total];
+        for (block_offset, _memory_size, bytes) in template_entries {
+            let start = usize::try_from(*block_offset)
+                .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
+            let end = start.checked_add(bytes.len())
+                .filter(|end| *end <= image.len())
+                .ok_or(NativeExecutionError::GuestMemory(Arm64Error::MemoryOutOfBounds))?;
+            image[start..end].copy_from_slice(bytes);
+        }
+        self.memory.write_bytes(base, &image)
+            .map_err(NativeExecutionError::GuestMemory)?;
+        self.tls_region_base = base;
+        self.tls_total_size = tls_total;
+        self.tls_tp = base.checked_add(tls_total)
+            .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+        self.tls_template_image = image;
+        Ok(())
     }
 
     /// Create a cooperative guest thread with its own bounded stack and TLS block.
@@ -551,12 +606,17 @@ impl NativeGuestProcess {
                 return Err(NativeExecutionError::EntryAddressOverflow);
             }
         };
+        if !self.tls_template_image.is_empty() {
+            self.memory.write_bytes(tls_base, &self.tls_template_image)
+                .map_err(NativeExecutionError::GuestMemory)?;
+        }
         let mut cpu = Arm64Cpu::default();
         cpu.pc = entry;
         cpu.sp = stack_top;
         cpu.x[0] = argument;
         cpu.x[30] = 0;
-        cpu.tpidr_el0 = tls_base;
+        cpu.tpidr_el0 = tls_base.checked_add(self.tls_total_size)
+            .ok_or(NativeExecutionError::EntryAddressOverflow)?;
         self.guest_threads.insert(id, NativeGuestThread {
             id, cpu, stack_base, stack_top, tls_base, state: NativeGuestThreadState::Runnable,
         });
@@ -580,6 +640,8 @@ impl NativeGuestProcess {
         let start_pc = thread.cpu.pc;
         let bionic = self.bionic.clone();
         let executable_ranges = self.executable_ranges.clone();
+        let tls_total_size = self.tls_total_size;
+        let tls_template_image = self.tls_template_image.clone();
         let threads = &mut self.guest_threads;
         let next_thread_id = &mut self.next_guest_thread_id;
         let result = run_aarch64_with_trap_handler(
@@ -591,6 +653,7 @@ impl NativeGuestProcess {
                 if dispatch_process_pthread(
                     call_id, &bionic, guest_cpu, guest_memory,
                     threads, next_thread_id, &executable_ranges,
+                    tls_total_size, &tls_template_image,
                 ).map_err(|error| {
                     guest_memory.record_fault(format!("process ABI call {} failed: {:?}", call_id, error));
                     Arm64Error::ProcessAbiCallFailed { call_id }
@@ -670,6 +733,12 @@ impl NativeGuestProcess {
 
     pub fn guest_thread_state(&self, thread_id: u64) -> Option<&NativeGuestThreadState> {
         self.guest_threads.get(&thread_id).map(|thread| &thread.state)
+    }
+
+    /// Diagnostic read-only view of a guest thread's TLS placement:
+    /// (tpidr_el0, allocated block base). Used by TLS tests and session logging.
+    pub fn guest_thread_tls(&self, thread_id: u64) -> Option<(u64, u64)> {
+        self.guest_threads.get(&thread_id).map(|thread| (thread.cpu.tpidr_el0, thread.tls_base))
     }
 
     /// Execute DT_INIT and DT_INIT_ARRAY exactly once in the shared process
@@ -852,6 +921,8 @@ impl NativeGuestProcess {
         NativeGuestImage::prepare_aapcs64_arguments(cpu, arguments)?;
         let bionic = self.bionic.clone();
         let executable_ranges = self.executable_ranges.clone();
+        let tls_total_size = self.tls_total_size;
+        let tls_template_image = self.tls_template_image.clone();
         let threads = &mut self.guest_threads;
         let next_thread_id = &mut self.next_guest_thread_id;
         run_aarch64_with_trap_handler(
@@ -860,6 +931,7 @@ impl NativeGuestProcess {
                 if dispatch_process_pthread(
                     call_id, &bionic, guest_cpu, guest_memory,
                     threads, next_thread_id, &executable_ranges,
+                    tls_total_size, &tls_template_image,
                 ).map_err(|error| {
                     guest_memory.record_fault(format!("process ABI call {} failed: {:?}", call_id, error));
                     Arm64Error::ProcessAbiCallFailed { call_id }
@@ -1403,7 +1475,9 @@ mod tests {
                     memory_size: code.len() as u64, protection: rx,
                 }],
                 architecture: ElfArchitecture::Aarch64,
-            },
+            
+            tls_template: None
+},
             mapped_image: code,
             relocations: Vec::new(),
             dynamic_symbols: Vec::new(),
@@ -1413,6 +1487,8 @@ mod tests {
             dynamic_tags: Vec::new(),
             has_jni_onload: false,
             jni_onload_address: None,
+            tls_template: None,
+            tls_symbols: HashMap::new(),
         };
         let mut process = NativeGuestProcess::from_modules(&[&module], BionicEnvironment::new())
             .expect("shared process address space");
@@ -1450,7 +1526,9 @@ mod tests {
                         SegmentCopy { file_offset: 0x1000, image_offset: 0x1000, file_size: 0x1000, memory_size: 0x1000, protection: rw },
                     ],
                     architecture: ElfArchitecture::Aarch64,
-                },
+                
+                tls_template: None
+},
                 mapped_image: vec![0; 0x2000],
                 relocations: Vec::new(),
                 dynamic_symbols: Vec::new(),
@@ -1460,6 +1538,8 @@ mod tests {
                 dynamic_tags: Vec::new(),
                 has_jni_onload: false,
                 jni_onload_address: None,
+                tls_template: None,
+                tls_symbols: HashMap::new(),
             }
         }
 
@@ -1493,7 +1573,9 @@ mod tests {
                     memory_size: 0x1000, protection: rx,
                 }],
                 architecture: ElfArchitecture::Aarch64,
-            },
+            
+            tls_template: None
+},
             mapped_image: vec![0; 0x1000],
             relocations: Vec::new(),
             dynamic_symbols: Vec::new(),
@@ -1503,6 +1585,8 @@ mod tests {
             dynamic_tags: Vec::new(),
             has_jni_onload: false,
             jni_onload_address: None,
+            tls_template: None,
+            tls_symbols: HashMap::new(),
         };
         let first = module("libfirst.so");
         let second = module("libsecond.so");
@@ -1539,7 +1623,9 @@ mod tests {
                     },
                 ],
                 architecture: ElfArchitecture::Aarch64,
-            },
+            
+            tls_template: None
+},
             mapped_image: vec![0; 0x4000],
             relocations: Vec::new(),
             dynamic_symbols: Vec::new(),
@@ -1549,6 +1635,8 @@ mod tests {
             dynamic_tags: Vec::new(),
             has_jni_onload: false,
             jni_onload_address: None,
+            tls_template: None,
+            tls_symbols: HashMap::new(),
         };
 
         let mut image = NativeGuestImage::from_linked_module(&module).unwrap();
@@ -1576,7 +1664,9 @@ mod tests {
                     memory_size: 0x1000, protection: rw,
                 }],
                 architecture: ElfArchitecture::Aarch64,
-            },
+            
+            tls_template: None
+},
             mapped_image: {
                 let mut image = vec![0; 0x2000];
                 image[0x1000..0x2000].fill(0xA5);
@@ -1585,7 +1675,8 @@ mod tests {
             relocations: Vec::new(), dynamic_symbols: Vec::new(), load_bias: first_base,
             exported_symbols: HashMap::new(), needed_libraries: Vec::new(),
             dynamic_tags: Vec::new(), has_jni_onload: false, jni_onload_address: None,
-        };
+            tls_template: None, tls_symbols: HashMap::new(),
+};
         let second = LoadedNativeModule {
             name: "libsecond.so".into(), architecture: ElfArchitecture::Aarch64,
             plan: NativeImagePlan {
@@ -1596,12 +1687,15 @@ mod tests {
                     memory_size: 0x800, protection: rw,
                 }],
                 architecture: ElfArchitecture::Aarch64,
-            },
+            
+            tls_template: None
+},
             mapped_image: vec![0; 0x1000],
             relocations: Vec::new(), dynamic_symbols: Vec::new(), load_bias: second_base,
             exported_symbols: HashMap::new(), needed_libraries: Vec::new(),
             dynamic_tags: Vec::new(), has_jni_onload: false, jni_onload_address: None,
-        };
+            tls_template: None, tls_symbols: HashMap::new(),
+};
 
         let process = NativeGuestProcess::from_modules(
             &[&first, &second], BionicEnvironment::new(),
@@ -1656,7 +1750,9 @@ mod tests {
                 pages: Vec::new(),
                 segment_copies: Vec::new(),
                 architecture: stride_elf_inspector::ElfArchitecture::Aarch64,
-            },
+            
+            tls_template: None
+},
             entry_point: 0, report: NativeImageReport {
                 soname: None, needed_libraries: Vec::new(), image_base: DEFAULT_GUEST_LOAD_BIAS,
                 image_size: 4096, entry_point: 0, mapped_pages: 0, relocated_symbols: 0,
@@ -1718,7 +1814,9 @@ mod tests {
                 pages: Vec::new(),
                 segment_copies: Vec::new(),
                 architecture: stride_elf_inspector::ElfArchitecture::Aarch64,
-            },
+            
+            tls_template: None
+},
             entry_point: 0,
             report: NativeImageReport {
                 soname: Some("libtest.so".into()),
@@ -1763,7 +1861,9 @@ mod tests {
                 pages: Vec::new(),
                 segment_copies: Vec::new(),
                 architecture: stride_elf_inspector::ElfArchitecture::Aarch64,
-            },
+            
+            tls_template: None
+},
             entry_point: 0,
             report: NativeImageReport {
                 soname: Some("libtest.so".into()),
@@ -1802,7 +1902,9 @@ mod tests {
                 pages: Vec::new(),
                 segment_copies: Vec::new(),
                 architecture: stride_elf_inspector::ElfArchitecture::Aarch64,
-            },
+            
+            tls_template: None
+},
             entry_point: DEFAULT_GUEST_LOAD_BIAS + 0x1000,
             report: NativeImageReport {
                 soname: Some("libtest.so".into()),
@@ -1863,7 +1965,7 @@ mod process_pthread_bridge_tests {
 
         assert!(dispatch_process_pthread(
             create, &bionic, &mut cpu, &mut memory, &mut threads,
-            &mut next_id, &[(0x1000, 0x5000)],
+            &mut next_id, &[(0x1000, 0x5000)], 0, &[],
         ).unwrap());
         assert_eq!(cpu.x[0], 0);
         let id = memory.read_u64(0x1100).unwrap();
@@ -1898,9 +2000,61 @@ mod process_pthread_bridge_tests {
 
         assert!(dispatch_process_pthread(
             join, &bionic, &mut cpu, &mut memory, &mut threads,
-            &mut next_id, &[],
+            &mut next_id, &[], 0, &[],
         ).unwrap());
         assert_eq!(cpu.x[0], 16); // EBUSY; no fake blocking success
         assert_eq!(threads.get(&7).unwrap().state, NativeGuestThreadState::Runnable);
+    }
+
+    #[test]
+    fn pthread_create_gives_each_thread_a_static_tls_block_and_fresh_tp() {
+        let bionic = BionicEnvironment::new();
+        let mut memory = GuestMemory::new(0x1000, 0x8000).unwrap();
+        // Two 1 MiB guest stacks + TLS blocks must both fit.
+        memory.configure_heap(8 * 1024 * 1024).unwrap();
+        let mut threads = HashMap::new();
+        let mut next_id = 1;
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[0] = 0x1100;
+        cpu.x[1] = 0;
+        cpu.x[2] = 0x1200;
+        cpu.x[3] = 0;
+        let create = bionic.abi_call_id("pthread_create").unwrap();
+
+        // Combined module-TLS template: 32 bytes, counter value 0x11223344 at offset 4.
+        let mut template = [0u8; 32];
+        template[4..8].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+
+        assert!(dispatch_process_pthread(
+            create, &bionic, &mut cpu, &mut memory, &mut threads,
+            &mut next_id, &[(0x1000, 0x5000)], 32, &template,
+        ).unwrap());
+        assert_eq!(cpu.x[0], 0, "pthread_create succeeds");
+        let id = memory.read_u64(0x1100).unwrap();
+        let (thread_tp, thread_tls_base) = {
+            let thread = threads.get(&id).unwrap();
+            (thread.cpu.tpidr_el0, thread.tls_base)
+        };
+        assert_eq!(thread_tp, thread_tls_base + 32, "TP sits above the module-TLS block");
+        // The GOT bakes "counter at TP-28"; the thread's own copy must carry the template value.
+        assert_eq!(memory.read_u32(thread_tp.wrapping_add((4 - 32) as u64)).unwrap(), 0x1122_3344);
+        // Two threads must not share one block: a second create gets a different TP region.
+        let mut cpu2 = Arm64Cpu::default();
+        cpu2.x[0] = 0x1108;
+        cpu2.x[1] = 0;
+        cpu2.x[2] = 0x1200;
+        cpu2.x[3] = 0;
+        assert!(dispatch_process_pthread(
+            create, &bionic, &mut cpu2, &mut memory, &mut threads,
+            &mut next_id, &[(0x1000, 0x5000)], 32, &template,
+        ).unwrap());
+        let id2 = memory.read_u64(0x1108).unwrap();
+        let (thread2_tp, thread2_tls_base) = {
+            let thread2 = threads.get(&id2).unwrap();
+            (thread2.cpu.tpidr_el0, thread2.tls_base)
+        };
+        assert_ne!(thread2_tls_base, thread_tls_base, "each thread owns a distinct TLS block");
+        assert_eq!(memory.read_u32(thread2_tp.wrapping_add((4 - 32) as u64)).unwrap(), 0x1122_3344,
+            "second thread also gets a fresh template copy");
     }
 }

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use stride_elf_inspector::{inspect_elf, inspect_elf_dynamic, DynamicSymbol, ElfArchitecture, ElfClass, ElfByteOrder};
-use stride_native_loader::{materialize_native_image, plan_native_image, NativeImagePlan, PageProtection, PlannedPage, SegmentCopy, IOS_PAGE_SIZE, MAX_NATIVE_IMAGE_BYTES};
+use stride_native_loader::{materialize_native_image, plan_native_image, NativeImagePlan, PageProtection, PlannedPage, SegmentCopy, TlsTemplate, IOS_PAGE_SIZE, MAX_NATIVE_IMAGE_BYTES};
 use stride_elf_inspector::{Relocation, RelocationKind};
 use crate::types::Value;
 use crate::jni::JniEnv;
@@ -1633,6 +1633,10 @@ pub struct LoadedNativeModule {
     pub dynamic_tags: Vec<(i64, u64)>,
     pub has_jni_onload: bool,
     pub jni_onload_address: Option<u64>,
+    /// PT_TLS template location inside `mapped_image` (None when the module has no TLS section).
+    pub tls_template: Option<TlsTemplate>,
+    /// STT_TLS symbols defined by this module: name -> st_value (offset within the TLS template).
+    pub tls_symbols: HashMap<String, u64>,
 }
 
 const ELF_SHN_ABS: u16 = 0xfff1;
@@ -1659,6 +1663,14 @@ pub struct NativeLinker {
     bionic_thunks: HashMap<(String, String), u64>,
     /// Shared libc data symbols (`__sF`, `_ctype_`...), allocated once in the first loaded image.
     data_symbols: HashMap<String, u64>,
+    /// Per-module guest address of the 2-instruction TLSDESC resolver thunk
+    /// (`ldr x0,[x0,#8]; ret`, bionic's `__tlsdesc_static` semantics).
+    pub tlsdesc_resolvers: HashMap<String, u64>,
+    /// Process-wide static TLS layout: module -> (tls module id, block offset from
+    /// region start, block size). Computed once in apply_relocations.
+    pub tls_layout: HashMap<String, (u64, u64, u64)>,
+    /// Total bytes of all module TLS blocks (the negative-offset area below TP).
+    pub tls_total_size: u64,
     next_guest_base: u64,
 }
 
@@ -1688,6 +1700,9 @@ impl NativeLinker {
             loaded_order: Vec::new(),
             bionic_thunks: HashMap::new(),
             data_symbols: HashMap::new(),
+            tlsdesc_resolvers: HashMap::new(),
+            tls_layout: HashMap::new(),
+            tls_total_size: 0,
             next_guest_base: 0x0000_7000_0000_0000,
         }
     }
@@ -1717,17 +1732,26 @@ impl NativeLinker {
             .map_err(|e| format!("Native image planning failed for {}: {:?}", soname, e))?;
         let mut mapped_image = materialize_native_image(elf_bytes, &plan)
             .map_err(|e| format!("Native image materialization failed for {}: {:?}", soname, e))?;
+        let tls_template = plan.tls_template;
 
         // Each typed Bionic ABI symbol receives a real guest-side AArch64
         // entrypoint: SVC #runtime_id; RET. The thunk bytes occupy a dedicated
         // RX segment appended to the guest image, never host executable memory.
+        // Modules with a PT_TLS template also get a TLSDESC resolver thunk:
+        // `ldr x0,[x0,#8]; ret` - bionic's __tlsdesc_static equivalent, which
+        // returns the descriptor's value word. It is real guest code.
         let mut module_thunks: HashMap<String, u64> = HashMap::new();
         let mut abi_symbols: Vec<(String, u16)> = self.bionic.abi_call_names
             .iter().map(|(name, id)| (name.clone(), *id)).collect();
         abi_symbols.sort_by(|left, right| left.0.cmp(&right.0));
-        if !abi_symbols.is_empty() {
-            let thunk_bytes = abi_symbols.len().checked_mul(8)
+        let needs_tlsdesc_thunk = tls_template.is_some();
+        if !abi_symbols.is_empty() || needs_tlsdesc_thunk {
+            let mut thunk_bytes = abi_symbols.len().checked_mul(8)
                 .ok_or_else(|| format!("Bionic thunk table size overflow for {}", soname))?;
+            if needs_tlsdesc_thunk {
+                thunk_bytes = thunk_bytes.checked_add(8)
+                    .ok_or_else(|| format!("Bionic thunk table size overflow for {}", soname))?;
+            }
             let page_size = usize::try_from(IOS_PAGE_SIZE)
                 .map_err(|_| format!("Invalid guest page size while loading {}", soname))?;
             let thunk_region_size = thunk_bytes.checked_add(page_size - 1)
@@ -1755,6 +1779,15 @@ impl NativeLinker {
                 let address = thunk_guest_base.checked_add((index * 8) as u64)
                     .ok_or_else(|| format!("Bionic thunk address overflow for {}", soname))?;
                 module_thunks.insert(symbol_name.clone(), address);
+            }
+            if needs_tlsdesc_thunk {
+                let offset = old_image_size + abi_symbols.len() * 8;
+                // ldr x0, [x0, #8]; ret - the TLSDESC "return descriptor value" resolver.
+                mapped_image[offset..offset + 4].copy_from_slice(&0xF940_0800u32.to_le_bytes());
+                mapped_image[offset + 4..offset + 8].copy_from_slice(&0xD65F_03C0u32.to_le_bytes());
+                let address = thunk_guest_base.checked_add((abi_symbols.len() * 8) as u64)
+                    .ok_or_else(|| format!("TLSDESC thunk address overflow for {}", soname))?;
+                self.tlsdesc_resolvers.insert(soname.to_string(), address);
             }
 
             plan.segment_copies.push(SegmentCopy {
@@ -1845,7 +1878,8 @@ impl NativeLinker {
                         relocation.offset, soname
                     ))?;
                 let width = match (plan.architecture, relocation.relocation_type) {
-                    (ElfArchitecture::Aarch64, 1027 | 257 | 1025 | 1026 | 260) => Some(8u64),
+                    (ElfArchitecture::Aarch64, 1027 | 257 | 1025 | 1026 | 260 | 1028 | 1029 | 1030) => Some(8u64),
+                    (ElfArchitecture::Aarch64, 1031) => Some(16),
                     (ElfArchitecture::Aarch64, 258 | 261) => Some(4),
                     (ElfArchitecture::Aarch64, 259 | 262) => Some(2),
                     (ElfArchitecture::Arm, 23) => Some(4),
@@ -1885,9 +1919,17 @@ impl NativeLinker {
             relocations.push(PlannedNativeRelocation { relocation, image_offset });
         }
 
+        let mut tls_symbols: HashMap<String, u64> = HashMap::new();
+        for symbol in &dynamic_info.symbols {
+            // STT_TLS: st_value is an offset within the module's PT_TLS template,
+            // never a guest address. Keep them out of exported_symbols.
+            if symbol.symbol_type == 6 && symbol.section_index != 0 && !symbol.name.is_empty() {
+                tls_symbols.insert(symbol.name.clone(), symbol.value);
+            }
+        }
         for symbol in dynamic_info.symbols {
-            if !symbol.name.is_empty() && symbol.section_index != 0
-                && symbol.section_index != ELF_SHN_COMMON && symbol.binding != 0 {
+            if !symbol.name.is_empty() && symbol.section_index != 0 && symbol.section_index != ELF_SHN_COMMON
+                && symbol.binding != 0 && symbol.symbol_type != 6 {
                 let address = defined_symbol_address(load_bias, &symbol);
                 if symbol.name == "JNI_OnLoad" {
                     has_jni_onload = address.is_some();
@@ -1912,6 +1954,8 @@ impl NativeLinker {
             dynamic_tags,
             has_jni_onload,
             jni_onload_address,
+            tls_template,
+            tls_symbols,
         };
 
         if !new_data_symbols.is_empty() {
@@ -1945,6 +1989,7 @@ impl NativeLinker {
                 if let Some(address) = module.exported_symbols.get(symbol_name) {
                     return Some(*address);
                 }
+                let _ = module.tls_symbols.get(symbol_name); // TLS offsets are never plain addresses.
                 for dependency in module.needed_libraries.iter().rev() {
                     pending.push(dependency.clone());
                 }
@@ -1976,8 +2021,53 @@ impl NativeLinker {
         let mut issues = Vec::new();
         let order = self.loaded_order.clone();
 
-        for soname in order {
-            let Some(snapshot) = self.modules.get(&soname) else { continue };
+        // Compute the process-wide static TLS layout once: one block per module
+        // with a PT_TLS template, in load order, at each template's alignment.
+        // Every thread's TP sits tls_total_size bytes above its block region, so
+        // all modules' variables share one set of TP-relative offsets.
+        if self.tls_layout.is_empty() && self.modules.values().any(|module| module.tls_template.is_some()) {
+            let mut cursor: u64 = 0;
+            let mut next_tls_id: u64 = 1;
+            for name in &order {
+                let Some(module) = self.modules.get(name) else { continue };
+                let Some(template) = module.tls_template else { continue };
+                let alignment = template.alignment.max(1);
+                let aligned_start = match cursor.checked_add(alignment - 1).map(|v| v & !(alignment - 1)) {
+                    Some(value) => value,
+                    None => {
+                        issues.push(format!("{}: TLS layout offset overflow while placing module TLS block", name));
+                        continue;
+                    }
+                };
+                let block_size = match template.memory_size.checked_add(15).map(|v| v & !15) {
+                    Some(value) => value,
+                    None => {
+                        issues.push(format!("{}: TLS block size overflow", name));
+                        continue;
+                    }
+                };
+                self.tls_layout.insert(name.clone(), (next_tls_id, aligned_start, block_size));
+                next_tls_id = match next_tls_id.checked_add(1) {
+                    Some(value) => value,
+                    None => {
+                        issues.push(format!("{}: TLS module ID space exhausted", name));
+                        continue;
+                    }
+                };
+                cursor = match aligned_start.checked_add(block_size) {
+                    Some(value) => value,
+                    None => {
+                        issues.push(format!("{}: TLS layout total size overflow", name));
+                        continue;
+                    }
+                };
+            }
+            self.tls_total_size = cursor;
+        }
+
+        for soname in &order {
+            let soname: &str = soname.as_str();
+            let Some(snapshot) = self.modules.get(soname) else { continue };
             let architecture = snapshot.architecture;
             let base = snapshot.load_bias;
             let relocations = snapshot.relocations.clone();
@@ -1996,6 +2086,106 @@ impl NativeLinker {
                     planned.relocation.symbol_index,
                     planned.relocation.addend
                 );
+                if architecture == ElfArchitecture::Aarch64 && matches!(kind, 1028 | 1029 | 1030 | 1031) {
+                    // AArch64 TLS relocations produce static-TLS offsets, not
+                    // guest addresses; they are resolved from the owning module's
+                    // PT_TLS placement and never fall back to zero.
+                    let tls_width = if kind == 1031 { 8usize + 8 } else { 8 };
+                    let Ok(start) = usize::try_from(offset) else {
+                        module_issues.push(format!("{}: TLS relocation offset conversion overflow ({})", soname, relocation_context));
+                        continue;
+                    };
+                    let image_len = self.modules.get(soname).map(|module| module.mapped_image.len()).unwrap_or(0);
+                    let Some(_write_end) = start.checked_add(tls_width).filter(|end| *end <= image_len) else {
+                        module_issues.push(format!("{}: TLS relocation target {:#x} is outside image ({})", soname, offset, relocation_context));
+                        continue;
+                    };
+                    let (defining_module, tls_symbol_value) = if planned.relocation.symbol_index == 0 {
+                        (soname.to_string(), 0u64)
+                    } else {
+                        let Some(symbol) = symbols.get(planned.relocation.symbol_index as usize) else {
+                            module_issues.push(format!(
+                                "{}: missing TLS relocation symbol index {} ({})",
+                                soname, planned.relocation.symbol_index, relocation_context
+                            ));
+                            continue;
+                        };
+                        if symbol.symbol_type != 6 {
+                            module_issues.push(format!(
+                                "{}: TLS relocation references non-TLS symbol {} ({})",
+                                soname, symbol.name, relocation_context
+                            ));
+                            continue;
+                        }
+                        if symbol.section_index != 0 {
+                            (soname.to_string(), symbol.value)
+                        } else {
+                            let mut defining: Option<(String, u64)> = None;
+                            for other in &order {
+                                if other.as_str() == soname { continue }
+                                if let Some(module) = self.modules.get(other) {
+                                    if let Some(value) = module.tls_symbols.get(&symbol.name) {
+                                        defining = Some((other.clone(), *value));
+                                        break;
+                                    }
+                                }
+                            }
+                            match defining {
+                                Some((module, value)) => (module, value),
+                                None => {
+                                    module_issues.push(format!(
+                                        "{}: TLS relocation symbol {} is not defined by any loaded module ({})",
+                                        soname, symbol.name, relocation_context
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    let Some(&(tls_id, block_offset, _block_size)) = self.tls_layout.get(&defining_module) else {
+                        module_issues.push(format!(
+                            "{}: TLS relocation references module {} which has no PT_TLS template ({})",
+                            soname, defining_module, relocation_context
+                        ));
+                        continue;
+                    };
+                    let tls_addend: i128 = match planned.relocation.addend {
+                        Some(explicit) => explicit as i128,
+                        None => {
+                            // AArch64 TLS relocs are RELA; a missing addend means zero.
+                            0
+                        }
+                    };
+                    let tp_offset = block_offset as i128 + tls_symbol_value as i128
+                        + tls_addend - self.tls_total_size as i128;
+                    let patch: Vec<u8> = if kind == 1031 {
+                        // The resolver thunk is module-independent; use this module's
+                        // first, or the first available one deterministically.
+                        let resolver = self.tlsdesc_resolvers.get(soname).copied()
+                            .or_else(|| order.iter().find_map(|name| self.tlsdesc_resolvers.get(name).copied()));
+                        let Some(resolver) = resolver else {
+                            module_issues.push(format!(
+                                "{}: TLSDESC relocation has no guest resolver thunk ({})",
+                                soname, relocation_context
+                            ));
+                            continue;
+                        };
+                        let mut bytes = Vec::with_capacity(16);
+                        bytes.extend_from_slice(&resolver.to_le_bytes());
+                        bytes.extend_from_slice(&(tp_offset as u64).to_le_bytes());
+                        bytes
+                    } else {
+                        let value: u64 = match kind {
+                            1028 => tls_id,
+                            1029 => (tls_symbol_value as i128 + tls_addend) as u64,
+                            _ => tp_offset as u64,
+                        };
+                        value.to_le_bytes().to_vec()
+                    };
+                    patches.push((start, patch));
+                    continue;
+                }
+
                 let (width, relative, pc_relative) = match architecture {
                     ElfArchitecture::Aarch64 => match kind {
                         1027 => (8usize, true, false), // R_AARCH64_RELATIVE
@@ -2032,7 +2222,7 @@ impl NativeLinker {
                     module_issues.push(format!("{}: relocation target range overflow", soname));
                     continue;
                 };
-                let Some(image_len) = self.modules.get(&soname).map(|module| module.mapped_image.len()) else {
+                let Some(image_len) = self.modules.get(soname).map(|module| module.mapped_image.len()) else {
                     module_issues.push(format!("{}: module disappeared during relocation", soname));
                     continue;
                 };
@@ -2044,7 +2234,7 @@ impl NativeLinker {
                 let addend = if let Some(explicit) = planned.relocation.addend {
                     explicit
                 } else {
-                    let image = &self.modules.get(&soname).unwrap().mapped_image;
+                    let image = &self.modules.get(soname).unwrap().mapped_image;
                     match width {
                         8 => i64::from_le_bytes(image[start..end].try_into().unwrap()),
                         4 => i32::from_le_bytes(image[start..end].try_into().unwrap()) as i64,
@@ -2152,7 +2342,7 @@ impl NativeLinker {
                 continue;
             }
 
-            if let Some(module) = self.modules.get_mut(&soname) {
+            if let Some(module) = self.modules.get_mut(soname) {
                 for (start, patch) in patches {
                     let end = start + patch.len();
                     module.mapped_image[start..end].copy_from_slice(&patch);
@@ -2619,7 +2809,9 @@ mod tests {
             pages: Vec::new(),
             segment_copies: Vec::new(),
             architecture: ElfArchitecture::Aarch64,
-        };
+        
+        tls_template: None
+};
 
         linker.modules.insert(
             "libnative-lib.so".to_string(),
@@ -2636,6 +2828,8 @@ mod tests {
                 dynamic_tags: Vec::new(),
                 has_jni_onload: true,
                 jni_onload_address: Some(0x1100),
+                tls_template: None,
+                tls_symbols: HashMap::new(),
             },
         );
         linker.loaded_order.push("libnative-lib.so".to_string());
@@ -2659,7 +2853,9 @@ mod tests {
                     pages: Vec::new(),
                     segment_copies: Vec::new(),
                     architecture: ElfArchitecture::Aarch64,
-                },
+                
+                tls_template: None
+},
                 mapped_image: vec![0; 16],
                 relocations: vec![PlannedNativeRelocation {
                     relocation: Relocation {
@@ -2678,6 +2874,8 @@ mod tests {
                 dynamic_tags: Vec::new(),
                 has_jni_onload: false,
                 jni_onload_address: None,
+                tls_template: None,
+                tls_symbols: HashMap::new(),
             },
         );
         linker.loaded_order.push("libfixture.so".to_string());
@@ -2725,7 +2923,7 @@ mod tests {
         linker.modules.insert("libmath-user.so".to_owned(), LoadedNativeModule {
             name: "libmath-user.so".to_owned(),
             architecture: ElfArchitecture::Aarch64,
-            plan: NativeImagePlan { load_bias, image_virtual_start: 0x1000, image_size: 8, pages: Vec::new(), segment_copies: Vec::new(), architecture: ElfArchitecture::Aarch64 },
+            plan: NativeImagePlan { load_bias, image_virtual_start: 0x1000, image_size: 8, pages: Vec::new(), segment_copies: Vec::new(), architecture: ElfArchitecture::Aarch64 , tls_template: None},
             mapped_image: vec![0; 8],
             relocations: vec![PlannedNativeRelocation {
                 relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1000, symbol_index: 1, relocation_type: 257, addend: Some(0) },
@@ -2737,7 +2935,8 @@ mod tests {
             ],
             load_bias, exported_symbols: HashMap::new(), needed_libraries: Vec::new(), dynamic_tags: Vec::new(),
             has_jni_onload: false, jni_onload_address: None,
-        });
+            tls_template: None, tls_symbols: HashMap::new(),
+});
         linker.loaded_order.push("libmath-user.so".to_owned());
 
         let issues = linker.apply_relocations();
@@ -2776,13 +2975,16 @@ mod tests {
                 SegmentCopy { file_offset: 0, image_offset: 32, file_size: 0, memory_size: 8, protection: PageProtection { readable: true, writable: false, executable: true } },
             ],
             architecture: ElfArchitecture::Aarch64,
-        };
+        
+        tls_template: None
+};
         linker.modules.insert(soname.to_owned(), LoadedNativeModule {
             name: soname.to_owned(), architecture: ElfArchitecture::Aarch64, plan, mapped_image: image,
             relocations: Vec::new(), dynamic_symbols: Vec::new(), load_bias,
             exported_symbols: HashMap::from([("guest_entry".to_owned(), load_bias)]),
             needed_libraries: Vec::new(), dynamic_tags: Vec::new(), has_jni_onload: false, jni_onload_address: None,
-        });
+            tls_template: None, tls_symbols: HashMap::new(),
+});
         linker.loaded_order.push(soname.to_owned());
         linker.bionic_thunks.insert((soname.to_owned(), "sin".to_owned()), thunk_address);
 
@@ -2983,7 +3185,7 @@ mod tests {
         let module = LoadedNativeModule {
             name: "libweak_fallback.so".to_string(),
             architecture: ElfArchitecture::Aarch64,
-            plan: NativeImagePlan { load_bias, image_virtual_start: 0x1000, image_size: 8, pages: Vec::new(), segment_copies: Vec::new(), architecture: ElfArchitecture::Aarch64 },
+            plan: NativeImagePlan { load_bias, image_virtual_start: 0x1000, image_size: 8, pages: Vec::new(), segment_copies: Vec::new(), architecture: ElfArchitecture::Aarch64 , tls_template: None},
             mapped_image: vec![0; 8],
             relocations: vec![PlannedNativeRelocation {
                 relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1000, symbol_index: 1, relocation_type: 257, addend: Some(0x55) },
@@ -2999,6 +3201,8 @@ mod tests {
             dynamic_tags: Vec::new(),
             has_jni_onload: false,
             jni_onload_address: None,
+            tls_template: None,
+            tls_symbols: HashMap::new(),
         };
         linker.modules.insert("libweak_fallback.so".to_string(), module);
         linker.loaded_order.push("libweak_fallback.so".to_string());
@@ -3022,7 +3226,9 @@ mod tests {
                 pages: Vec::new(),
                 segment_copies: Vec::new(),
                 architecture: ElfArchitecture::Aarch64,
-            },
+            
+            tls_template: None
+},
             mapped_image: vec![0; 8],
             relocations: vec![PlannedNativeRelocation {
                 relocation: Relocation {
@@ -3044,6 +3250,8 @@ mod tests {
             dynamic_tags: Vec::new(),
             has_jni_onload: false,
             jni_onload_address: None,
+            tls_template: None,
+            tls_symbols: HashMap::new(),
         };
         linker.modules.insert("libweak_bionic.so".to_string(), module);
         linker.loaded_order.push("libweak_bionic.so".to_string());
@@ -3086,7 +3294,9 @@ mod tests {
                 pages: Vec::new(),
                 segment_copies: Vec::new(),
                 architecture: ElfArchitecture::Aarch64,
-            },
+            
+            tls_template: None
+},
             mapped_image: vec![0; 8],
             relocations: vec![PlannedNativeRelocation {
                 relocation: Relocation {
@@ -3108,6 +3318,8 @@ mod tests {
             dynamic_tags: Vec::new(),
             has_jni_onload: false,
             jni_onload_address: None,
+            tls_template: None,
+            tls_symbols: HashMap::new(),
         };
         let provider = LoadedNativeModule {
             name: "libprovider.so".to_string(),
@@ -3119,7 +3331,9 @@ mod tests {
                 pages: Vec::new(),
                 segment_copies: Vec::new(),
                 architecture: ElfArchitecture::Aarch64,
-            },
+            
+            tls_template: None
+},
             mapped_image: vec![0; 8],
             relocations: Vec::new(),
             dynamic_symbols: Vec::new(),
@@ -3129,6 +3343,8 @@ mod tests {
             dynamic_tags: Vec::new(),
             has_jni_onload: false,
             jni_onload_address: None,
+            tls_template: None,
+            tls_symbols: HashMap::new(),
         };
 
         linker.modules.insert("libconsumer.so".to_string(), consumer);
@@ -3150,7 +3366,7 @@ mod tests {
         let module = LoadedNativeModule {
             name: "libabsolute.so".to_string(),
             architecture: ElfArchitecture::Aarch64,
-            plan: NativeImagePlan { load_bias, image_virtual_start: 0x1000, image_size: 8, pages: Vec::new(), segment_copies: Vec::new(), architecture: ElfArchitecture::Aarch64 },
+            plan: NativeImagePlan { load_bias, image_virtual_start: 0x1000, image_size: 8, pages: Vec::new(), segment_copies: Vec::new(), architecture: ElfArchitecture::Aarch64 , tls_template: None},
             mapped_image: vec![0; 8],
             relocations: vec![PlannedNativeRelocation {
                 relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1000, symbol_index: 1, relocation_type: 257, addend: Some(0) },
@@ -3166,6 +3382,8 @@ mod tests {
             dynamic_tags: Vec::new(),
             has_jni_onload: false,
             jni_onload_address: None,
+            tls_template: None,
+            tls_symbols: HashMap::new(),
         };
         linker.modules.insert("libabsolute.so".to_string(), module);
         linker.loaded_order.push("libabsolute.so".to_string());
@@ -3182,7 +3400,7 @@ mod tests {
         let module = LoadedNativeModule {
             name: "libcommon.so".to_string(),
             architecture: ElfArchitecture::Aarch64,
-            plan: NativeImagePlan { load_bias, image_virtual_start: 0x1000, image_size: 8, pages: Vec::new(), segment_copies: Vec::new(), architecture: ElfArchitecture::Aarch64 },
+            plan: NativeImagePlan { load_bias, image_virtual_start: 0x1000, image_size: 8, pages: Vec::new(), segment_copies: Vec::new(), architecture: ElfArchitecture::Aarch64 , tls_template: None},
             mapped_image: vec![0; 8],
             relocations: vec![PlannedNativeRelocation {
                 relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1000, symbol_index: 1, relocation_type: 257, addend: Some(0) },
@@ -3198,6 +3416,8 @@ mod tests {
             dynamic_tags: Vec::new(),
             has_jni_onload: false,
             jni_onload_address: None,
+            tls_template: None,
+            tls_symbols: HashMap::new(),
         };
         linker.modules.insert("libcommon.so".to_string(), module);
         linker.loaded_order.push("libcommon.so".to_string());
@@ -3223,7 +3443,9 @@ mod tests {
                     pages: Vec::new(),
                     segment_copies: Vec::new(),
                     architecture: ElfArchitecture::Aarch64,
-                },
+                
+                tls_template: None
+},
                 mapped_image: vec![0; 16],
                 relocations: vec![
                     PlannedNativeRelocation {
@@ -3258,6 +3480,8 @@ mod tests {
                 dynamic_tags: Vec::new(),
                 has_jni_onload: false,
                 jni_onload_address: None,
+                tls_template: None,
+                tls_symbols: HashMap::new(),
             },
         );
         linker.loaded_order.push("libunresolved.so".to_string());
@@ -3534,3 +3758,384 @@ mod bionic_asset_abi_tests {
     }
 }
 
+
+/// A2 static-TLS coverage: PT_TLS templates, TLS relocations (TPOFF/DTPMOD/DTPREL/
+/// TLSDESC), per-module layout, per-thread TLS blocks and real guest execution
+/// of TLS access code through MRS TPIDR_EL0.
+#[cfg(test)]
+mod bionic_tls_tests {
+    use super::*;
+    use crate::native_execution::NativeGuestProcess;
+    use crate::native_process_linker::build_native_guest_process;
+    use stride_elf_inspector::TlsSegment;
+
+    const LOAD_BIAS: u64 = 0x0000_7000_0000_0000;
+
+    fn tls_module(name: &str, template: Option<(u64, u64, u64, u64)>, tls_symbols: &[(&str, u64)]) -> LoadedNativeModule {
+        // image layout: [0x0000..0x1000 RX code][0x1000..0x2000 RW data]
+        let mut mapped_image = vec![0u8; 0x2000];
+        let plan = NativeImagePlan {
+            load_bias: LOAD_BIAS,
+            image_virtual_start: 0x1000,
+            image_size: 0x2000,
+            pages: Vec::new(),
+            segment_copies: Vec::new(),
+            architecture: ElfArchitecture::Aarch64,
+            tls_template: template.map(|(image_offset, file_size, memory_size, alignment)| TlsTemplate {
+                image_offset, file_size, memory_size, alignment,
+            }),
+        };
+        let mut symbols = HashMap::new();
+        for (symbol, value) in tls_symbols {
+            symbols.insert(symbol.to_string(), *value);
+        }
+        LoadedNativeModule {
+            name: name.to_string(),
+            architecture: ElfArchitecture::Aarch64,
+            plan,
+            mapped_image,
+            relocations: Vec::new(),
+            dynamic_symbols: Vec::new(),
+            load_bias: LOAD_BIAS,
+            exported_symbols: HashMap::new(),
+            needed_libraries: Vec::new(),
+            dynamic_tags: Vec::new(),
+            has_jni_onload: false,
+            jni_onload_address: None,
+            tls_template: template.map(|(image_offset, file_size, memory_size, alignment)| TlsTemplate {
+                image_offset, file_size, memory_size, alignment,
+            }),
+            tls_symbols: symbols,
+        }
+    }
+
+    fn tls_relocation(kind: u32, image_offset: u64, symbol_index: u32, addend: i64) -> PlannedNativeRelocation {
+        PlannedNativeRelocation {
+            relocation: Relocation {
+                kind: RelocationKind::Rela,
+                offset: 0x1000 + image_offset,
+                symbol_index,
+                relocation_type: kind,
+                addend: Some(addend),
+            },
+            image_offset: Some(image_offset),
+        }
+    }
+
+    #[test]
+    fn tpoff_dtpmod_dtprel_and_tlsdesc_compute_static_tls_offsets() {
+        let mut linker = NativeLinker::new();
+        // One module with a 32-byte TLS template and a counter at template offset 4.
+        let mut module = tls_module("libtls.so", Some((0x1800, 16, 32, 16)), &[("counter", 4)]);
+        module.dynamic_symbols = vec![
+            DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
+            DynamicSymbol { index: 1, name: "counter".into(), value: 4, size: 4, binding: 1, symbol_type: 6, section_index: 1 },
+        ];
+        // TLSDESC resolver thunk bytes at image offset 0x1000 (real guest code):
+        // ldr x0,[x0,#8]; ret
+        module.mapped_image[0x1000..0x1004].copy_from_slice(&0xF940_0800u32.to_le_bytes());
+        module.mapped_image[0x1004..0x1008].copy_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        let resolver_address = LOAD_BIAS + 0x1000 + 0x1000;
+        linker.tlsdesc_resolvers.insert("libtls.so".to_string(), resolver_address);
+        module.relocations = vec![
+            tls_relocation(1030, 0x1100, 1, 0), // TPOFF
+            tls_relocation(1028, 0x1108, 1, 0), // DTPMOD
+            tls_relocation(1029, 0x1110, 1, 0), // DTPREL
+            tls_relocation(1031, 0x1118, 1, 0), // TLSDESC (16 bytes)
+        ];
+        linker.modules.insert("libtls.so".to_string(), module);
+        linker.loaded_order.push("libtls.so".to_string());
+
+        let issues = linker.apply_relocations();
+        assert!(issues.is_empty(), "{issues:?}");
+        let module = &linker.modules["libtls.so"];
+        assert_eq!(linker.tls_layout["libtls.so"], (1, 0, 32), "id 1, block at 0, 32 bytes");
+        assert_eq!(linker.tls_total_size, 32);
+        let image = &module.mapped_image;
+        let tpoff = u64::from_le_bytes(image[0x1100..0x1108].try_into().unwrap());
+        assert_eq!(tpoff, (0i64 + 4 - 32) as u64, "TPOFF = block_offset + st_value - tls_total");
+        let dtpmod = u64::from_le_bytes(image[0x1108..0x1110].try_into().unwrap());
+        assert_eq!(dtpmod, 1, "DTPMOD is the 1-based TLS module id");
+        let dtprel = u64::from_le_bytes(image[0x1110..0x1118].try_into().unwrap());
+        assert_eq!(dtprel, 4, "DTPREL is the offset within the module block");
+        let resolver = u64::from_le_bytes(image[0x1118..0x1120].try_into().unwrap());
+        assert_eq!(resolver, resolver_address, "TLSDESC word0 points at the resolver thunk");
+        let value_word = u64::from_le_bytes(image[0x1120..0x1128].try_into().unwrap());
+        assert_eq!(value_word, tpoff, "TLSDESC word1 carries the TP-relative offset");
+        // Resolver thunk bytes are executable guest code, not a host pointer.
+        assert_eq!(&image[0x1000..0x1008], &[0x00, 0x08, 0x40, 0xF9, 0xC0, 0x03, 0x5F, 0xD6]);
+    }
+
+    #[test]
+    fn two_modules_get_separate_tls_blocks_and_ids() {
+        let mut linker = NativeLinker::new();
+        let mut first = tls_module("libfirst.so", Some((0x1800, 16, 32, 16)), &[("a", 0)]);
+        first.dynamic_symbols = vec![
+            DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
+            DynamicSymbol { index: 1, name: "a".into(), value: 0, size: 4, binding: 1, symbol_type: 6, section_index: 1 },
+        ];
+        first.relocations = vec![tls_relocation(1030, 0x1100, 1, 0)];
+        linker.modules.insert("libfirst.so".to_string(), first);
+        let mut second = tls_module("libsecond.so", Some((0x1800, 32, 48, 32)), &[("b", 8)]);
+        second.dynamic_symbols = vec![
+            DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
+            DynamicSymbol { index: 1, name: "b".into(), value: 8, size: 4, binding: 1, symbol_type: 6, section_index: 1 },
+        ];
+        second.relocations = vec![tls_relocation(1030, 0x1100, 1, 0)];
+        linker.modules.insert("libsecond.so".to_string(), second);
+        linker.loaded_order.push("libfirst.so".to_string());
+        linker.loaded_order.push("libsecond.so".to_string());
+
+        let issues = linker.apply_relocations();
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(linker.tls_layout["libfirst.so"], (1, 0, 32));
+        assert_eq!(linker.tls_layout["libsecond.so"], (2, 32, 48), "second block starts at the 16-aligned end of the first");
+        assert_eq!(linker.tls_total_size, 80);
+        let first_tpoff = i64::from_le_bytes(linker.modules["libfirst.so"].mapped_image[0x1100..0x1108].try_into().unwrap());
+        assert_eq!(first_tpoff, -80, "symbol a sits at block 0 + st_value 0 - tls_total 80");
+        let second_tpoff = i64::from_le_bytes(linker.modules["libsecond.so"].mapped_image[0x1100..0x1108].try_into().unwrap());
+        assert_eq!(second_tpoff, 32 + 8 - 80, "second module's symbol sits 40 bytes below TP");
+    }
+
+    #[test]
+    fn unresolved_tls_import_fails_closed_and_keeps_image_transactional() {
+        let mut linker = NativeLinker::new();
+        let mut module = tls_module("libimporter.so", None, &[]);
+        module.dynamic_symbols = vec![
+            DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
+            DynamicSymbol { index: 1, name: "foreign_counter".into(), value: 0, size: 4, binding: 1, symbol_type: 6, section_index: 0 },
+        ];
+        module.relocations = vec![tls_relocation(1030, 0x1100, 1, 0)];
+        linker.modules.insert("libimporter.so".to_string(), module);
+        linker.loaded_order.push("libimporter.so".to_string());
+        let original = linker.modules["libimporter.so"].mapped_image.clone();
+
+        let issues = linker.apply_relocations();
+        assert!(issues.iter().any(|issue| issue.contains("foreign_counter")
+            && issue.contains("not defined by any loaded module")), "{issues:?}");
+        assert_eq!(linker.modules["libimporter.so"].mapped_image, original,
+            "unresolved TLS relocation must not patch the image");
+    }
+
+    #[test]
+    fn tls_relocation_referencing_module_without_template_fails_closed() {
+        let mut linker = NativeLinker::new();
+        let mut module = tls_module("libnotls.so", None, &[]);
+        module.dynamic_symbols = vec![
+            DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
+            DynamicSymbol { index: 1, name: "local_counter".into(), value: 0, size: 4, binding: 1, symbol_type: 6, section_index: 1 },
+        ];
+        module.relocations = vec![tls_relocation(1030, 0x1100, 1, 0)];
+        linker.modules.insert("libnotls.so".to_string(), module);
+        linker.loaded_order.push("libnotls.so".to_string());
+        let issues = linker.apply_relocations();
+        assert!(issues.iter().any(|issue| issue.contains("no PT_TLS template")), "{issues:?}");
+    }
+
+    /// Builds a complete, valid little-endian ELF64 AArch64 shared library with a
+    /// PT_TLS template, STT_TLS symbol, four TLS relocations and real TLS access
+    /// code (MRS TPIDR_EL0), exercising the full load_library path.
+    fn build_tls_test_elf() -> Vec<u8> {
+        // PT_LOAD2 spans 0x2000..0x2810; the buffer must cover its full file range.
+        let mut elf = vec![0u8; 0x2900];
+
+        // ---- ELF header
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELF64
+        elf[5] = 1; // little endian
+        elf[6] = 1; // version
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&4u16.to_le_bytes()); // e_phnum
+
+        fn phdr(elf: &mut [u8], index: usize, kind: u32, flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64, align: u64) {
+            let p = 64 + index * 56;
+            elf[p..p + 4].copy_from_slice(&kind.to_le_bytes());
+            elf[p + 4..p + 8].copy_from_slice(&flags.to_le_bytes());
+            elf[p + 8..p + 16].copy_from_slice(&offset.to_le_bytes());
+            elf[p + 16..p + 24].copy_from_slice(&vaddr.to_le_bytes());
+            elf[p + 24..p + 32].copy_from_slice(&vaddr.to_le_bytes()); // paddr = vaddr
+            elf[p + 32..p + 40].copy_from_slice(&filesz.to_le_bytes());
+            elf[p + 40..p + 48].copy_from_slice(&memsz.to_le_bytes());
+            elf[p + 48..p + 56].copy_from_slice(&align.to_le_bytes());
+        }
+        phdr(&mut elf, 0, 1, 5, 0x1000, 0x1000, 0x200, 0x200, 0x1000); // PT_LOAD R+X
+        phdr(&mut elf, 1, 1, 6, 0x2000, 0x2000, 0x810, 0x810, 0x1000); // PT_LOAD R+W
+        phdr(&mut elf, 2, 2, 0, 0x2400, 0x2400, 0xA0, 0xA0, 8);        // PT_DYNAMIC
+        phdr(&mut elf, 3, 7, 0, 0x2700, 0x2700, 0x10, 0x20, 0x10);     // PT_TLS
+
+        // ---- guest code (vaddr 0x1000)
+        // get_counter: ldr GOT; mrs TP; add; ldr w0; ret
+        let code: [(usize, u32); 14] = [
+            (0x1000, 0xD2CE_0010), // movz x16, #0x7000, lsl #32
+            (0x1004, 0xF284_4010), // movk x16, #0x2200
+            (0x1008, 0xF940_0200), // ldr x0, [x16]
+            (0x100C, 0xD53B_D041), // mrs x1, tpidr_el0
+            (0x1010, 0x8B00_0021), // add x1, x1, x0
+            (0x1014, 0xB940_0020), // ldr w0, [x1]
+            (0x1018, 0xD65F_03C0), // ret
+            // set_counter: ldr TPOFF into x3 (the AAPCS argument in x0/w0 is
+            // never touched); mrs TP; add; str w0; ret
+            (0x1020, 0xD2CE_0010), // movz x16, #0x7000, lsl #32
+            (0x1024, 0xF284_4010), // movk x16, #0x2200
+            (0x1028, 0xF940_0203), // ldr x3, [x16]
+            (0x102C, 0xD53B_D041), // mrs x1, tpidr_el0
+            (0x1030, 0x8B03_0021), // add x1, x1, x3
+            (0x1034, 0xB900_0020), // str w0, [x1]
+            (0x1038, 0xD65F_03C0), // ret
+        ];
+        for (address, word) in code {
+            elf[address..address + 4].copy_from_slice(&word.to_le_bytes());
+        }
+
+        // ---- dynamic symbols (vaddr 0x2000): null, counter(STT_TLS), get_counter, set_counter
+        let symbols: [(usize, u32, u8, u16, u64, u64); 4] = [
+            (0x2000, 0, 0, 0, 0, 0),
+            (0x2018, 1, 0x16, 1, 4, 4),    // counter: GLOBAL|TLS, shndx=1, value=4
+            (0x2030, 9, 0x12, 1, 0x1000, 0x1C), // get_counter
+            (0x2048, 21, 0x12, 1, 0x1020, 0x20), // set_counter
+        ];
+        for (offset, name, info, shndx, value, size) in symbols {
+            elf[offset..offset + 4].copy_from_slice(&name.to_le_bytes());
+            elf[offset + 4] = info;
+            elf[offset + 6..offset + 8].copy_from_slice(&shndx.to_le_bytes());
+            elf[offset + 8..offset + 16].copy_from_slice(&value.to_le_bytes());
+            elf[offset + 16..offset + 24].copy_from_slice(&size.to_le_bytes());
+        }
+
+        // ---- dynamic strings (vaddr 0x2060)
+        let strings = b"\0counter\0get_counter\0set_counter\0";
+        elf[0x2060..0x2060 + strings.len()].copy_from_slice(strings);
+
+        // ---- DT_HASH (vaddr 0x20A0): nbucket=1, nchain=4
+        elf[0x20A0..0x20A4].copy_from_slice(&1u32.to_le_bytes());
+        elf[0x20A4..0x20A8].copy_from_slice(&4u32.to_le_bytes());
+
+        // ---- RELA (vaddr 0x20C0): TPOFF, DTPMOD, DTPREL, TLSDESC against counter
+        let relas: [(usize, u64, u64, i64); 4] = [
+            (0x20C0, 0x2200, (1u64 << 32) | 1030, 0),
+            (0x20D8, 0x2208, (1u64 << 32) | 1028, 0),
+            (0x20F0, 0x2210, (1u64 << 32) | 1029, 0),
+            (0x2200 - 0x20C0 + 0x20C0, 0x2218, (1u64 << 32) | 1031, 0),
+        ];
+        for (index, (entry, r_offset, r_info, r_addend)) in relas.iter().enumerate() {
+            let offset = 0x20C0 + index * 24;
+            elf[offset..offset + 8].copy_from_slice(&r_offset.to_le_bytes());
+            elf[offset + 8..offset + 16].copy_from_slice(&r_info.to_le_bytes());
+            elf[offset + 16..offset + 24].copy_from_slice(&r_addend.to_le_bytes());
+        }
+
+        // ---- dynamic table (file offset 0x2400)
+        let tags: [(usize, i64, u64); 9] = [
+            (0x2400, 4, 0x20A0),   // DT_HASH
+            (0x2410, 5, 0x2060),   // DT_STRTAB
+            (0x2420, 10, 0x40),    // DT_STRSZ
+            (0x2430, 6, 0x2000),   // DT_SYMTAB
+            (0x2440, 11, 24),      // DT_SYMENT
+            (0x2450, 7, 0x20C0),   // DT_RELA
+            (0x2460, 8, 96),       // DT_RELASZ
+            (0x2470, 9, 24),      // DT_RELAENT
+            (0x2480, 0, 0),        // DT_NULL
+        ];
+        for (offset, tag, value) in tags {
+            elf[offset..offset + 8].copy_from_slice(&(tag as u64).to_le_bytes());
+            elf[offset + 8..offset + 16].copy_from_slice(&value.to_le_bytes());
+        }
+
+        // ---- PT_TLS template (file/vaddr 0x2700): counter = 0x11223344 at offset 4
+        elf[0x2704..0x2708].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+
+        elf
+    }
+
+    #[test]
+    fn full_elf_library_with_pt_tls_loads_and_relocates() {
+        let elf = build_tls_test_elf();
+        let mut linker = NativeLinker::new();
+        linker.load_library("libtls.so", &elf).expect("library loads");
+
+        let (template, counter_offset, has_get_counter, exported_counter) = {
+            let module = &linker.modules["libtls.so"];
+            let template = module.tls_template.expect("PT_TLS recorded in the plan");
+            (template, module.tls_symbols["counter"],
+             module.exported_symbols.contains_key("get_counter"),
+             module.exported_symbols.contains_key("counter"))
+        };
+        assert_eq!(template.image_offset, 0x2700, "image_virtual_start is 0 (16 KiB page floor)");
+        assert_eq!(template.file_size, 0x10);
+        assert_eq!(template.memory_size, 0x20);
+        assert_eq!(template.alignment, 16);
+        assert_eq!(counter_offset, 4, "STT_TLS symbol value is its template offset");
+        assert!(!exported_counter, "TLS symbols must not be exported as guest addresses");
+        assert!(has_get_counter);
+        assert!(linker.tlsdesc_resolvers.contains_key("libtls.so"));
+
+        let issues = linker.apply_relocations();
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(linker.tls_layout["libtls.so"], (1, 0, 32));
+        assert_eq!(linker.tls_total_size, 32);
+
+        let image = linker.modules["libtls.so"].mapped_image.clone();
+        let tpoff = i64::from_le_bytes(image[0x2200..0x2208].try_into().unwrap());
+        assert_eq!(tpoff, 4 - 32, "TPOFF = st_value + block_offset - tls_total");
+        let dtpmod = u64::from_le_bytes(image[0x2208..0x2210].try_into().unwrap());
+        assert_eq!(dtpmod, 1);
+        let dtprel = u64::from_le_bytes(image[0x2210..0x2218].try_into().unwrap());
+        assert_eq!(dtprel, 4);
+        let resolver = u64::from_le_bytes(image[0x2218..0x2220].try_into().unwrap());
+        assert_eq!(resolver, *linker.tlsdesc_resolvers.get("libtls.so").unwrap());
+        let resolver_offset = (resolver - LOAD_BIAS) as usize;
+        assert_eq!(&image[resolver_offset..resolver_offset + 8],
+            &[0x00, 0x08, 0x40, 0xF9, 0xC0, 0x03, 0x5F, 0xD6],
+            "TLSDESC resolver is ldr x0,[x0,#8]; ret guest code");
+        let descriptor_value = i64::from_le_bytes(image[0x2220..0x2228].try_into().unwrap());
+        assert_eq!(descriptor_value, tpoff);
+    }
+
+    #[test]
+    fn shared_process_runs_real_tls_access_code_on_main_and_guest_threads() {
+        let elf = build_tls_test_elf();
+        let mut linker = NativeLinker::new();
+        linker.load_library("libtls.so", &elf).expect("library loads");
+        assert!(linker.apply_relocations().is_empty());
+        let mut process = build_native_guest_process(&linker).expect("process builds");
+
+        // Main thread TP: launcher sets native_cpu.tpidr_el0 = process.tls_tp.
+        assert!(process.tls_tp != 0);
+        assert_eq!(process.tls_total_size, 32);
+        assert_eq!(process.tls_region_base, process.tls_tp - 32);
+
+        // The template value must be live at TP + TPOFF (= region_base + st_value).
+        let counter_address = process.tls_tp.wrapping_add((4 - 32) as u64);
+        assert_eq!(process.memory.read_u32(counter_address).unwrap(), 0x1122_3344,
+            "main-thread TLS block carries the initialized template");
+
+        let mut cpu = crate::arm64_guest::Arm64Cpu::default();
+        cpu.tpidr_el0 = process.tls_tp;
+        process.run_export("libtls.so", "get_counter", &[], &mut cpu, 64).expect("get_counter runs");
+        assert_eq!(cpu.x[0] as u32, 0x1122_3344, "MRS TPIDR_EL0 + TPOFF resolves the counter");
+
+        cpu = crate::arm64_guest::Arm64Cpu::default();
+        cpu.tpidr_el0 = process.tls_tp;
+        process.run_export("libtls.so", "set_counter", &[0x55AA_66BB], &mut cpu, 64).expect("set_counter runs");
+        assert_eq!(process.memory.read_u32(counter_address).unwrap(), 0x55AA_66BB);
+
+        cpu = crate::arm64_guest::Arm64Cpu::default();
+        cpu.tpidr_el0 = process.tls_tp;
+        process.run_export("libtls.so", "get_counter", &[], &mut cpu, 64).expect("get_counter re-runs");
+        assert_eq!(cpu.x[0] as u32, 0x55AA_66BB, "the write through the TLS descriptor went to the main-thread block");
+
+        // A guest thread gets its OWN block with a fresh template copy and its own TP.
+        let entry = process.module_exports["libtls.so"]["get_counter"];
+        let thread_id = process.create_guest_thread(entry, 0, 16 * 1024, 4096).expect("guest thread created");
+        let (thread_tp, thread_tls_base) = process.guest_thread_tls(thread_id).expect("thread record");
+        assert_eq!(thread_tp, thread_tls_base + 32, "thread TP sits above its TLS block");
+        let thread_counter = thread_tp.wrapping_add((4 - 32) as u64);
+        assert_eq!(process.memory.read_u32(thread_counter).unwrap(), 0x1122_3344,
+            "per-thread template copy, not the main thread's value 0x55AA66BB");
+    }
+}

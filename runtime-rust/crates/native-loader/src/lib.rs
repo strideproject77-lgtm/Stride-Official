@@ -21,7 +21,12 @@ pub struct SegmentCopy{pub file_offset:u64,pub image_offset:u64,pub file_size:u6
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct PlannedPage{pub image_offset:u64,pub protection:PageProtection}
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub struct NativeImagePlan{pub load_bias:u64,pub image_virtual_start:u64,pub image_size:u64,pub pages:Vec<PlannedPage>,pub segment_copies:Vec<SegmentCopy>,pub architecture:ElfArchitecture}
+pub struct NativeImagePlan{pub load_bias:u64,pub image_virtual_start:u64,pub image_size:u64,pub pages:Vec<PlannedPage>,pub segment_copies:Vec<SegmentCopy>,pub architecture:ElfArchitecture,pub tls_template:Option<TlsTemplate>}
+/// Where the module's PT_TLS template lives inside the mapped guest image.
+/// `image_offset` is relative to `image_virtual_start`; `memory_size` may exceed
+/// `file_size` (the `.tbss` tail is zero-filled at block initialization).
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct TlsTemplate{pub image_offset:u64,pub file_size:u64,pub memory_size:u64,pub alignment:u64}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum LoadPlanError{NoLoadableSegments,InvalidPageSize,AddressOverflow,InvalidAlignment,SegmentOutsideImage,WritableExecutablePage,InvalidLoadBias,InvalidSegment,ImageTooLarge}
 fn align_down(v:u64,a:u64)->u64{v&!(a-1)}
@@ -58,7 +63,14 @@ pub fn plan_native_image(info:&ElfProgramInfo,load_bias:u64)->Result<NativeImage
   copies.push(SegmentCopy{file_offset:s.file_offset,image_offset:offset,file_size:s.file_size,memory_size:s.memory_size,protection});
  }
  let pages=page_map.into_iter().map(|(address,protection)|PlannedPage{image_offset:address-image_start,protection}).collect();
- Ok(NativeImagePlan{load_bias,image_virtual_start:image_start,image_size,pages,segment_copies:copies,architecture:info.identity.architecture})
+ // PT_TLS template bytes are inside a PT_LOAD file range; record their in-image
+ // location so the runtime can copy the template into per-thread TLS blocks.
+ let tls_template=info.tls_segment.as_ref().map(|tls|->Result<TlsTemplate,LoadPlanError>{
+  if tls.memory_size==0{return Err(LoadPlanError::InvalidSegment);}
+  let offset=tls.virtual_address.checked_sub(image_start).ok_or(LoadPlanError::SegmentOutsideImage)?;
+  if offset.checked_add(tls.memory_size).filter(|e|*e<=image_size).is_none(){return Err(LoadPlanError::SegmentOutsideImage);}
+  Ok(TlsTemplate{image_offset:offset,file_size:tls.file_size,memory_size:tls.memory_size,alignment:tls.alignment.max(16)}) }).transpose()?;
+ Ok(NativeImagePlan{load_bias,image_virtual_start:image_start,image_size,pages,segment_copies:copies,architecture:info.identity.architecture,tls_template})
 }
 
 /// Upper bound for a single materialized guest image. The limit prevents a
@@ -94,7 +106,7 @@ pub fn materialize_native_image(bytes:&[u8],plan:&NativeImagePlan)->Result<Vec<u
 
 #[cfg(test)]mod tests{
  use super::*;use stride_elf_inspector::{ElfByteOrder,ElfClass,ElfIdentity,LoadSegment};
- fn image(segments:Vec<LoadSegment>)->ElfProgramInfo{ElfProgramInfo{identity:ElfIdentity{class:ElfClass::Elf64,architecture:ElfArchitecture::Aarch64},byte_order:ElfByteOrder::Little,entry:0x1000,segments,dynamic_segment:None}}
+ fn image(segments:Vec<LoadSegment>)->ElfProgramInfo{ElfProgramInfo{identity:ElfIdentity{class:ElfClass::Elf64,architecture:ElfArchitecture::Aarch64},byte_order:ElfByteOrder::Little,entry:0x1000,segments,dynamic_segment:None,tls_segment:None}}
  fn seg(offset:u64,address:u64,file:u64,memory:u64,flags:u32)->LoadSegment{LoadSegment{file_offset:offset,virtual_address:address,file_size:file,memory_size:memory,flags,alignment:0x1000}}
  #[test]fn plans_ios_pages(){let i=image(vec![seg(0,0x1000,0x1800,0x1800,5),seg(0x4000,0x5000,0x800,0x2000,6)]);let p=plan_native_image(&i,0x1_0000_0000).unwrap();assert_eq!(p.image_virtual_start,0);assert_eq!(p.image_size,IOS_PAGE_SIZE*2);assert_eq!(p.pages.len(),2);assert!(p.pages.iter().all(|x|!(x.protection.writable&&x.protection.executable)));}
  #[test]fn combines_page_summary_but_preserves_segment_wx_permissions(){let i=image(vec![seg(0,0x1000,0x1000,0x1000,5),seg(0x1000,0x2000,0x1000,0x1000,6)]);let p=plan_native_image(&i,0).unwrap();assert_eq!(p.pages.len(),1);assert!(p.pages[0].protection.readable);assert!(p.pages[0].protection.writable);assert!(p.pages[0].protection.executable);assert_eq!(p.segment_copies.len(),2);assert!(p.segment_copies[0].protection.executable);assert!(!p.segment_copies[0].protection.writable);assert!(p.segment_copies[1].protection.writable);assert!(!p.segment_copies[1].protection.executable);}
@@ -196,7 +208,7 @@ mod relocation_tests {
     use super::*;
     use stride_elf_inspector::{DynamicSymbol,Relocation};
     fn plan()->NativeImagePlan {
-        NativeImagePlan{load_bias:0x1000,image_virtual_start:0x2000,image_size:0x4000,pages:vec![],segment_copies:vec![],architecture:ElfArchitecture::Aarch64}
+        NativeImagePlan{load_bias:0x1000,image_virtual_start:0x2000,image_size:0x4000,pages:vec![],segment_copies:vec![],architecture:ElfArchitecture::Aarch64,tls_template:None}
     }
     fn sym(index:u32,value:u64,section_index:u16)->DynamicSymbol {
         DynamicSymbol{index,name:"test".into(),value,size:8,binding:1,symbol_type:1,section_index}
@@ -319,5 +331,47 @@ mod dependency_tests {
             ("libb.so".to_string(),vec!["liba.so".to_string()]),
         ]);
         assert_eq!(dependency_load_order("liba.so",&graph),Err(DependencyError::DependencyCycle(vec!["liba.so".to_string(),"libb.so".to_string(),"liba.so".to_string()])));
+    }
+}
+
+#[cfg(test)]
+mod tls_plan_tests {
+    use super::*;
+    use stride_elf_inspector::{ElfByteOrder, ElfClass, ElfIdentity, LoadSegment, TlsSegment};
+
+    fn tls_image(segments: Vec<LoadSegment>, tls: TlsSegment) -> ElfProgramInfo {
+        ElfProgramInfo { identity: ElfIdentity { class: ElfClass::Elf64, architecture: ElfArchitecture::Aarch64 }, byte_order: ElfByteOrder::Little, entry: 0x1000, segments, dynamic_segment: None, tls_segment: Some(tls) }
+    }
+
+    fn segment(off: u64, va: u64, filesz: u64, memsz: u64) -> LoadSegment {
+        LoadSegment { file_offset: off, virtual_address: va, file_size: filesz, memory_size: memsz, flags: 5, alignment: 0x1000 }
+    }
+
+    #[test]
+    fn plans_tls_template_inside_the_image() {
+        // Image spans 0..0x4000 (one 16 KiB page); TLS template at 0x2700.
+        let tls = TlsSegment { file_offset: 0x2700, virtual_address: 0x2700, file_size: 0x10, memory_size: 0x20, alignment: 0x10 };
+        let info = tls_image(vec![segment(0x1000, 0x1000, 0x200, 0x200), segment(0x2000, 0x2000, 0x800, 0x800)], tls);
+        let plan = plan_native_image(&info, 0).unwrap();
+        let template = plan.tls_template.expect("template planned");
+        assert_eq!(template.image_offset, 0x2700);
+        assert_eq!(template.file_size, 0x10);
+        assert_eq!(template.memory_size, 0x20);
+        assert_eq!(template.alignment, 16, "minimum TLS alignment is 16");
+    }
+
+    #[test]
+    fn rejects_tls_template_outside_the_image() {
+        let tls = TlsSegment { file_offset: 0x5000, virtual_address: 0x5000, file_size: 0x10, memory_size: 0x20, alignment: 0x10 };
+        let info = tls_image(vec![segment(0x1000, 0x1000, 0x200, 0x200)], tls);
+        assert_eq!(plan_native_image(&info, 0), Err(LoadPlanError::SegmentOutsideImage));
+    }
+
+    #[test]
+    fn rejects_tls_template_larger_than_its_image_tail() {
+        // vaddr 0x3FF0 + memsz 0x20 crosses the aligned image end at 0x4000.
+        let tls = TlsSegment { file_offset: 0x3FF0, virtual_address: 0x3FF0, file_size: 0x10, memory_size: 0x20, alignment: 0x10 };
+        let info = tls_image(vec![segment(0x1000, 0x1000, 0x200, 0x200)], tls);
+        assert_eq!(plan_native_image(&info, 0), Err(LoadPlanError::SegmentOutsideImage));
     }
 }

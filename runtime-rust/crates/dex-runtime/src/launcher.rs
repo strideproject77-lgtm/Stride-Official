@@ -291,6 +291,8 @@ impl AndroidRuntime {
         if !self.native_linker.loaded_order.is_empty() && module_blockers.is_empty() {
             match crate::native_process_linker::build_native_guest_process(&self.native_linker) {
                 Ok(process) => {
+                    // Main thread TP: every export/init/JNI_OnLoad call runs on this CPU.
+                    self.native_cpu.tpidr_el0 = process.tls_tp;
                     self.diagnostics.record_detailed(
                         DiagnosticSeverity::Info,
                         "NativeExecution",
@@ -3721,7 +3723,9 @@ mod framework_bridge_tests {
                     pages: Vec::new(),
                     segment_copies: Vec::new(),
                     architecture: stride_elf_inspector::ElfArchitecture::Aarch64,
-                },
+                
+                tls_template: None
+},
                 mapped_image: vec![0; 16],
                 relocations: vec![PlannedNativeRelocation {
                     relocation: Relocation {
@@ -3743,6 +3747,8 @@ mod framework_bridge_tests {
                 dynamic_tags: Vec::new(),
                 has_jni_onload: false,
                 jni_onload_address: None,
+                tls_template: None,
+                tls_symbols: HashMap::new(),
             },
         );
         runtime.native_linker.loaded_order.push("libincomplete.so".to_string());
