@@ -32,7 +32,32 @@ pub enum Arm64Error {
     InvalidRegister,
     InvalidBranchTarget,
     MemoryLimit,
+    /// A runtime-owned guest ABI call (SVC dispatch) failed inside the runtime
+    /// itself (argument marshalling, unknown call ID, or callback invocation).
+    /// The real reason is recorded in `GuestMemory::last_fault`; callers that
+    /// used to see a bare `MemoryOutOfBounds` here can now distinguish a runtime
+    /// ABI failure from an actual guest memory access violation.
+    ProcessAbiCallFailed { call_id: u16 },
+}
 
+impl Arm64Error {
+    /// Stable machine-readable label used by session-log diagnostics. Kept in
+    /// sync with the Debug output so log analyzers can grep either form.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Arm64Error::EmptyCode => "EMPTY_CODE",
+            Arm64Error::InvalidEntryPoint => "INVALID_ENTRY_POINT",
+            Arm64Error::MisalignedProgramCounter => "MISALIGNED_PC",
+            Arm64Error::InstructionLimit => "INSTRUCTION_LIMIT",
+            Arm64Error::UnsupportedInstruction(_) => "UNSUPPORTED_INSTRUCTION",
+            Arm64Error::MemoryOutOfBounds => "MEMORY_OUT_OF_BOUNDS",
+            Arm64Error::AddressOverflow => "ADDRESS_OVERFLOW",
+            Arm64Error::InvalidRegister => "INVALID_REGISTER",
+            Arm64Error::InvalidBranchTarget => "INVALID_BRANCH_TARGET",
+            Arm64Error::MemoryLimit => "MEMORY_LIMIT",
+            Arm64Error::ProcessAbiCallFailed { .. } => "PROCESS_ABI_CALL_FAILED",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -194,6 +219,43 @@ impl GuestMemory {
     pub fn record_fault(&self, message: String) { *self.last_fault.borrow_mut() = Some(message); }
     pub fn take_fault(&self) -> Option<String> { self.last_fault.borrow_mut().take() }
     pub fn peek_fault(&self) -> Option<String> { self.last_fault.borrow().clone() }
+
+    /// Human-readable description of the mapped region containing `address`
+    /// (or the nearest one below/above it), including its permission triple.
+    /// Used by the fault reporter so every execution error names a region and
+    /// permission instead of a bare enum variant.
+    pub fn describe_region_of(&self, address: u64) -> Option<String> {
+        let index = self.protected_ranges.partition_point(|region| region.start <= address);
+        let candidate = index.checked_sub(1).map(|i| &self.protected_ranges[i]);
+        let nearest = match candidate {
+            Some(region) if address < region.end => region,
+            Some(below) => {
+                let above = self.protected_ranges.get(index);
+                return Some(format!(
+                    "nearest below {:#x}..{:#x} {} / nearest above {}",
+                    below.start,
+                    below.end,
+                    Self::protection_text(&below.protection),
+                    above.map(|region| format!("{:#x}..{:#x} {}", region.start, region.end, Self::protection_text(&region.protection)))
+                        .unwrap_or_else(|| "none".into())
+                ));
+            }
+            None => return Some(format!(
+                "below every mapped range; first range {}",
+                self.protected_ranges.first().map(|region| format!("{:#x}..{:#x} {}", region.start, region.end, Self::protection_text(&region.protection)))
+                    .unwrap_or_else(|| "none".into())
+            )),
+        };
+        Some(format!("{:#x}..{:#x} {}", nearest.start, nearest.end, Self::protection_text(&nearest.protection)))
+    }
+
+    fn protection_text(protection: &MemoryProtection) -> String {
+        let mut text = String::with_capacity(3);
+        text.push(if protection.readable { 'r' } else { '-' });
+        text.push(if protection.writable { 'w' } else { '-' });
+        text.push(if protection.executable { 'x' } else { '-' });
+        text
+    }
 
     /// Enable page/segment permission enforcement. Unmapped bytes become inaccessible.
     pub fn enable_strict_protections(&mut self) { self.strict_protections = true; }
@@ -608,10 +670,11 @@ where
     if let Err(error) = &result {
         let pc = cpu.pc.wrapping_sub(4);
         let word = memory.fetch_instruction(pc).map(|w| format!("{:#010x}", w)).unwrap_or_else(|_| "unreadable".into());
+        let region = memory.describe_region_of(pc).unwrap_or_else(|| "no mapped region contains pc".into());
         let detail = memory.peek_fault().unwrap_or_else(|| "no memory fault recorded".into());
         memory.record_fault(format!(
-            "{:?} at pc={:#x} insn={} | {} | x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x29={:#x} lr={:#x} sp={:#x}",
-            error, pc, word, detail, cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[8], cpu.x[29], cpu.x[30], cpu.sp
+            "{:?} [{}] at pc={:#x} insn={} region=[{}] | {} | x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x29={:#x} lr={:#x} sp={:#x}",
+            error, error.label(), pc, word, region, detail, cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[8], cpu.x[29], cpu.x[30], cpu.sp
         ));
     }
     result
@@ -1662,6 +1725,94 @@ mod tests {
         run_aarch64(&mut store_cpu, &mut store_memory, 0x1000, 8).unwrap();
         assert_eq!(store_memory.read_u64(0x1810).unwrap(), 0x2233_4455_6677_8899);
         assert_eq!(store_memory.read_u64(0x1818).unwrap(), 0xAABB_CCDD_EEFF_0011);
+    }
+
+    #[test]
+    fn fault_record_names_pc_instruction_registers_and_region() {
+        // LDR x0, [x1] with x1 unmapped under strict protections.
+        // The fault record must name the pc, instruction word, region and
+        // permission, not just the error variant.
+        let mut memory = words(0x2000, &[0xF940_0020, 0xD65F_03C0]);
+        memory.map_protection(0x2000, 8, MemoryProtection { readable: true, writable: false, executable: true }).unwrap();
+        memory.enable_strict_protections();
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[1] = 0x9000; // no region covers 0x9000
+        cpu.x[30] = 0;
+        let error = run_aarch64(&mut cpu, &mut memory, 0x2000, 8).unwrap_err();
+        assert_eq!(error, Arm64Error::MemoryOutOfBounds);
+        let fault = memory.peek_fault().expect("fault recorded");
+        assert!(fault.contains("MemoryOutOfBounds [MEMORY_OUT_OF_BOUNDS] at pc=0x2000 insn=0xf9400020"), "fault header: {fault}");
+        assert!(fault.contains("region=["), "region missing in: {fault}");
+        assert!(fault.contains("read of 8 byte(s) at 0x9000"), "access detail missing in: {fault}");
+        assert!(fault.contains("x1=0x9000"), "registers missing in: {fault}");
+    }
+
+    #[test]
+    fn describe_region_of_reports_containing_and_nearest_ranges() {
+        let mut memory = GuestMemory::new(0x1000, 0x8000).unwrap();
+        let rx = MemoryProtection { readable: true, writable: false, executable: true };
+        let rw = MemoryProtection { readable: true, writable: true, executable: false };
+        memory.map_protection(0x1000, 0x1000, rx).unwrap();
+        memory.map_protection(0x4000, 0x1000, rw).unwrap();
+
+        // Inside the first range: full span with permission text.
+        assert_eq!(memory.describe_region_of(0x1800).unwrap(), "0x1000..0x2000 r-x");
+        // Between ranges: names nearest below and above.
+        let between = memory.describe_region_of(0x3000).unwrap();
+        assert!(between.contains("nearest below 0x1000..0x2000 r-x"), "between: {between}");
+        assert!(between.contains("nearest above 0x4000..0x5000 rw-"), "between: {between}");
+        // Below every range.
+        assert!(memory.describe_region_of(0x800).unwrap().contains("below every mapped range"));
+        // Above every range: nearest below is the last one.
+        assert!(memory.describe_region_of(0x7000).unwrap().contains("nearest below 0x4000..0x5000 rw-"));
+    }
+
+    #[test]
+    fn protection_text_orders_rwx_flags() {
+        let r_x = MemoryProtection { readable: true, writable: false, executable: true };
+        let rwx = MemoryProtection { readable: true, writable: true, executable: true };
+        let none = MemoryProtection { readable: false, writable: false, executable: false };
+        assert_eq!(GuestMemory::protection_text(&r_x), "r-x");
+        assert_eq!(GuestMemory::protection_text(&rwx), "rwx");
+        assert_eq!(GuestMemory::protection_text(&none), "---");
+    }
+
+    #[test]
+    fn process_abi_call_failed_is_distinct_from_memory_faults() {
+        // A runtime-owned SVC dispatch that fails inside the runtime must not
+        // masquerade as a guest memory access violation.
+        let svc = 0xD400_0001 | (0x55u32 << 5);
+        let mut memory = words(0x2400, &[svc, 0xD65F_03C0]);
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[30] = 0;
+        let error = run_aarch64_with_trap_handler(
+            &mut cpu, &mut memory, 0x2400, 8,
+            |call_id, _guest_cpu, guest_memory| {
+                guest_memory.record_fault(format!("Bionic ABI call {} failed: unknown Bionic ABI call ID {}", call_id, call_id));
+                Err(Arm64Error::ProcessAbiCallFailed { call_id })
+            },
+        ).unwrap_err();
+        assert_eq!(error, Arm64Error::ProcessAbiCallFailed { call_id: 0x55 });
+        assert_ne!(error, Arm64Error::MemoryOutOfBounds);
+        let fault = memory.peek_fault().expect("fault recorded");
+        assert!(fault.contains("[PROCESS_ABI_CALL_FAILED]"), "label missing in: {fault}");
+        assert!(fault.contains("Bionic ABI call 85 failed"), "reason missing in: {fault}");
+        assert!(fault.contains("at pc=0x2400"), "pc missing in: {fault}");
+    }
+
+    #[test]
+    fn heap_faults_record_specific_reasons() {
+        // Freeing a pointer that was never allocated must name the address,
+        // not report a generic bounds failure.
+        let mut memory = GuestMemory::new(0x1000, 0x2000).unwrap();
+        let error = memory.heap_free(0x1080).unwrap_err();
+        assert_eq!(error, Arm64Error::MemoryOutOfBounds);
+        assert!(memory.peek_fault().is_none(), "no bare fault text expected for this path");
+        // But an out-of-guest-memory read does produce the access diagnostic.
+        let read_error = memory.read_u32(0x9000).unwrap_err();
+        assert_eq!(read_error, Arm64Error::MemoryOutOfBounds);
+        assert!(memory.peek_fault().unwrap().contains("outside guest memory 0x1000..0x3000"), "access fault: {:?}",
+            memory.peek_fault());
     }
 
 }

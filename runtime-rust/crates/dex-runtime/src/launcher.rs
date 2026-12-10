@@ -656,8 +656,17 @@ impl AndroidRuntime {
         } else {
             return Err("native library readiness lock is poisoned".into());
         }
-        process.run_export(soname, symbol, arguments, &mut self.native_cpu, instruction_budget)
-            .map_err(|error| format!("shared native export {}!{} failed: {:?}", soname, symbol, error))
+        let outcome = process.run_export(soname, symbol, arguments, &mut self.native_cpu, instruction_budget);
+        outcome.map_err(|error| {
+            // Attach the enriched fault record (pc/insn/registers/region) so a
+            // failing export names the exact instruction and access, not just the
+            // error variant. This is the string the session log and any on-device
+            // diagnostics will show.
+            let fault = self.native_process.as_ref()
+                .and_then(|process| process.memory.peek_fault())
+                .unwrap_or_else(|| "no fault recorded".into());
+            format!("shared native export {}!{} failed: {:?} | {}", soname, symbol, error, fault)
+        })
     }
 
     /// Parses and merges one `resources.arsc` (base or configuration split).

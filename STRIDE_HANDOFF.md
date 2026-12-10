@@ -2078,3 +2078,29 @@ Not claimed:
 - Text metrics are a Helvetica-class approximation; the iOS native path renders with CoreGraphics while measurement uses the shared table, so small per-glyph differences remain possible on device until the metrics table is reconciled with CoreGraphics advances.
 - Dispatch-cache persistence reduces per-event resolution work but was not benchmarked on a device; the interpreter speed probe (ignored test) remains the measurement tool.
 - Real-app compatibility (2048 rendering, HCR native path) is unaffected until retested on a device; no device test was run for this batch.
+
+## Update 28 (runtime) — A1 fault diagnostics: ABI failures no longer masquerade as memory faults
+
+What changed (one coherent batch, all in `crates/dex-runtime`):
+
+- **`arm64_guest.rs`**
+  - New error variant `Arm64Error::ProcessAbiCallFailed { call_id }`: a runtime-owned SVC dispatch (Bionic/JNI thunk, process ABI call, pthread dispatch) that failed inside the runtime itself is now distinguishable from a real guest memory access violation. Previously these were flattened to `UnsupportedInstruction(SVC word)` or — worse — to a bare `MemoryOutOfBounds` (the constructor-death signature of Hill Climb Racing / Dr. Driving / Beach Buggy Racing 2), hiding the true reason.
+  - `Arm64Error::label()` gives every variant a stable machine-readable label (`MEMORY_OUT_OF_BOUNDS`, `PROCESS_ABI_CALL_FAILED`, ...) kept in sync with the Debug text, so log analyzers can grep either form.
+  - `GuestMemory::describe_region_of(address)`: names the mapped region containing the address (with `rwx` permission text) or the nearest regions below/above it. `protection_text` renders the permission triple.
+  - The failure reporter in `run_aarch64_with_trap_handler` now embeds the label, the region/permission at the faulting pc, and the specific access detail on one line: variant, label, pc, instruction word, region, prior fault detail, and key registers (x0..x3, x8, x29, lr, sp).
+- **`bionic.rs`**: every production `invoke_abi` error path (main trap handler, nested `__cxa_finalize` callback) records `Bionic ABI call <id> failed: <reason>` in the guest fault record and returns `ProcessAbiCallFailed`; test harnesses updated to the same mapping.
+- **`native_execution.rs`**: `dispatch_process_pthread` failures record `process ABI call <id> failed: <error>` and return `ProcessAbiCallFailed` (previously a bare `MemoryOutOfBounds`); `invoke_abi` sites map the same way. Genuine staging-buffer bounds checks keep `MemoryOutOfBounds` (that is their correct meaning).
+- **`launcher.rs`**: `run_shared_native_export` failures now attach the enriched guest fault record (pc/insn/registers/region) to the error string, so a failing native export names the exact instruction and access instead of just the variant. This string is what the session log and on-device diagnostics show.
+
+Audit result: no remaining production path flattens an ABI failure into a bare `MemoryOutOfBounds`. All `invoke_abi` production sites are enriched; `run_aarch64` without a trap handler still reports `UnsupportedInstruction(SVC word)` by design (no runtime handler registered). No caller destructures the old error shapes for control flow.
+
+Tests added (5, all real-input assertions):
+- `fault_record_names_pc_instruction_registers_and_region` — real LDR from an unmapped address under strict protections; asserts the full fault header (variant, label, pc, insn word, region, access detail, registers).
+- `describe_region_of_reports_containing_and_nearest_ranges` — containing, between, below-all, above-all region reporting.
+- `protection_text_orders_rwx_flags` — permission triple rendering.
+- `process_abi_call_failed_is_distinct_from_memory_faults` — an ABI failure is not equal to `MemoryOutOfBounds`, carries its label and reason in the fault record.
+- `heap_faults_record_specific_reasons` — heap misuse vs out-of-guest-memory read produce their specific diagnostics.
+
+Validation: `cargo test --offline --workspace` x86-64 Linux: **686 passed / 0 failed / 6 ignored** (12 axml + 6 elf-inspector + 77 native-loader + 577+6i dex-runtime + 1 dex-ffi + 13 native-loader-extra). Workspace warnings are pre-existing (unused imports/variables), none introduced by this batch.
+
+Not device-verified: this batch changes what diagnostics report, not guest-visible semantics — the HCR/Dr. Driving/BB2 constructor still needs a device run to see whether the enriched fault names the true root cause (previous session logs showed only `GuestMemory(MemoryOutOfBounds)`; new runs will show pc/insn/region and, for ABI failures, the exact call and reason). No Swift/Xcode/CI build was run (Linux host).

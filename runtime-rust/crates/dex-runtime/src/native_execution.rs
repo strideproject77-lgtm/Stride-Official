@@ -591,11 +591,15 @@ impl NativeGuestProcess {
                 if dispatch_process_pthread(
                     call_id, &bionic, guest_cpu, guest_memory,
                     threads, next_thread_id, &executable_ranges,
-                ).map_err(|error| { guest_memory.record_fault(format!("process ABI call {} failed: {:?}", call_id, error)); Arm64Error::MemoryOutOfBounds })? {
+                ).map_err(|error| {
+                    guest_memory.record_fault(format!("process ABI call {} failed: {:?}", call_id, error));
+                    Arm64Error::ProcessAbiCallFailed { call_id }
+                })? {
                     return Ok(());
                 }
-                bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|_| {
-                    Arm64Error::UnsupportedInstruction(0xD400_0001u32 | ((call_id as u32) << 5))
+                bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|reason| {
+                    guest_memory.record_fault(format!("Bionic ABI call {} failed: {}", call_id, reason));
+                    Arm64Error::ProcessAbiCallFailed { call_id }
                 })
             },
         );
@@ -856,11 +860,15 @@ impl NativeGuestProcess {
                 if dispatch_process_pthread(
                     call_id, &bionic, guest_cpu, guest_memory,
                     threads, next_thread_id, &executable_ranges,
-                ).map_err(|error| { guest_memory.record_fault(format!("process ABI call {} failed: {:?}", call_id, error)); Arm64Error::MemoryOutOfBounds })? {
+                ).map_err(|error| {
+                    guest_memory.record_fault(format!("process ABI call {} failed: {:?}", call_id, error));
+                    Arm64Error::ProcessAbiCallFailed { call_id }
+                })? {
                     return Ok(());
                 }
-                bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|_| {
-                    Arm64Error::UnsupportedInstruction(0xD400_0001u32 | ((call_id as u32) << 5))
+                bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|reason| {
+                    guest_memory.record_fault(format!("Bionic ABI call {} failed: {}", call_id, reason));
+                    Arm64Error::ProcessAbiCallFailed { call_id }
                 })
             },
         ).map_err(NativeExecutionError::GuestMemory)
@@ -1259,8 +1267,9 @@ impl NativeGuestImage {
             run_aarch64_with_trap_handler(
                 cpu, &mut self.memory, target, instruction_budget,
                 |call_id, guest_cpu, guest_memory| {
-                    bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|_| {
-                        Arm64Error::UnsupportedInstruction(0xD400_0001u32 | ((call_id as u32) << 5))
+                    bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|reason| {
+                        guest_memory.record_fault(format!("Bionic ABI call {} failed: {}", call_id, reason));
+                        Arm64Error::ProcessAbiCallFailed { call_id }
                     })
                 },
             ).map_err(NativeExecutionError::GuestMemory)

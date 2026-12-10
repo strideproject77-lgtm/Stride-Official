@@ -376,7 +376,10 @@ impl BionicEnvironment {
             &mut cpu, memory, target, budget,
             |call_id, guest_cpu, guest_memory| {
                 self.invoke_abi(call_id, guest_cpu, guest_memory)
-                    .map_err(|_| Arm64Error::UnsupportedInstruction(0xD400_0001u32 | ((call_id as u32) << 5)))
+                    .map_err(|reason| {
+                        guest_memory.record_fault(format!("Bionic ABI call {} failed: {}", call_id, reason));
+                        Arm64Error::ProcessAbiCallFailed { call_id }
+                    })
             },
         ).map_err(|error| format!("guest callback at {target:#x} failed: {error:?}"))?;
         if report.stop_reason != crate::arm64_guest::Arm64StopReason::Halted {
@@ -561,8 +564,9 @@ impl BionicEnvironment {
                         callback.function,
                         1_000_000,
                         &mut |nested_id, nested_cpu, nested_memory| {
-                            self.invoke_abi(nested_id, nested_cpu, nested_memory).map_err(|_| {
-                                Arm64Error::UnsupportedInstruction(0xD400_0001u32 | ((nested_id as u32) << 5))
+                            self.invoke_abi(nested_id, nested_cpu, nested_memory).map_err(|reason| {
+                                nested_memory.record_fault(format!("Bionic ABI call {} failed: {}", nested_id, reason));
+                                Arm64Error::ProcessAbiCallFailed { call_id: nested_id }
                             })
                         },
                     ).map_err(|error| format!("__cxa_finalize callback {:#x} failed: {:?}", callback.function, error))?;
@@ -2810,7 +2814,10 @@ mod tests {
         let report = run_aarch64_with_trap_handler(
             &mut cpu, &mut memory, 0x1000, 32,
             |id, guest_cpu, guest_memory| env.invoke_abi(id, guest_cpu, guest_memory)
-                .map_err(|_| Arm64Error::UnsupportedInstruction(0xD4000001 | ((id as u32) << 5))),
+                .map_err(|reason| {
+                    guest_memory.record_fault(format!("Bionic ABI call {} failed: {}", id, reason));
+                    Arm64Error::ProcessAbiCallFailed { call_id: id }
+                }),
         ).unwrap();
 
         assert_eq!(report.stop_reason, crate::arm64_guest::Arm64StopReason::Halted);
@@ -2957,7 +2964,10 @@ mod tests {
             &mut cpu, &mut guest_memory, 0x8000, 8,
             |id, guest_cpu, memory| {
                 env.invoke_abi(id, guest_cpu, memory)
-                    .map_err(|_| Arm64Error::UnsupportedInstruction(0xD400_0001 | ((id as u32) << 5)))
+                    .map_err(|reason| {
+                        memory.record_fault(format!("Bionic ABI call {} failed: {}", id, reason));
+                        Arm64Error::ProcessAbiCallFailed { call_id: id }
+                    })
             },
         ).unwrap();
 
