@@ -416,6 +416,14 @@ impl NativeGuestProcess {
         if modules.is_empty() {
             return Err(NativeExecutionError::DynamicInfo("native process has no loaded modules".into()));
         }
+        for module in modules {
+            if module.mapped_image.is_empty() && module.plan.image_size > 0 {
+                return Err(NativeExecutionError::DynamicInfo(format!(
+                    "module {} staging image was already released; the shared guest process can only be built once per linker",
+                    module.name
+                )));
+            }
+        }
 
         let mut lowest = u64::MAX;
         let mut highest = 0u64;
@@ -739,6 +747,16 @@ impl NativeGuestProcess {
     /// (tpidr_el0, allocated block base). Used by TLS tests and session logging.
     pub fn guest_thread_tls(&self, thread_id: u64) -> Option<(u64, u64)> {
         self.guest_threads.get(&thread_id).map(|thread| (thread.cpu.tpidr_el0, thread.tls_base))
+    }
+
+    /// Approximate host-side residency of this guest process: module images,
+    /// the native stack and the guest heap share one backing Vec, so its
+    /// length is the number of bytes the host actually keeps for this
+    /// process (iOS jetsam accounting works against this Vec). Thread stacks
+    /// and TLS blocks are carved from the same heap and are included once
+    /// allocated.
+    pub fn resident_bytes(&self) -> u64 {
+        self.memory.len() as u64
     }
 
     /// Execute DT_INIT and DT_INIT_ARRAY exactly once in the shared process

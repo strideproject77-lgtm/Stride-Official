@@ -28,7 +28,7 @@ use crate::cocos2dx::Cocos2dxEngineBridge;
 use crate::audio::AudioSession;
 use crate::handler::{LooperCoordinator, RunnableQueue};
 use crate::native_activity::NativeActivityLauncher;
-use crate::native_execution::{NativeGuestImage, NativeGuestProcess, NativeLibraryStage};
+use crate::native_execution::{NativeExecutionError, NativeGuestImage, NativeGuestProcess, NativeLibraryStage};
 use crate::arm64_guest::Arm64Cpu;
 
 /// Maps Android ActivityInfo.screenOrientation constants to the virtual display.
@@ -114,6 +114,14 @@ pub struct AndroidRuntime {
     pub focused_edit_text: Option<u32>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub native_linker: NativeLinker,
+    /// True after finish_native_loading has finalized native materialization
+    /// once (shared process built or fallback chosen, staging images possibly
+    /// released). A second call is a no-op so released staging buffers can
+    /// never be re-read.
+    native_loading_finalized: bool,
+    /// Blocker count recorded by the last finished native loading pass; returned
+    /// again for idempotent repeat calls.
+    last_native_loading_blockers: usize,
     /// Libraries whose dependencies, relocations, constructors, and JNI_OnLoad passed.
     native_library_ready: Arc<Mutex<HashSet<String>>>,
     pub gl_engine: OpenGlEsEngine,
@@ -233,7 +241,19 @@ impl AndroidRuntime {
 
     /// Call once after every package .so has been offered to the linker, so
     /// dependencies loaded later in archive order are not reported as missing.
+    /// The call is idempotent: native staging images may have been released
+    /// after the shared process was built, so a second call returns the
+    /// previous blocker count instead of rebuilding from freed buffers.
     pub fn finish_native_loading(&mut self) -> usize {
+        if self.native_loading_finalized {
+            self.diagnostics.record_detailed(
+                DiagnosticSeverity::Info, "NativeLinker", "NATIVE_LOADING_ALREADY_FINALIZED",
+                "finish_native_loading called again after native materialization completed",
+                None,
+                Some("The second call is ignored; the shared native process and diagnostics from the first call remain authoritative"),
+            );
+            return self.last_native_loading_blockers;
+        }
         if let Ok(mut ready) = self.native_library_ready.lock() {
             ready.clear();
         }
@@ -293,24 +313,51 @@ impl AndroidRuntime {
                 Ok(process) => {
                     // Main thread TP: every export/init/JNI_OnLoad call runs on this CPU.
                     self.native_cpu.tpidr_el0 = process.tls_tp;
+                    // Approximate host residency for this guest process: module
+                    // images + native stack + guest heap share one backing Vec.
+                    let resident = process.resident_bytes();
                     self.diagnostics.record_detailed(
                         DiagnosticSeverity::Info,
                         "NativeExecution",
                         "SHARED_NATIVE_PROCESS_READY",
                         "Built one shared guest address space for the resolved ARM64 native dependency graph",
-                        Some(&format!("modules={}; stack={:#x}..{:#x}; shared Bionic heap enabled",
-                            self.native_linker.loaded_order.len(), process.stack_base, process.stack_top)),
+                        Some(&format!("modules={}; stack={:#x}..{:#x}; shared Bionic heap enabled; guest_resident_bytes={} ({:.1} MiB)",
+                            self.native_linker.loaded_order.len(), process.stack_base, process.stack_top,
+                            resident, resident as f64 / (1024.0 * 1024.0))),
                         Some("Native constructors and JNI_OnLoad will use this process memory; guest-callable JNI callbacks and pthread scheduling remain separately gated"),
                     );
                     self.native_process = Some(process);
+                    // The process owns the mapped bytes now; drop the linker's
+                    // staging copies so native images are resident exactly once
+                    // (iOS jetsam counts both copies otherwise).
+                    let staging = self.native_linker.release_staging_images();
+                    self.diagnostics.record_detailed(
+                        DiagnosticSeverity::Info,
+                        "NativeExecution",
+                        "NATIVE_STAGING_IMAGES_RELEASED",
+                        "Dropped the linker's per-module staging images after the shared process was built",
+                        Some(&format!("released_bytes={} ({:.1} MiB); remaining linker staging_bytes=0",
+                            staging, staging as f64 / (1024.0 * 1024.0))),
+                        Some("Native images are now resident once inside the shared guest process; the guarded per-library isolated fallback is disabled for this package"),
+                    );
                 }
                 Err(error) => {
+                    let staging = self.native_linker.staging_bytes();
+                    let guest_limit = crate::arm64_guest::MAX_GUEST_MEMORY;
+                    let memory_hint = match &error {
+                        NativeExecutionError::GuestMemory(crate::arm64_guest::Arm64Error::MemoryLimit) => format!(
+                            "GuestMemory(MemoryLimit): the process would need more than the {} byte guest budget; staging images total {} bytes",
+                            guest_limit, staging
+                        ),
+                        other => format!("{:?}", other),
+                    };
                     self.diagnostics.record_detailed(
                         DiagnosticSeverity::RuntimeError,
                         "NativeExecution",
                         "SHARED_NATIVE_PROCESS_BUILD_FAILED",
                         "Could not assemble the complete native dependency graph into one process",
-                        Some(&format!("{:?}", error)),
+                        Some(&format!("{} | module staging total {} bytes; guest budget {} bytes",
+                            memory_hint, staging, guest_limit)),
                         Some("The runtime will retain the guarded per-library fallback; cross-DSO execution is not enabled for this package"),
                     );
                 }
@@ -637,6 +684,8 @@ impl AndroidRuntime {
         }
         }
 
+        self.native_loading_finalized = true;
+        self.last_native_loading_blockers = unresolved_modules;
         unresolved_modules
     }
 
@@ -1040,6 +1089,8 @@ impl AndroidRuntime {
             focused_edit_text: None,
             diagnostics: Arc::new(RuntimeDiagnostics::new()),
             native_linker: NativeLinker::new(),
+            native_loading_finalized: false,
+            last_native_loading_blockers: 0,
             native_library_ready,
             gl_engine: OpenGlEsEngine::new(),
             activity_manager: ActivityManager::new(),
@@ -4049,5 +4100,123 @@ fn bitmap_pixels_view(object: &crate::heap::HeapObject, pixel_count: usize) -> O
             }
         }
         _ => None,
+    }
+}
+
+/// A3 memory residency coverage: staging images are dropped once the shared
+/// guest process owns the bytes, the resident size is reported, and a second
+/// finish_native_loading call can never re-read released buffers.
+#[cfg(test)]
+mod native_budget_tests {
+    use super::*;
+    use crate::bionic::LoadedNativeModule;
+    use stride_elf_inspector::{DynamicSymbol, ElfArchitecture, Relocation, RelocationKind};
+    use stride_native_loader::NativeImagePlan;
+
+    fn linkable_module(name: &str) -> LoadedNativeModule {
+        let load_bias = 0x0000_7000_0000_0000u64;
+        LoadedNativeModule {
+            name: name.to_string(),
+            architecture: ElfArchitecture::Aarch64,
+            plan: NativeImagePlan {
+                load_bias,
+                image_virtual_start: 0,
+                image_size: 16,
+                pages: Vec::new(),
+                segment_copies: Vec::new(),
+                architecture: ElfArchitecture::Aarch64,
+                tls_template: None,
+            },
+            mapped_image: vec![0x41; 16],
+            relocations: Vec::new(),
+            dynamic_symbols: vec![
+                DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
+            ],
+            load_bias,
+            exported_symbols: HashMap::new(),
+            needed_libraries: Vec::new(),
+            dynamic_tags: Vec::new(),
+            has_jni_onload: false,
+            jni_onload_address: None,
+            tls_template: None,
+            tls_symbols: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn finish_native_loading_releases_staging_and_reports_residency() {
+        let mut runtime = AndroidRuntime::new("com.stride.test");
+        runtime.native_linker.modules.insert("libok.so".to_string(), linkable_module("libok.so"));
+        runtime.native_linker.loaded_order.push("libok.so".to_string());
+        assert_eq!(runtime.native_linker.staging_bytes(), 16);
+
+        let blockers = runtime.finish_native_loading();
+        assert_eq!(blockers, 0, "fully resolved module graph has no blockers");
+        assert!(runtime.native_process.is_some(), "shared process built");
+        assert_eq!(runtime.native_linker.staging_bytes(), 0, "staging images dropped");
+        assert!(runtime.native_linker.staging_images_released);
+        let resident = runtime.native_process.as_ref().unwrap().resident_bytes();
+        assert!(resident > 0, "resident accounting reports the backing Vec size");
+
+        let snapshot = runtime.diagnostics.snapshot();
+        let ready = snapshot.iter().find(|record| record.code.as_deref() == Some("SHARED_NATIVE_PROCESS_READY"))
+            .expect("process-ready diagnostic recorded");
+        assert!(ready.details.as_deref().unwrap_or("").contains("guest_resident_bytes="),
+            "resident bytes are part of the session log: {:?}", ready.details);
+        let released = snapshot.iter().find(|record| record.code.as_deref() == Some("NATIVE_STAGING_IMAGES_RELEASED"))
+            .expect("release diagnostic recorded");
+        assert!(released.details.as_deref().unwrap_or("").contains("released_bytes=16"),
+            "released byte count is exact: {:?}", released.details);
+    }
+
+    #[test]
+    fn finish_native_loading_is_idempotent_after_staging_release() {
+        let mut runtime = AndroidRuntime::new("com.stride.test");
+        runtime.native_linker.modules.insert("libonce.so".to_string(), linkable_module("libonce.so"));
+        runtime.native_linker.loaded_order.push("libonce.so".to_string());
+        let first = runtime.finish_native_loading();
+        assert_eq!(first, 0);
+        assert!(runtime.native_linker.staging_images_released);
+
+        // A second call must not attempt to rebuild from released buffers.
+        let second = runtime.finish_native_loading();
+        assert_eq!(second, first, "idempotent return of the recorded blocker count");
+        let snapshot = runtime.diagnostics.snapshot();
+        assert!(snapshot.iter().any(|record| record.code.as_deref() == Some("NATIVE_LOADING_ALREADY_FINALIZED")),
+            "repeat finalization is logged, not silently ignored");
+        let release_count = snapshot.iter()
+            .filter(|record| record.code.as_deref() == Some("NATIVE_STAGING_IMAGES_RELEASED"))
+            .count();
+        assert_eq!(release_count, 1, "images are released exactly once");
+        assert!(runtime.native_process.is_some(), "the process from the first call is kept");
+    }
+
+    #[test]
+    fn memory_limit_process_failure_names_budget_and_staging_totals() {
+        let mut runtime = AndroidRuntime::new("com.stride.test");
+        // A module whose staged image is bigger than the guest budget: building
+        // one process for it must fail with the exact numbers in the log.
+        let load_bias = 0x0000_7000_0000_0000u64;
+        let oversized = {
+            let mut module = linkable_module("libhuge.so");
+            module.mapped_image = vec![0u8; crate::arm64_guest::MAX_GUEST_MEMORY + 4096];
+            module.plan.image_size = module.mapped_image.len() as u64;
+            module
+        };
+        let staged = oversized.mapped_image.len() as u64;
+        runtime.native_linker.modules.insert("libhuge.so".to_string(), oversized);
+        runtime.native_linker.loaded_order.push("libhuge.so".to_string());
+
+        let blockers = runtime.finish_native_loading();
+        assert_eq!(blockers, 0, "no unresolved dependencies; the failure is the size");
+        assert!(runtime.native_process.is_none(), "process build must fail closed");
+        assert!(!runtime.native_linker.staging_images_released, "nothing is released on failure");
+        let snapshot = runtime.diagnostics.snapshot();
+        let failure = snapshot.iter().find(|record| record.code.as_deref() == Some("SHARED_NATIVE_PROCESS_BUILD_FAILED"))
+            .expect("build failure recorded");
+        let details = failure.details.as_deref().unwrap_or("");
+        assert!(details.contains("MemoryLimit"), "names the exact error: {details}");
+        assert!(details.contains(&format!("staging images total {}", staged)), "names the staging total: {details}");
+        assert!(details.contains(&format!("guest budget {}", crate::arm64_guest::MAX_GUEST_MEMORY)), "names the budget: {details}");
     }
 }

@@ -2131,3 +2131,24 @@ Tests added (15, all real-input assertions; workspace 701 passed / 0 failed / 6 
 Also fixed two real bugs found while writing the tests: the test ELF's `set_counter` originally clobbered the AAPCS argument register (x0) with the GOT value — rewritten to keep x0 untouched; one ADD encoding (0x8B030061 vs 0x8B030021) was mis-encoded and would have faulted — both now verified by execution.
 
 Not device-verified: TLS semantics are proven by unit tests with real ELF bytes and real guest execution, but no on-device app run has exercised it yet (HCR/Dr. Driving/BB2 constructors may or may not need TLS — the enriched A1 fault records from Update 28 will now name TLS relocations explicitly if they were the blocker). Symbol versioning (DT_VERSYM/DT_VERDEF) is deliberately not modeled: bionic itself does not version app-library symbols; if a real device log shows a versioned-symbol failure, that will be implemented from the log. JIT-less execution only; no Swift/Xcode/CI build was run (Linux host). `cargo check -p stride-dex-runtime --target aarch64-apple-ios`: 0 errors.
+
+## Update 30 (runtime) — A3 memory batch 1: staging-image release, resident-bytes reporting, idempotent native finalization
+
+A3 target: keep iOS residency low and make every memory decision visible in the session log. This batch removes the biggest duplication: until now the NativeLinker kept a full staging copy of every module image forever, even after the shared guest process had been built with its own copy — native images were resident twice (on a ~80 MiB engine library that is exactly the second copy that gets Stride killed by jetsam).
+
+What changed:
+
+- **bionic.rs**: `NativeLinker::staging_bytes()` (exact sum of staging image sizes), `NativeLinker::release_staging_images()` (drops every per-module staging buffer, returns the released byte count, sets `staging_images_released`). Rebuilding the shared process from a released linker fails closed with `module X staging image was already released; the shared guest process can only be built once per linker`.
+- **native_execution.rs**: `from_modules` rejects released images up front (clear `DynamicInfo` instead of a confusing size-mismatch); `NativeGuestProcess::resident_bytes()` reports the backing Vec size — module images + native stack + guest heap + TLS blocks share that one allocation, so it is the host-side residency jetsam counts.
+- **launcher.rs** (`finish_native_loading`):
+  - On successful shared-process build: logs `guest_resident_bytes=N (x MiB)` inside SHARED_NATIVE_PROCESS_READY, then releases the linker's staging copies and logs `NATIVE_STAGING_IMAGES_RELEASED released_bytes=N`. Native images are now resident exactly once per package.
+  - On build failure with `GuestMemory(MemoryLimit)`: the diagnostic names the exact error, the module staging total and the `MAX_GUEST_MEMORY` budget, so a device log says what to shrink instead of just "MemoryLimit".
+  - `finish_native_loading` is now idempotent (finalized flag + recorded blocker count). A second call logs `NATIVE_LOADING_ALREADY_FINALIZED` and returns the recorded count; it can never rebuild from freed buffers. Required for safety once release exists, because FFI may call it more than once per import.
+
+Tests added (5; workspace 706 passed / 0 failed / 6 ignored, x86-64 Linux):
+- launcher (3): a fully resolved module graph releases staging exactly once, `guest_resident_bytes=` appears in the session log, and the second finish call is a logged no-op with the process kept; an image larger than the guest budget fails the build with MemoryLimit and the log names the staging total and budget.
+- bionic (2): release drops buffers and blocks rebuilds with the exact error; oversized staging totals are counted and released exactly.
+
+DEX raw bytes were audited and are NOT retained (methods are parsed into owned `code_units`), so no DEX-side duplication exists to fix; the remaining A3 items (streaming/lazy ELF mapping for very large single images, and a per-package budget across DEX+assets+native) are still open and will be driven by the new resident-bytes numbers in device logs.
+
+Not device-verified: byte counts and diagnostics are proven by unit tests; the actual iOS jetsam improvement must be measured on a device (Subway Surfers is the jetsam case in the handoff). No Swift/Xcode/CI build was run (Linux host).

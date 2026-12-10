@@ -1671,6 +1671,10 @@ pub struct NativeLinker {
     pub tls_layout: HashMap<String, (u64, u64, u64)>,
     /// Total bytes of all module TLS blocks (the negative-offset area below TP).
     pub tls_total_size: u64,
+    /// Set once the shared guest process has been built and this linker's
+    /// per-module staging buffers were dropped; any later use of a staging
+    /// image fails with a clear error instead of a confusing size mismatch.
+    pub staging_images_released: bool,
     next_guest_base: u64,
 }
 
@@ -1703,6 +1707,7 @@ impl NativeLinker {
             tlsdesc_resolvers: HashMap::new(),
             tls_layout: HashMap::new(),
             tls_total_size: 0,
+            staging_images_released: false,
             next_guest_base: 0x0000_7000_0000_0000,
         }
     }
@@ -1972,6 +1977,32 @@ impl NativeLinker {
         }
 
         Ok(self.modules.get(soname).unwrap())
+    }
+
+    /// Sum of all per-module staging image sizes currently held by this linker.
+    /// These buffers are the host-side copy that doubles native memory until
+    /// the shared guest process has been built.
+    pub fn staging_bytes(&self) -> u64 {
+        self.modules.values()
+            .map(|module| module.mapped_image.len() as u64)
+            .try_fold(0u64, |total, bytes| total.checked_add(bytes))
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Drop every per-module staging image buffer after the shared guest
+    /// process has been built (the process memory owns the mapped bytes by
+    /// then). This halves the runtime's native-image residency on iOS, where
+    /// a duplicate 80 MiB module copy is what gets Stride killed by jetsam.
+    /// Rebuilding the shared process afterwards fails closed: call this only
+    /// when the process build succeeded.
+    pub fn release_staging_images(&mut self) -> u64 {
+        let mut released = 0u64;
+        for module in self.modules.values_mut() {
+            released = released.saturating_add(module.mapped_image.len() as u64);
+            module.mapped_image = Vec::new();
+        }
+        self.staging_images_released = true;
+        released
     }
 
     /// Resolves an undefined symbol through the requester's DT_NEEDED closure first,
@@ -4137,5 +4168,72 @@ mod bionic_tls_tests {
         let thread_counter = thread_tp.wrapping_add((4 - 32) as u64);
         assert_eq!(process.memory.read_u32(thread_counter).unwrap(), 0x1122_3344,
             "per-thread template copy, not the main thread's value 0x55AA66BB");
+    }
+}
+
+/// A3 staging-image release coverage.
+#[cfg(test)]
+mod staging_release_tests {
+    use super::*;
+    use crate::native_execution::NativeExecutionError;
+    use crate::native_process_linker::build_native_guest_process;
+    use stride_native_loader::NativeImagePlan;
+
+    fn module(name: &str) -> LoadedNativeModule {
+        let load_bias = 0x0000_7000_0000_0000u64;
+        LoadedNativeModule {
+            name: name.to_string(),
+            architecture: ElfArchitecture::Aarch64,
+            plan: NativeImagePlan { load_bias, image_virtual_start: 0, image_size: 16, pages: Vec::new(), segment_copies: Vec::new(), architecture: ElfArchitecture::Aarch64, tls_template: None },
+            mapped_image: vec![0x42; 16],
+            relocations: Vec::new(),
+            dynamic_symbols: Vec::new(),
+            load_bias,
+            exported_symbols: HashMap::new(),
+            needed_libraries: Vec::new(),
+            dynamic_tags: Vec::new(),
+            has_jni_onload: false,
+            jni_onload_address: None,
+            tls_template: None,
+            tls_symbols: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn release_staging_images_drops_buffers_and_blocks_rebuilds() {
+        let mut linker = NativeLinker::new();
+        linker.modules.insert("liba.so".to_string(), module("liba.so"));
+        linker.modules.insert("libb.so".to_string(), module("libb.so"));
+        linker.loaded_order.push("liba.so".to_string());
+        linker.loaded_order.push("libb.so".to_string());
+        assert_eq!(linker.staging_bytes(), 32);
+
+        // A process built before the release owns the bytes and reports residency.
+        let process = build_native_guest_process(&linker).expect("process builds");
+        assert!(process.resident_bytes() >= 32);
+
+        let released = linker.release_staging_images();
+        assert_eq!(released, 32, "exact released byte count");
+        assert_eq!(linker.staging_bytes(), 0);
+        assert!(linker.staging_images_released);
+        assert!(linker.modules["liba.so"].mapped_image.is_empty());
+
+        // Rebuilding from released buffers fails closed with a clear reason.
+        let error = build_native_guest_process(&linker).unwrap_err();
+        assert!(matches!(error, NativeExecutionError::DynamicInfo(ref message)
+            if message.contains("staging image was already released")), "{error:?}");
+    }
+
+    #[test]
+    fn release_reports_saturating_totals_for_oversized_images() {
+        let mut linker = NativeLinker::new();
+        let mut huge = module("libhuge.so");
+        huge.mapped_image = vec![0u8; 64 * 1024 * 1024];
+        huge.plan.image_size = huge.mapped_image.len() as u64;
+        linker.modules.insert("libhuge.so".to_string(), huge);
+        linker.loaded_order.push("libhuge.so".to_string());
+        assert_eq!(linker.staging_bytes(), 64 * 1024 * 1024);
+        let released = linker.release_staging_images();
+        assert_eq!(released, 64 * 1024 * 1024);
     }
 }
