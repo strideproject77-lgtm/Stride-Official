@@ -155,3 +155,29 @@ Decoder bugs fixed in `arm64_guest.rs`:
 Not implemented: NEON vector arithmetic/permutes/DUP/INS/MOVI, LSE atomics,
 half-precision FP, PAC-authenticated returns. No local compile or test run was
 possible for this change; it is unverified until the Rust workspace tests pass in CI.
+
+### LSE atomics (2026-12-09)
+
+Implemented in `arm64_ext.rs` (executed only after every existing decoder
+failed to match, so no previously-working instruction can change behaviour):
+
+- Atomic memory operations: LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN,
+  LDUMAX, LDUMIN and SWP, each in B/H/W/X sizes with the optional A / L / AL
+  ordering suffixes.
+- CAS family: CAS, CASA, CASL, CASAL in B/H/W/X.
+- Semantics: the destination register always receives the OLD memory value,
+  zero-extended from the access size. Signed min/max compare sign-extended
+  values at the access size; the returned value is still zero-extended (per
+  the architectural pseudocode, as confirmed by QEMU's upstream fix for
+  8/16-bit LDSMIN/LDSMAX writeback). CAS writes Rt's low bits back only when
+  memory equals Rs truncated to the access size, and Rt always receives the
+  old value.
+- Acquire (bit 23) and release (bit 22) bits are accepted but do not change
+  single-interpreter execution ordering, matching the TCG model where atomic
+  primitives are full barriers.
+- Encodings were taken from the LLVM armv8.1a-lse.s test-suite encodings and
+  cross-verified with Capstone and Unicorn where those tools support them;
+  all regression tests use those exact instruction words.
+- Still failing closed: CASP (128-bit pair compare-and-swap), LDAPR/LDAPRB/
+  LDAPRH (RCpc loads, o3_opc = 1100), LDRAA/LDRAB, and the undefined
+  o3_opc slots.
