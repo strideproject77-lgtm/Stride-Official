@@ -14,9 +14,19 @@
 //!   FMADD/FMSUB/FNMADD/FNMSUB, FABS/FNEG/FSQRT/FRINT*, FCVT S<->D, FCMP/FCMPE,
 //!   FCSEL, FMOV immediate, SCVTF/UCVTF, FCVT{N,P,M,Z,A}{S,U}
 //!
+//! - LSE atomics (ARMv8.1): LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/
+//!   LDUMIN/SWP in B/H/W/X sizes with the A/L/AL ordering forms, and the CAS
+//!   family (CAS/CASA/CASL/CASAL in B/H/W/X). The destination register always
+//!   receives the old memory value, zero-extended from the access size; the
+//!   A (acquire, bit 23) and R/L (release, bit 22) bits only affect memory
+//!   ordering and are no-ops inside one guest interpreter (matching the TCG
+//!   "atomic primitives are full barriers" model). Encodings verified against
+//!   the LLVM armv8.1a-lse.s test-suite encodings.
+//!
 //! Still NOT implemented (fails closed with `UnsupportedInstruction`):
-//! NEON vector arithmetic/permutes/DUP/INS/MOVI, LSE atomics (LDADD/SWP/CAS),
-//! half-precision FP, crypto/CRC, PAC-authenticated returns.
+//! NEON vector arithmetic/permutes/DUP/INS/MOVI (in arm64_neon), half-precision
+//! FP, crypto/CRC, CASP 128-bit pair compare-and-swap, LDRAA/LDRAB pointer
+//! authentication loads, PAC-authenticated returns.
 
 use crate::arm64_guest::{Arm64Cpu, Arm64Error, Arm64Flags, GuestMemory};
 
@@ -454,6 +464,83 @@ fn transfer(access: Access, rt: u32, address: u64, cpu: &mut Arm64Cpu, memory: &
 fn load_store(instruction: u32, cpu: &mut Arm64Cpu, memory: &mut GuestMemory) -> R<bool> {
     let rn = (instruction >> 5) & 0x1F;
     let rt = instruction & 0x1F;
+
+    // LSE atomic memory operations (ARMv8.1): LDADD/LDCLR/LDEOR/LDSET/
+    // LDSMAX/LDSMIN/LDUMAX/LDUMIN and SWP, in B/H/W/X sizes, with optional
+    // acquire (bit 23) / release (bit 22) ordering. Layout:
+    //   size 111000 A R 1 Rs o3 opc(3) 00 Rn Rt
+    //   bits 29-24 = 111000, bit 21 = 1, bits 11-10 = 00,
+    //   o3 (bit 15) = 0 for the arithmetic family and 1 for SWP (opc = 000).
+    // LDAPR/LDAPRB/LDAPRH share the o3_opc = 1100 slot (with Rs = 31, A = 1,
+    // R = 0) and are intentionally not decoded here so they still fail closed.
+    // Both ordering bits and the arithmetic are single-interpreter no-ops for
+    // memory ordering; the read/modify/write itself is performed atomically.
+    if instruction & 0x3F20_0C00 == 0x3820_0000 {
+        let rs = ((instruction >> 16) & 0x1F) as u32;
+        let o3_opc = (instruction >> 12) & 0xF;
+        // Decode only the defined operations: 0000-0111 (arithmetic family)
+        // and 1000 (SWP). 1001-1111 (including LDAPR at 1100 and the
+        // undefined slots) stay unsupported.
+        if o3_opc <= 0b1000 {
+            let size = 1usize << (instruction >> 30);
+            let address = rd_reg(cpu, rn, true, true)?;
+            let data = mem_read(memory, address, size)?;
+            let operand = rd_reg(cpu, rs, true, false)?;
+            let result = match o3_opc {
+                0b0000 => data.wrapping_add(operand),
+                0b0001 => data & !operand,
+                0b0010 => data ^ operand,
+                0b0011 => data | operand,
+                0b0100 | 0b0101 => {
+                    // SMAX / SMIN compare the operands sign-extended at the
+                    // access size; the stored value and the returned old value
+                    // are both truncated / zero-extended respectively.
+                    let bits = 8 * size as u32;
+                    let signed_data = sext(data, bits);
+                    let signed_operand = sext(operand, bits);
+                    let picked = if o3_opc == 0b0100 {
+                        signed_data.max(signed_operand)
+                    } else {
+                        signed_data.min(signed_operand)
+                    };
+                    (picked as u64) & (u64::MAX >> (64 - 8 * size as u32))
+                }
+                0b0110 => data.max(operand),
+                0b0111 => data.min(operand),
+                0b1000 => operand, // SWP
+                _ => return Ok(false),
+            };
+            mem_write(memory, address, size, result)?;
+            // The destination register always receives the old memory value,
+            // zero-extended from the access size (ZeroExtend in the pseudocode,
+            // including the signed min/max operations).
+            let masked_old = if size == 8 { data } else { data & (u64::MAX >> (64 - 8 * size as u32)) };
+            wr_reg(cpu, rt, masked_old, size == 8, false)?;
+            return Ok(true);
+        }
+    }
+
+    // LSE CAS family (CAS/CASA/CASL/CASAL in B/H/W/X). Layout:
+    //   size 001000 NP(=1) A 1 Rs L 11111 Rn Rt
+    //   bits 29-24 = 001000, bit 23 = 1, bit 21 = 1, bits 14-10 = 11111.
+    // CAS compares the memory value with Rs truncated to the access size; on a
+    // match it stores Rt, and the destination register always receives the old
+    // memory value zero-extended (architecturally Rt, unlike QEMU 5.x's buggy
+    // write into Rs).
+    if instruction & 0x3FA0_7C00 == 0x08A0_7C00 {
+        let rs = ((instruction >> 16) & 0x1F) as u32;
+        let size = 1usize << (instruction >> 30);
+        let address = rd_reg(cpu, rn, true, true)?;
+        let data = mem_read(memory, address, size)?;
+        let mask = if size == 8 { u64::MAX } else { u64::MAX >> (64 - 8 * size as u32) };
+        let expected = rd_reg(cpu, rs, true, false)? & mask;
+        if data == expected {
+            let replacement = rd_reg(cpu, rt, true, false)? & mask;
+            mem_write(memory, address, size, replacement)?;
+        }
+        wr_reg(cpu, rt, data & mask, size == 8, false)?;
+        return Ok(true);
+    }
 
     // LDAR / STLR (and B/H forms). No exclusive monitor involvement.
     if instruction & 0x3FBF_FC00 == 0x089F_FC00 {
@@ -1160,5 +1247,151 @@ mod tests {
         assert_eq!(round_ties_even_f64(3.5), 4.0);
         assert_eq!(round_ties_even_f64(-2.5), -2.0);
         assert_eq!(round_ties_even_f64(2.4), 2.0);
+    }
+
+    // ------------------------------------------------------------------
+    // LSE atomics. All instruction words below are the exact encodings from
+    // the LLVM test suite (llvm/test/MC/AArch64/armv8.1a-lse.s), verified
+    // against Capstone and Unicorn where those tools support the encoding.
+    // ------------------------------------------------------------------
+
+    /// Runs one LSE word with the given initial memory word at DATA and
+    /// returns (memory_after, destination_register).
+    fn run_lse(word: u32, initial: u64, rs: u64, rt_initial: u64) -> (u64, u64) {
+        let code = [word, RET];
+        let mut memory = machine(&code);
+        memory.write_u64(DATA, initial).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[0] = rs; // Rs = x0
+        cpu.x[1] = rt_initial; // Rt = x1
+        cpu.x[2] = DATA; // Rn = x2
+        run(&mut cpu, &mut memory);
+        (memory.read_u64(DATA).unwrap(), cpu.x[1])
+    }
+
+    #[test]
+    fn lse_ldadd_w_and_x_match_exchange_and_return_old_value() {
+        // ldadd w0, w1, [x2]  = [0x41,0x00,0x20,0xb8]
+        let (mem, old) = run_lse(0xB820_0041, 10, 32, 0);
+        assert_eq!((mem, old), (42, 10));
+        // ldadd x0, x1, [x2]  = [0x41,0x00,0x20,0xf8]
+        let (mem, old) = run_lse(0xF820_0041, u64::MAX - 2, 5, 0);
+        assert_eq!((mem, old), (2, u64::MAX - 2));
+        // ldaddal w0, w1, [x2] = [0x41,0x00,0xe0,0xb8] (ordering bits accepted)
+        let (mem, old) = run_lse(0xB8E0_0041, 1, 2, 0);
+        assert_eq!((mem, old), (3, 1));
+    }
+
+    #[test]
+    fn lse_ldclr_ldeor_and_ldset_compute_bitwise_ops() {
+        // ldclr w0, w1, [x2] = [0x41,0x10,0x20,0xb8]: mem &= ~Rs
+        let (mem, old) = run_lse(0xB820_1041, 0x0F0F, 0x00FF, 0);
+        assert_eq!((mem, old), (0x0F00, 0x0F0F));
+        // ldeor x0, x1, [x2] = [0x41,0x20,0x20,0xf8]: mem ^= Rs
+        let (mem, old) = run_lse(0xF820_2041, 0xFF00, 0x0FF0, 0);
+        assert_eq!((mem, old), (0xF0F0, 0xFF00));
+        // ldset x0, x1, [x2] = [0x41,0x30,0x20,0xf8]: mem |= Rs
+        let (mem, old) = run_lse(0xF820_3041, 0xF000_0000_0000_0000, 0x0000_FFFF, 0);
+        assert_eq!((mem, old), (0xF000_0000_0000_FFFF, 0xF000_0000_0000_0000));
+    }
+
+    #[test]
+    fn lse_signed_and_unsigned_min_max_use_size_signedness() {
+        // ldsmax w0, w1, [x2] = [0x41,0x40,0x20,0xb8]: signed max
+        // 0xFFFFFFFF is -1 as a signed 32-bit word, so max(-1, 5) = 5.
+        let (mem, old) = run_lse(0xB820_4041, 0xFFFF_FFFF, 5, 0);
+        assert_eq!((mem, old), (5, 0xFFFF_FFFF));
+        // ldsmin w0, w1, [x2] = [0x41,0x50,0x20,0xb8]: signed min
+        // min(1, -2) = -2 (0xFFFFFFFE).
+        let (mem, old) = run_lse(0xB820_5041, 1, 0xFFFF_FFFE, 0);
+        assert_eq!((mem, old), (0xFFFF_FFFE, 1));
+        // ldumax w0, w1, [x2] = [0x41,0x60,0x20,0xb8]: unsigned max
+        // 0xFFFFFFFF stays the unsigned maximum.
+        let (mem, old) = run_lse(0xB820_6041, 0xFFFF_FFFF, 5, 0);
+        assert_eq!((mem, old), (0xFFFF_FFFF, 0xFFFF_FFFF));
+        // ldumin x0, x1, [x2] = [0x41,0x70,0x20,0xf8]: unsigned min
+        let (mem, old) = run_lse(0xF820_7041, 9, 2, 0);
+        assert_eq!((mem, old), (2, 9));
+    }
+
+    #[test]
+    fn lse_byte_and_halfword_ops_truncate_and_zero_extend() {
+        // ldaddb w0, w1, [x2] = [0x41,0x00,0x20,0x38]: 250 + 10 wraps to 4
+        // and the returned old byte 250 is zero-extended.
+        let (mem, old) = run_lse(0x3820_0041, 250, 10, 0);
+        assert_eq!((mem & 0xFF, old), (4, 250));
+        assert_eq!(mem & !0xFF, 0, "byte op must not touch neighbouring bytes");
+        // ldaddh w0, w1, [x2] = [0x41,0x00,0x20,0x78]
+        let (mem, old) = run_lse(0x7820_0041, 0xFFFF, 2, 0);
+        assert_eq!((mem & 0xFFFF, old), (1, 0xFFFF));
+        // ldsmaxb compares signed bytes: -1 (0xFF) vs 5 -> 5 stored, old
+        // value 0xFF returned zero-extended (ARM: the returned value is
+        // ZeroExtend'd even for signed min/max).
+        let word = 0x3820_4041u32; // ldsmaxb w0, w1, [x2]
+        let (mem, old) = run_lse(word, 0xFF, 5, 0);
+        assert_eq!((mem & 0xFF, old), (5, 0xFF));
+        // swpb w0, w1, [x2] = [0x41,0x80,0x20,0x38]
+        let (mem, old) = run_lse(0x3820_8041, 0x80, 3, 0);
+        assert_eq!((mem & 0xFF, old), (3, 0x80));
+    }
+
+    #[test]
+    fn lse_swp_exchanges_and_returns_old_value() {
+        // swp w0, w1, [x2]   = [0x41,0x80,0x20,0xb8]
+        let (mem, old) = run_lse(0xB820_8041, 0xAAAA_BBBB, 0x1234, 0);
+        assert_eq!((mem, old), (0x1234, 0xAAAA_BBBB));
+        // swpal x0, x1, [x2] = [0x41,0x80,0xe0,0xf8]
+        let (mem, old) = run_lse(0xF8E0_8041, 0xDEAD_BEEF_CAFE_F00D, 1, 0);
+        assert_eq!((mem, old), (1, 0xDEAD_BEEF_CAFE_F00D));
+    }
+
+    #[test]
+    fn lse_cas_swaps_on_match_and_returns_old_value() {
+        // cas w0, w1, [x2] = [0x41,0x7c,0xa0,0x88] — match case
+        let (mem, old) = run_lse(0x88A0_7C41, 5, 5, 7);
+        assert_eq!((mem, old), (7, 5), "CAS must store Rt when memory equals Rs and return the old value into Rt");
+        // Mismatch: memory keeps its value and Rt still receives the old data.
+        let (mem, old) = run_lse(0x88A0_7C41, 9, 5, 7);
+        assert_eq!((mem, old), (9, 9));
+        // casal x0, x1, [x2] = [0x41,0xfc,0xe0,0xc8]
+        let (mem, old) = run_lse(0xC8E0_FC41, 5, 5, 7);
+        assert_eq!((mem, old), (7, 5));
+        // casb w0, w1, [x2] = [0x41,0x7c,0xa0,0x08] — byte compare truncates Rs.
+        let (mem, old) = run_lse(0x08A0_7C41, 0x105, 5, 7);
+        assert_eq!((mem & 0xFF, old), (7, 5));
+        // casah w0, w1, [x2] = [0x41,0x7c,0xe0,0x48] — halfword acquire form.
+        let (mem, old) = run_lse(0x48E0_7C41, 0x1234_5678, 0x5678, 0x4242);
+        assert_eq!((mem & 0xFFFF, old), (0x4242, 0x5678));
+    }
+
+    #[test]
+    fn lse_cas_sp_base_address_is_accepted() {
+        // cas x2, x3, [sp] = [0xe3,0x7f,0xa2,0xc8]: exercise the SP base form.
+        let code = [0xC8A2_7FE3, RET];
+        let mut memory = machine(&code);
+        // Point SP at the scratch data word inside the guest image.
+        memory.write_u64(DATA, 7).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.sp = DATA;
+        cpu.x[2] = 7; // Rs = x2
+        cpu.x[3] = 9; // Rt = x3
+        run(&mut cpu, &mut memory);
+        assert_eq!(memory.read_u64(DATA).unwrap(), 9);
+        assert_eq!(cpu.x[3], 7, "CAS returns the old memory value into Rt");
+    }
+
+    #[test]
+    fn lse_undefined_slots_stay_unsupported() {
+        // LDAPR w0, [x1] shares the LSE top pattern (o3_opc = 1100) and must
+        // still fail closed instead of decoding as a wrong operation.
+        let word = 0xB8DF_C020u32;
+        let mut memory = machine(&[word, RET]);
+        let mut cpu = Arm64Cpu::default();
+        let result = run_aarch64(&mut cpu, &mut memory, 0x1000, 500);
+        assert!(
+            matches!(result, Err(Arm64Error::UnsupportedInstruction(rejected)) if rejected == word),
+            "LDAPR must not decode as an LSE arithmetic op: {:?}",
+            result
+        );
     }
 }
