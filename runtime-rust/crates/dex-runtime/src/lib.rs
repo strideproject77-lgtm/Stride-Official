@@ -13,6 +13,7 @@ pub mod sync;
 pub mod exceptions;
 pub mod jni;
 pub mod native_symbols;
+pub mod font_metrics;
 pub mod framework;
 pub mod interpreter;
 pub mod loader;
