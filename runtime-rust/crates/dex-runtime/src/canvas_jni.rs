@@ -47,6 +47,37 @@ fn append(env: &mut JniEnv<'_>, canvas: u32, kind: i32, values: &[Value]) -> Res
     Ok(())
 }
 
+/// Appends one drawText command from any of the drawText overloads. The
+/// string form is read through the runtime's CharSequence/String reader so
+/// String, CharSequence and converted char[] text all render identically.
+fn draw_text_record(
+    env: &mut JniEnv<'_>,
+    canvas: u32,
+    text: Value,
+    x: f32,
+    y: f32,
+    paint: Value,
+) -> Result<(), String> {
+    let paint_id = paint.as_object().filter(|id| *id != 0)
+        .ok_or("Canvas.drawText Paint is null")?;
+    let color = env.get_object_field(paint_id, "mColor")?;
+    let size = env.get_object_field(paint_id, "mTextSize")?;
+    let align = env.get_object_field(paint_id, "mTextAlignObject")?.as_object()
+        .and_then(|id| env.get_object_field(id, "name").ok().and_then(|value| value.as_object()))
+        .and_then(|id| env.get_string_utf(id).ok().map(str::to_owned))
+        .or_else(|| env.get_object_field(paint_id, "mTextAlignObject").ok()
+            .and_then(|value| value.as_object())
+            .and_then(|id| env.get_object_field(id, "mName").ok().and_then(|value| value.as_object()))
+            .and_then(|id| env.get_string_utf(id).ok().map(str::to_owned)))
+        .unwrap_or_else(|| "LEFT".to_owned());
+    let align_code = match align.as_str() { "CENTER" => 1, "RIGHT" => 2, _ => 0 };
+    let typeface = env.get_object_field(paint_id, "mTypeface").unwrap_or(Value::Null);
+    append(env, canvas, 3, &[
+        text, Value::Float(x), Value::Float(y),
+        color, size, Value::Int(align_code), typeface,
+    ])
+}
+
 fn register(registry: &mut JniNativeRegistry) {
     for prototype in ["()V", "(Landroid/graphics/Bitmap;)V"] {
         registry.register("Landroid/graphics/Canvas;", "<init>", prototype, |env, args| {
@@ -116,23 +147,42 @@ fn register(registry: &mut JniNativeRegistry) {
     registry.register("Landroid/graphics/Canvas;", "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V", |env, args| {
         let canvas = receiver(args)?;
         let text = args.get(1).copied().unwrap_or(Value::Null);
-        let paint = args.get(4).and_then(Value::as_object).ok_or("Canvas.drawText Paint is null")?;
-        let color = env.get_object_field(paint, "mColor")?;
-        let size = env.get_object_field(paint, "mTextSize")?;
-        let align = env.get_object_field(paint, "mTextAlignObject")?.as_object()
-            .and_then(|id| env.get_object_field(id, "name").ok().and_then(|value| value.as_object()))
-            .and_then(|id| env.get_string_utf(id).ok().map(str::to_owned))
-            .or_else(|| env.get_object_field(paint, "mTextAlignObject").ok()
-                .and_then(|value| value.as_object())
-                .and_then(|id| env.get_object_field(id, "mName").ok().and_then(|value| value.as_object()))
-                .and_then(|id| env.get_string_utf(id).ok().map(str::to_owned)))
-            .unwrap_or_else(|| "LEFT".to_owned());
-        let align_code = match align.as_str() { "CENTER" => 1, "RIGHT" => 2, _ => 0 };
-        let typeface = env.get_object_field(paint, "mTypeface").unwrap_or(Value::Null);
-        append(env, canvas, 3, &[
-            text, Value::Float(float(args, 2)), Value::Float(float(args, 3)),
-            color, size, Value::Int(align_code), typeface,
-        ])?;
+        draw_text_record(env, canvas, text, float(args, 2), float(args, 3), args.get(4).copied().unwrap_or(Value::Null))?;
+        Ok(None)
+    });
+    // drawText(CharSequence, ...) renders the string form of the sequence.
+    registry.register("Landroid/graphics/Canvas;", "drawText", "(Ljava/lang/CharSequence;FFLandroid/graphics/Paint;)V", |env, args| {
+        let canvas = receiver(args)?;
+        let text = args.get(1).copied().unwrap_or(Value::Null);
+        draw_text_record(env, canvas, text, float(args, 2), float(args, 3), args.get(4).copied().unwrap_or(Value::Null))?;
+        Ok(None)
+    });
+    // drawText(char[] text, int index, int count, float x, float y, Paint).
+    registry.register("Landroid/graphics/Canvas;", "drawText", "([CIIFFLandroid/graphics/Paint;)V", |env, args| {
+        let canvas = receiver(args)?;
+        let array = args.get(1).and_then(Value::as_object)
+            .filter(|id| *id != 0).ok_or("Canvas.drawText char[] is null")?;
+        let length = env.heap.array_length(array)
+            .map_err(|error| format!("Canvas.drawText char[] lookup failed: {:?}", error))?;
+        let start = int(args, 2, 0);
+        let count = int(args, 3, 0);
+        if start < 0 || count < 0 || (start as usize).saturating_add(count as usize) > length {
+            return Err(format!(
+                "java.lang.IndexOutOfBoundsException: drawText [{}, {}+{}) of {}",
+                start, count, start, length
+            ));
+        }
+        let mut text = String::with_capacity(count as usize);
+        for index in start..start.saturating_add(count) {
+            match env.heap.get_array_element(array, index as i32)
+                .map_err(|error| format!("Canvas.drawText char[] read failed: {:?}", error))? {
+                Value::Int(unit) => text.push(char::from_u32(unit as u32).unwrap_or('\u{FFFD}')),
+                other => return Err(format!("Canvas.drawText char[] element is not a char: {:?}", other)),
+            }
+        }
+        let rendered = env.heap.allocate_string(&text)
+            .map_err(|error| format!("Canvas.drawText text allocation failed: {:?}", error))?;
+        draw_text_record(env, canvas, Value::Object(rendered), float(args, 4), float(args, 5), args.get(6).copied().unwrap_or(Value::Null))?;
         Ok(None)
     });
     registry.register("Landroid/graphics/Canvas;", "drawBitmap", "(Landroid/graphics/Bitmap;FFLandroid/graphics/Paint;)V", |env, args| {
@@ -350,6 +400,71 @@ mod tests {
         ]).unwrap();
         assert_eq!(heap.get_instance_field(canvas, "mStrideCommand0Arg6").unwrap(),
             Value::Int(0xffabcdefu32 as i32));
+    }
+
+    #[test]
+    fn draw_text_char_array_overload_records_the_same_command_as_the_string_form() {
+        let mut registry = JniNativeRegistry::new();
+        register(&mut registry);
+        let mut heap = ManagedHeap::default();
+        let canvas = heap.allocate_instance("Landroid/graphics/Canvas;").unwrap();
+        let paint = heap.allocate_instance("Landroid/graphics/Paint;").unwrap();
+        heap.set_instance_field(paint, "mColor", Value::Int(0xff112233u32 as i32)).unwrap();
+        heap.set_instance_field(paint, "mTextSize", Value::Float(18.0)).unwrap();
+        let text = heap.allocate_string("2048").unwrap();
+
+        let string_form = registry.find("Landroid/graphics/Canvas;", "drawText",
+            "(Ljava/lang/String;FFLandroid/graphics/Paint;)V").unwrap().clone();
+        string_form(&mut JniEnv::new(&mut heap), &[
+            Value::Object(canvas), Value::Object(text), Value::Float(10.0), Value::Float(30.0), Value::Object(paint),
+        ]).unwrap();
+
+        // char[] { '2', '0', '4', '8' }, index 1, count 3 -> renders "048".
+        let units = heap.allocate_array("[C", 4).unwrap();
+        for (index, ch) in ['2', '0', '4', '8'].iter().enumerate() {
+            heap.set_array_element(units, index as i32, Value::Int(i32::from(*ch as u16))).unwrap();
+        }
+        let char_form = registry.find("Landroid/graphics/Canvas;", "drawText",
+            "([CIIFFLandroid/graphics/Paint;)V").unwrap().clone();
+        char_form(&mut JniEnv::new(&mut heap), &[
+            Value::Object(canvas), Value::Object(units), Value::Int(1), Value::Int(3),
+            Value::Float(12.0), Value::Float(60.0), Value::Object(paint),
+        ]).unwrap();
+
+        let count = heap.get_instance_field(canvas, "mStrideCommandCount").unwrap().as_int();
+        assert_eq!(count, 2, "both drawText overloads must append commands");
+        let second_text = heap.get_instance_field(canvas, "mStrideCommand1Arg0").unwrap()
+            .as_object().unwrap();
+        assert_eq!(heap.get_string(second_text).unwrap(), "048");
+
+        // Out-of-range slices fail closed like the platform.
+        let error = char_form(&mut JniEnv::new(&mut heap), &[
+            Value::Object(canvas), Value::Object(units), Value::Int(2), Value::Int(5),
+            Value::Float(0.0), Value::Float(0.0), Value::Object(paint),
+        ]);
+        assert!(error.is_err(), "drawText slice [2, 2+5) of length 4 must be rejected");
+    }
+
+    #[test]
+    fn paint_font_metrics_fill_metrics_objects_consistently() {
+        let mut registry = JniNativeRegistry::new();
+        crate::paint::register_core_paint_methods(&mut registry);
+        let mut heap = ManagedHeap::default();
+        let paint = heap.allocate_instance("Landroid/graphics/Paint;").unwrap();
+        heap.set_instance_field(paint, "mTextSize", Value::Float(20.0)).unwrap();
+        let metrics = heap.allocate_instance("Landroid/graphics/Paint$FontMetrics;").unwrap();
+
+        let get_font_metrics = registry.find("Landroid/graphics/Paint;", "getFontMetrics",
+            "(Landroid/graphics/Paint$FontMetrics;)F").unwrap().clone();
+        let spacing = get_font_metrics(&mut JniEnv::new(&mut heap), &[Value::Object(paint), Value::Object(metrics)])
+            .unwrap().unwrap().as_float();
+        let ascent = heap.get_instance_field(metrics, "ascent").unwrap().as_float();
+        let descent = heap.get_instance_field(metrics, "descent").unwrap().as_float();
+        let bottom = heap.get_instance_field(metrics, "bottom").unwrap().as_float();
+        assert_eq!(ascent, -16.0, "ascent must stay -0.8em at 20px");
+        assert_eq!(descent, 4.0, "descent must stay 0.2em at 20px");
+        assert_eq!(bottom, 4.0);
+        assert_eq!(spacing, 20.0, "getFontMetrics returns the line spacing");
     }
 }
 
