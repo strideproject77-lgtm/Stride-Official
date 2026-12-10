@@ -1,0 +1,44 @@
+# Stride — App Compatibility Matrix
+
+Per-app compatibility status with the evidence rule enforced.
+
+**State machine** (per app, per mode JIT-less/JIT):
+
+| State | Meaning |
+|---|---|
+| `unverified` | No device session log for this app+mode exists yet. Unit tests, CI and IPA builds NEVER advance this. |
+| `broken` | A device session exists and shows a hard, named blocker. |
+| `launches` | Device log shows the main activity starting and the app surface appearing. |
+| `renders` | Device log/observation shows frames being drawn by the app itself. |
+| `playable` | Core gameplay loop responds to touch on device. |
+
+Only a **real device session log** moves an app between states. Each row below names the last evidence and the current blockers. A missing row means `unverified` — do not infer from similarity to other apps.
+
+## Verification targets
+
+| App | Package / build | Mode | State | Last evidence | Known blockers |
+|---|---|---|---|---|---|
+| 2048 | open-source, sideloaded | JIT-less | `renders` | Developer-mode device session logs (roadmap phase-A runs, 2026-11) | Tile numbers not visible on some builds; ~15 FPS from full-surface redraws; touch works |
+| Hill Climb Racing (original) | `com.fingersoft.hillclimb` v1.73.2 (1016), arm64-v8a, Cocos2d-x (`libgame.so`) | JIT-less | `broken` | Developer-test device sessions (pre-2026-12-10 logs): native constructor dies with `GuestMemory(MemoryOutOfBounds)` | Root cause not yet isolated; the fault was flattened (Update 28 fixes the reporting — next device run must show pc/insn/region or the exact failing ABI call/reason) |
+| Dr. Driving | arm64 build | JIT-less | `broken` | Developer-test device sessions (pre-2026-12-10 logs): same constructor-death `MemoryOutOfBounds` signature | Same as above: awaiting enriched fault record from a new device run |
+| Beach Buggy Racing 2 | arm64 build | JIT-less | `broken` | Developer-test device sessions (pre-2026-12-10 logs): same constructor-death `MemoryOutOfBounds` signature | Same as above |
+| Subway Surfers | arm64 build | JIT-less | `broken` | Developer-test device sessions (pre-2026-12-10 logs): iOS jetsam termination during native load; unresolved DT_NEEDED names recorded | Memory residency (Update 30 adds `guest_resident_bytes`/`released_bytes` accounting to the log) + unresolved DT_NEEDED list; both must be re-measured on device |
+
+## How to advance a row
+
+1. Run one app on device with session logging enabled (Developer Mode). The session log is the only accepted evidence.
+2. Run `python3 scripts/analyze_session_log.py <session-log>` — it extracts the last fault record (pc/insn/region/registers), missing symbols/classes/methods, DT_NEEDED lists, resident-byte high-water and jetsam indicators, then suggests the next state.
+3. Update this file: set the state, paste the one-line evidence reference (log file + the decisive lines) and refresh the blockers list. Never delete blocker history; move it under a dated "resolved" note when a new log shows it gone.
+
+## Evidence lines that count
+
+- State `launches`: `SHARED_NATIVE_PROCESS_READY` + first activity lifecycle diagnostics in the same session.
+- State `renders`: frame/render diagnostics from the app's own drawing path (not the runtime's splash).
+- State `playable`: touch events reaching the app and visible gameplay response in the same session log.
+- State `broken`: the exact fault record. Since Update 28 the fault line is one line with variant + stable label (e.g. `[MEMORY_OUT_OF_BOUNDS]`, `[PROCESS_ABI_CALL_FAILED]`) + pc + instruction word + region/permission + registers. A bare `MemoryOutOfBounds` without that detail means the log predates Update 28 — re-run.
+
+## Explicitly not claimed
+
+- Everything under `runtime-rust/src` and `runtime-rust/tests` is dead code and proves nothing.
+- Cargo tests and CI prove compilation and unit behavior only; they never move a row above `unverified`.
+- Planning percentages in `docs/ALL_APPS_COMPATIBILITY_ROADMAP.md` are engineering estimates, not device states.
