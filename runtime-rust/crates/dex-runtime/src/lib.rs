@@ -826,6 +826,7 @@ mod tests {    use super::*;
             ],
             strings: vec![],
             type_descriptors: vec![],
+            proto_references: Vec::new(), method_handles: Vec::new(), call_sites: Vec::new(),
         }
     }
 
@@ -1342,6 +1343,7 @@ mod dex_loader_tests {
             field_references: vec![],
             strings: vec![],
             type_descriptors: vec![],
+            proto_references: Vec::new(), method_handles: Vec::new(), call_sites: Vec::new(),
         }
     }
 

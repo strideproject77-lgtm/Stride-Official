@@ -93,6 +93,49 @@ pub struct ClassInventory {
     pub strings: Vec<String>,
     /// DEX type_ids table resolved to descriptors in its original index order.
     pub type_descriptors: Vec<String>,
+    /// DEX proto_ids table resolved to full prototypes in its original index order.
+    pub proto_references: Vec<String>,
+    /// DEX 038+ method_handle_items resolved to their target members.
+    pub method_handles: Vec<ResolvedMethodHandle>,
+    /// DEX 038+ call_site_id_items resolved to their bootstrap method and
+    /// static arguments. Empty for older DEX versions.
+    pub call_sites: Vec<ResolvedCallSite>,
+}
+
+/// A resolved DEX method_handle_item: which member it points at and how it
+/// is used. `signature` is the method prototype, or the field type
+/// descriptor when the kind references a field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMethodHandle {
+    pub index: u32,
+    pub kind: crate::linkage::MethodHandleKind,
+    pub class: String,
+    pub name: String,
+    pub signature: String,
+}
+
+/// One decoded call-site bootstrap argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapValue {
+    Null,
+    Boolean(bool),
+    Int(i32),
+    Long(i64),
+    String(String),
+    /// A method_handle encoded value, resolved against this DEX's handle table.
+    MethodHandle(ResolvedMethodHandle),
+    /// A method_type encoded value, resolved to its prototype descriptor.
+    MethodType(String),
+}
+
+/// A resolved DEX call_site_id_item: the bootstrap method handle, the
+/// invokedynamic signature and the static bootstrap arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCallSite {
+    pub index: u32,
+    pub bootstrap: ResolvedMethodHandle,
+    pub method_type: String,
+    pub arguments: Vec<BootstrapValue>,
 }
 
 fn u16le(b: &[u8], o: usize) -> Result<u16, ClassReadError> {
@@ -456,6 +499,122 @@ fn class_data(
 }
 
 /// Reads class definitions and their encoded fields/methods after validating DEX table bounds.
+/// Resolves one raw method_handle_item against the method/field tables.
+fn resolve_method_handle(
+    b: &[u8],
+    handle: &crate::linkage::DexMethodHandle,
+    index: u32,
+    string_ids: &std::ops::Range<usize>,
+    types: &std::ops::Range<usize>,
+    protos: &std::ops::Range<usize>,
+    methods: &std::ops::Range<usize>,
+    fields: &std::ops::Range<usize>,
+    string_count: u32,
+    type_count: u32,
+    dex_string: &dyn Fn(&[u8], u32) -> Result<String, ClassReadError>,
+) -> Result<ResolvedMethodHandle, ClassReadError> {
+    let type_descriptor = |type_index: usize| -> Result<String, ClassReadError> {
+        if type_index >= type_count as usize { return Err(ClassReadError::InvalidIndex); }
+        let at = types.start.checked_add(type_index * 4).ok_or(ClassReadError::InvalidIndex)?;
+        let string_index = u32le(b, at)?;
+        if string_index >= string_count { return Err(ClassReadError::InvalidIndex); }
+        dex_string(b, string_index)
+    };
+    if handle.kind.references_field() {
+        let at = fields.start.checked_add(handle.member_index as usize * 8)
+            .filter(|at| at.checked_add(8).map(|end| end <= fields.end).unwrap_or(false))
+            .ok_or(ClassReadError::InvalidIndex)?;
+        let class_index = usize::from(u16le(b, at)?);
+        let type_index = usize::from(u16le(b, at + 2)?);
+        let name_index = u32le(b, at + 4)?;
+        Ok(ResolvedMethodHandle {
+            index,
+            kind: handle.kind,
+            class: type_descriptor(class_index)?,
+            name: dex_string(b, name_index)?,
+            signature: type_descriptor(type_index)?,
+        })
+    } else {
+        let at = methods.start.checked_add(handle.member_index as usize * 8)
+            .filter(|at| at.checked_add(8).map(|end| end <= methods.end).unwrap_or(false))
+            .ok_or(ClassReadError::InvalidIndex)?;
+        let class_index = usize::from(u16le(b, at)?);
+        let proto_index = usize::from(u16le(b, at + 2)?);
+        let name_index = u32le(b, at + 4)?;
+        Ok(ResolvedMethodHandle {
+            index,
+            kind: handle.kind,
+            class: type_descriptor(class_index)?,
+            name: dex_string(b, name_index)?,
+            signature: proto_signature(b, string_ids, types, protos, string_count, type_count, proto_index as u32)?,
+        })
+    }
+}
+
+/// Decodes one encoded_value from a call-site bootstrap array into the subset
+/// of value types bootstrap methods can meaningfully consume. Any other type
+/// is an error: unknown bootstrap data must fail closed, not drop silently.
+fn decode_bootstrap_value(
+    b: &[u8],
+    p: &mut usize,
+    strings: &dyn Fn(&[u8], u32) -> Result<String, ClassReadError>,
+    protos: &dyn Fn(u32) -> Result<String, ClassReadError>,
+    handles: &[crate::linkage::DexMethodHandle],
+    resolved_handles: &[ResolvedMethodHandle],
+) -> Result<BootstrapValue, ClassReadError> {
+    let header = *b.get(*p).ok_or(ClassReadError::InvalidClassData)?;
+    *p += 1;
+    let value_type = header & 0x1f;
+    let value_arg = usize::from(header >> 5);
+    let index_value = |p: &mut usize, arg: usize| -> Result<u32, ClassReadError> {
+        if arg < 1 || arg > 4 { return Err(ClassReadError::InvalidClassData); }
+        let end = p.checked_add(arg).filter(|end| *end <= b.len()).ok_or(ClassReadError::InvalidClassData)?;
+        let mut raw = 0u32;
+        for (shift, byte) in b[*p..end].iter().enumerate() {
+            raw |= u32::from(*byte) << (shift * 8);
+        }
+        *p = end;
+        Ok(raw)
+    };
+    let numeric = |p: &mut usize, arg: usize| -> Result<i64, ClassReadError> {
+        let byte_count = arg + 1;
+        if byte_count > 8 { return Err(ClassReadError::InvalidClassData); }
+        let end = p.checked_add(byte_count).filter(|end| *end <= b.len()).ok_or(ClassReadError::InvalidClassData)?;
+        let mut raw = 0u64;
+        for (shift, byte) in b[*p..end].iter().enumerate() {
+            raw |= u64::from(*byte) << (shift * 8);
+        }
+        *p = end;
+        let shift = 64 - byte_count * 8;
+        Ok(((raw << shift) as i64) >> shift)
+    };
+    match value_type {
+        0x1e => Ok(BootstrapValue::Null),
+        0x1f => {
+            if value_arg > 1 { return Err(ClassReadError::InvalidClassData); }
+            Ok(BootstrapValue::Boolean(value_arg != 0))
+        }
+        0x00 | 0x02 | 0x03 | 0x04 => Ok(BootstrapValue::Int(numeric(p, value_arg)? as i32)),
+        0x05 => Ok(BootstrapValue::Long(numeric(p, value_arg)?)),
+        0x0a => {
+            let string_index = index_value(p, value_arg)?;
+            Ok(BootstrapValue::String(strings(b, string_index)?))
+        }
+        0x08 => {
+            let proto_index = index_value(p, value_arg)?;
+            Ok(BootstrapValue::MethodType(protos(proto_index)?))
+        }
+        0x09 => {
+            let handle_index = index_value(p, value_arg)?;
+            let _raw = handles.get(handle_index as usize).ok_or(ClassReadError::InvalidIndex)?;
+            Ok(BootstrapValue::MethodHandle(
+                resolved_handles.get(handle_index as usize).cloned().ok_or(ClassReadError::InvalidIndex)?,
+            ))
+        }
+        _ => Err(ClassReadError::InvalidClassData),
+    }
+}
+
 fn inspect_classes_internal(bytes: &[u8], validate_code_items: bool) -> Result<ClassInventory, ClassReadError> {
     if bytes.len() < HEADER { return Err(ClassReadError::TruncatedHeader); }
     if bytes.get(0..4) != Some(&b"dex\n"[..])
@@ -610,7 +769,74 @@ fn inspect_classes_internal(bytes: &[u8], validate_code_items: bool) -> Result<C
     for index in 0..type_count {
         type_descriptors.push(type_descriptor(b, &string_ids, &types, string_count, type_count, index)?);
     }
-    Ok(ClassInventory { classes, method_references, field_references, strings, type_descriptors })
+    // Proto table in index order: needed by invoke-polymorphic/custom sites and
+    // const-method-type to translate proto indices into prototypes.
+    let mut proto_references = Vec::with_capacity(proto_count as usize);
+    for i in 0..proto_count as usize {
+        proto_references.push(proto_signature(b, &string_ids, &types, &protos, string_count, type_count, i as u32)?);
+    }
+
+    // DEX 038+ dynamic linkage: resolve method handles and call sites against
+    // this DEX's tables. A DEX that claims call sites but carries malformed
+    // linkage fails closed instead of loading silently-broken linkage.
+    let mut method_handles = Vec::new();
+    let mut call_sites = Vec::new();
+    let linkage = match crate::linkage::inspect_dex_linkage(b) {
+        Ok(meta) => meta,
+        // A DEX without a map_list exposes no linkage tables at all; using
+        // invoke-custom/const-method-handle against it fails closed at run
+        // time with an out-of-range call-site/handle diagnostic. Malformed
+        // tables that ARE discoverable still fail the load here.
+        Err(crate::linkage::DexLinkageError::InvalidMap) => crate::linkage::DexLinkageMetadata {
+            dex_version: 0,
+            call_sites: Vec::new(),
+            method_handles: Vec::new(),
+        },
+        Err(_) => return Err(ClassReadError::InvalidClassData),
+    };
+    if !linkage.method_handles.is_empty() || !linkage.call_sites.is_empty() {
+        let string_reader = |b: &[u8], index: u32| -> Result<String, ClassReadError> {
+            dex_string(b, &string_ids, string_count, index)
+        };
+        let proto_reader = |index: u32| -> Result<String, ClassReadError> {
+            if index >= proto_count { return Err(ClassReadError::InvalidIndex); }
+            proto_signature(b, &string_ids, &types, &protos, string_count, type_count, index)
+        };
+        for handle in &linkage.method_handles {
+            method_handles.push(resolve_method_handle(
+                b, handle, handle.index, &string_ids, &types, &protos, &methods, &fields,
+                string_count, type_count, &string_reader,
+            )?);
+        }
+        for site in &linkage.call_sites {
+            // The encoded array starts with the bootstrap method handle index,
+            // then the call-site MethodType, then the static bootstrap args.
+            let mut p = usize::try_from(site.encoded_array_offset).map_err(|_| ClassReadError::InvalidClassData)?;
+            if p < HEADER || p >= b.len() { return Err(ClassReadError::InvalidClassData); }
+            let count = usize::try_from(uleb(b, &mut p)?).map_err(|_| ClassReadError::InvalidClassData)?;
+            if count < 2 || count > 1_000_000 { return Err(ClassReadError::InvalidClassData); }
+            let mut arguments = Vec::with_capacity(count - 2);
+            let mut first: Option<BootstrapValue> = None;
+            let mut second: Option<BootstrapValue> = None;
+            for i in 0..count {
+                let value = decode_bootstrap_value(b, &mut p, &string_reader, &proto_reader, &linkage.method_handles, &method_handles)?;
+                if i == 0 { first = Some(value); }
+                else if i == 1 { second = Some(value); }
+                else { arguments.push(value); }
+            }
+            let bootstrap = match first {
+                Some(BootstrapValue::MethodHandle(handle)) => handle,
+                _ => return Err(ClassReadError::InvalidClassData),
+            };
+            let method_type = match second {
+                Some(BootstrapValue::MethodType(proto)) => proto,
+                _ => return Err(ClassReadError::InvalidClassData),
+            };
+            call_sites.push(ResolvedCallSite { index: site.index, bootstrap, method_type, arguments });
+        }
+    }
+
+    Ok(ClassInventory { classes, method_references, field_references, strings, type_descriptors, proto_references, method_handles, call_sites })
 }
 
 /// Strict inspection validates every method body and rejects the DEX on any invalid code item.

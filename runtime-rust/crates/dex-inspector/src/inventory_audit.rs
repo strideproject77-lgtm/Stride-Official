@@ -204,8 +204,12 @@ mod tests {
     use crate::classes::{ClassDefinition, ClassInventory};
 
     fn inventory() -> ClassInventory {
-        ClassInventory { classes: Vec::new(), method_references: Vec::new(), field_references: Vec::new(), strings: Vec::new(), type_descriptors: Vec::new() }
-    }
+        ClassInventory {
+            classes: Vec::new(), method_references: Vec::new(), field_references: Vec::new(),
+            strings: Vec::new(), type_descriptors: Vec::new(),
+            proto_references: Vec::new(), method_handles: Vec::new(), call_sites: Vec::new(),
+        }
+}
 
     #[test]
     fn accepts_primitive_reference_and_array_descriptors() {

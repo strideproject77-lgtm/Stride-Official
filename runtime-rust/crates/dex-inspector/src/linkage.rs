@@ -39,6 +39,18 @@ impl MethodHandleKind {
     pub fn references_field(self) -> bool {
         matches!(self, Self::StaticPut | Self::StaticGet | Self::InstancePut | Self::InstanceGet)
     }
+    /// Reconstructs a kind from the value used to encode it in a method_handle
+    /// item or a boxed runtime object. Returns None for non-kind values.
+    pub fn from_value(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::StaticPut), 1 => Some(Self::StaticGet),
+            2 => Some(Self::InstancePut), 3 => Some(Self::InstanceGet),
+            4 => Some(Self::InvokeStatic), 5 => Some(Self::InvokeInstance),
+            6 => Some(Self::InvokeConstructor), 7 => Some(Self::InvokeDirect),
+            8 => Some(Self::InvokeInterface),
+            _ => None,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DexMethodHandle { pub index: u32, pub kind: MethodHandleKind, pub member_index: u32 }

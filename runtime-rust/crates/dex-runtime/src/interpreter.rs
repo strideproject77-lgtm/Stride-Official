@@ -16,7 +16,7 @@ use crate::hierarchy::ClassHierarchy;
 use crate::exceptions::{TryBlock, ThrownException, RuntimeStackTrace};
 use crate::sync::MonitorTable;
 use crate::jni::JniNativeRegistry;
-use stride_dex_inspector::classes::{ClassInventory, FieldReference, MethodReference};
+use stride_dex_inspector::classes::{BootstrapValue, ClassInventory, FieldReference, MethodReference, ResolvedCallSite, ResolvedMethodHandle};
 use crate::diagnostics::{DiagnosticSeverity, RuntimeDiagnostics};
 
 /// Lightweight bridge for AppCompatActivity-based games whose actual UI is
@@ -239,6 +239,12 @@ pub struct ArtVm<'a> {
     pub method_lookup: Option<&'a HashMap<(String, String, String), u32>>,
     pub type_descriptors: Option<&'a [String]>,
     pub field_references: Option<&'a [FieldReference]>,
+    /// DEX proto_ids table in index order (invoke-polymorphic proto indexes, const-method-type).
+    pub proto_references: Option<&'a [String]>,
+    /// DEX 038+ resolved method_handle table for const-method-handle.
+    pub method_handle_table: Option<&'a [ResolvedMethodHandle]>,
+    /// DEX 038+ resolved call_site table for invoke-custom.
+    pub call_site_table: Option<&'a [ResolvedCallSite]>,
     dex_inventories: Option<&'a [Arc<ClassInventory>]>,
     method_dex_indices: Option<&'a HashMap<u32, usize>>,
     /// Method references already resolved to runtime IDs, keyed by the owning
@@ -535,6 +541,9 @@ impl<'a> ArtVm<'a> {
             method_lookup: None,
             type_descriptors: None,
             field_references: None,
+            proto_references: None,
+            method_handle_table: None,
+            call_site_table: None,
             dex_inventories: None,
             method_dex_indices: None,
             resolved_methods: HashMap::default(),
@@ -547,6 +556,34 @@ impl<'a> ArtVm<'a> {
 
     /// Decodes invoke arguments using the prototype-kind cache, so repeated
     /// calls through one call site stop re-scanning descriptor text.
+    /// Formats one StringConcatFactory dynamic operand per its runtime value.
+    /// Primitives use their Java text; Strings read from the heap; anything else
+    /// fails closed naming the operand kind so nothing silently stringifies wrong.
+    fn concat_operand_text(&self, value: &Value, pc: usize) -> Result<String, String> {
+        match value {
+            Value::Null => Ok("null".to_owned()),
+            Value::Int(value) => Ok(value.to_string()),
+            Value::Long(value) => Ok(value.to_string()),
+            Value::Object(id) => {
+                let descriptor = self.heap.get(*id)
+                    .map_err(|error| format!("StringConcatFactory operand lookup failed: {:?}", error))?
+                    .class_descriptor().to_owned();
+                if descriptor == "Ljava/lang/String;" {
+                    self.heap.get_string(*id).map(|text| text.to_owned())
+                        .map_err(|error| format!("StringConcatFactory String operand read failed: {:?}", error))
+                } else {
+                    Err(format!(
+                        "StringConcatFactory operand of class {} needs toString bridging at PC {}",
+                        descriptor, pc
+                    ))
+                }
+            }
+            Value::Float(_) | Value::Double(_) => Err(format!(
+                "StringConcatFactory float/double operands need Java Double.toString formatting at PC {}", pc
+            )),
+        }
+    }
+
     fn cached_invoke_arguments(
         &mut self,
         registers: &RegisterFile,
@@ -746,6 +783,53 @@ impl<'a> ArtVm<'a> {
         Ok(value.clone())
     }
 
+    /// Allocates a `java.lang.invoke.MethodHandle` instance carrying the resolved
+    /// DEX handle in private `__stride_*` fields. Same boxing convention as
+    /// reflection Method/Field objects, so diagnostics can name the member.
+    fn allocate_method_handle_object(&mut self, handle: &ResolvedMethodHandle) -> Result<u32, String> {
+        let object = self.heap.allocate_instance("Ljava/lang/invoke/MethodHandle;")
+            .map_err(|error| format!("MethodHandle allocation failed: {:?}", error))?;
+        let class_string = self.heap.allocate_string(&handle.class)
+            .map_err(|error| format!("MethodHandle class allocation failed: {:?}", error))?;
+        let name_string = self.heap.allocate_string(&handle.name)
+            .map_err(|error| format!("MethodHandle name allocation failed: {:?}", error))?;
+        let signature_string = self.heap.allocate_string(&handle.signature)
+            .map_err(|error| format!("MethodHandle signature allocation failed: {:?}", error))?;
+        self.heap.set_instance_field(object, "__stride_handle_index", Value::Int(handle.index as i32))
+            .map_err(|error| format!("MethodHandle index setup failed: {:?}", error))?;
+        self.heap.set_instance_field(object, "__stride_handle_kind", Value::Int(handle.kind as i32))
+            .map_err(|error| format!("MethodHandle kind setup failed: {:?}", error))?;
+        self.heap.set_instance_field(object, "__stride_target_class", Value::Object(class_string))
+            .map_err(|error| format!("MethodHandle class setup failed: {:?}", error))?;
+        self.heap.set_instance_field(object, "__stride_target_name", Value::Object(name_string))
+            .map_err(|error| format!("MethodHandle name setup failed: {:?}", error))?;
+        self.heap.set_instance_field(object, "__stride_target_proto", Value::Object(signature_string))
+            .map_err(|error| format!("MethodHandle signature setup failed: {:?}", error))?;
+        Ok(object)
+    }
+
+    /// Reconstructs a resolved handle from a boxed MethodHandle object.
+    fn read_method_handle_object(&self, object: u32, pc: usize) -> Result<ResolvedMethodHandle, String> {
+        let descriptor = self.heap.get(object)
+            .map_err(|error| format!("MethodHandle receiver lookup failed: {:?}", error))?
+            .class_descriptor().to_owned();
+        if descriptor != "Ljava/lang/invoke/MethodHandle;" {
+            return Err(format!(
+                "invoke-polymorphic receiver is not a MethodHandle (found {}) at PC {}",
+                descriptor, pc
+            ));
+        }
+        Ok(ResolvedMethodHandle {
+            index: self.reflect_int_field(object, "__stride_handle_index")? as u32,
+            kind: stride_dex_inspector::linkage::MethodHandleKind::from_value(
+                self.reflect_int_field(object, "__stride_handle_kind")?)
+                .ok_or_else(|| format!("MethodHandle object carries an invalid kind at PC {}", pc))?,
+            class: self.reflect_string_field(object, "__stride_target_class")?,
+            name: self.reflect_string_field(object, "__stride_target_name")?,
+            signature: self.reflect_string_field(object, "__stride_target_proto")?,
+        })
+    }
+
     /// Allocates a `java.lang.reflect.Method` object carrying the reflected
     /// target signature in private runtime fields.
     fn allocate_reflect_method(
@@ -815,6 +899,13 @@ impl<'a> ArtVm<'a> {
             .map_err(|error| format!("reflect {} metadata is not a String: {:?}", field, error))
     }
 
+    /// Reads a private `__stride_*` Int field from a boxed runtime object.
+    fn reflect_int_field(&self, object: u32, field: &str) -> Result<i32, String> {
+        Ok(self.heap.get_instance_field(object, field)
+            .map_err(|error| format!("runtime field lookup failed for {}: {:?}", field, error))?
+            .as_int())
+    }
+
     /// Reads the private `__stride_modifiers` Int field of a reflect object.
     fn reflect_modifiers(&self, object: u32) -> Result<i32, String> {
         Ok(self.heap.get_instance_field(object, "__stride_modifiers")
@@ -838,6 +929,9 @@ impl<'a> ArtVm<'a> {
         self.type_descriptors = Some(&inventory.type_descriptors);
         self.method_references = Some(&inventory.method_references);
         self.field_references = Some(&inventory.field_references);
+        self.proto_references = Some(&inventory.proto_references);
+        self.method_handle_table = Some(&inventory.method_handles);
+        self.call_site_table = Some(&inventory.call_sites);
     }
 
     fn resolve_type_descriptor(&self, index: usize, fallback: &str) -> String {
@@ -2101,6 +2195,330 @@ impl<'a> ArtVm<'a> {
                     };
                     rf.write_double(a4, res).map_err(|e| format!("Invalid reg {}", e))?;
                     pc += 1;
+                }
+                0xfe | 0xff => { // const-method-handle | const-method-type (format 21c)
+                    let table_index = code_units[pc + 1] as usize;
+                    let value = if op == 0xff {
+                        let proto = self.proto_references
+                            .and_then(|table| table.get(table_index))
+                            .ok_or_else(|| format!(
+                                "const-method-type index {} is outside the DEX proto table at PC {}",
+                                table_index, pc))?;
+                        self.heap.allocate_string(proto)
+                            .and_then(|string| {
+                                self.heap.allocate_instance("Ljava/lang/invoke/MethodType;")
+                                    .map(|object| (object, string))
+                            })
+                            .map(|(object, proto_string)| {
+                                let _ = self.heap.set_instance_field(object, "__stride_target_proto", Value::Object(proto_string));
+                                Value::Object(object)
+                            })
+                            .map_err(|error| format!("const-method-type allocation failed: {:?}", error))?
+                    } else {
+                        let handle = self.method_handle_table
+                            .and_then(|table| table.get(table_index))
+                            .ok_or_else(|| format!(
+                                "const-method-handle index {} is outside the DEX method-handle table at PC {}",
+                                table_index, pc))?;
+                        let boxed = self.allocate_method_handle_object(handle)?;
+                        Value::Object(boxed)
+                    };
+                    let object = match value {
+                        Value::Object(object) => object,
+                        _ => unreachable!("const-method-handle/type always boxes an object"),
+                    };
+                    rf.write_object(a8, object).map_err(|e| format!("Invalid reg {}", e))?;
+                    pc += 2;
+                }
+                0xfa | 0xfb => { // invoke-polymorphic[/range] (formats 45cc / 4rcc)
+                    let (argument_registers, expected_proto_index) = if op == 0xfa {
+                        let count = ((first >> 12) & 0x0f) as usize;
+                        let packed = code_units[pc + 3];
+                        let g = ((first >> 8) & 0x0f) as u16;
+                        let registers = [
+                            packed & 0x0f, (packed >> 4) & 0x0f, (packed >> 8) & 0x0f, (packed >> 12) & 0x0f, g,
+                        ];
+                        (registers[..count].to_vec(), code_units[pc + 2] as usize)
+                    } else {
+                        let count = a8 as usize;
+                        let start = code_units[pc + 3];
+                        let mut registers = Vec::with_capacity(count);
+                        for i in 0..count {
+                            registers.push(start.checked_add(i as u16)
+                                .ok_or_else(|| "invoke-polymorphic register range overflow".to_string())?);
+                        }
+                        (registers, code_units[pc + 2] as usize)
+                    };
+                    let call_proto = self.proto_references
+                        .and_then(|table| table.get(expected_proto_index))
+                        .ok_or_else(|| format!(
+                            "invoke-polymorphic proto index {} is outside the DEX proto table at PC {}",
+                            expected_proto_index, pc))?;
+                    let Some(&handle_register) = argument_registers.first() else {
+                        return Err(format!(
+                            "invoke-polymorphic at PC {} lists no method-handle register", pc));
+                    };
+                    let handle_object = rf.read_object(handle_register)
+                        .map_err(|e| format!("Invalid reg {}", e))?;
+                    if handle_object == 0 {
+                        return Err(format!(
+                            "java.lang.NullPointerException: invoke-polymorphic method handle is null at PC {}", pc));
+                    }
+                    let handle = self.read_method_handle_object(handle_object, pc)?;
+                    if handle.kind.references_field() {
+                        if let Some(diagnostics) = self.diagnostics {
+                            diagnostics.record_detailed(
+                                DiagnosticSeverity::MissingApi, "ART", "UNSUPPORTED_METHOD_HANDLE_KIND",
+                                "invoke-polymorphic used a field method handle",
+                                Some(&format!("kind={:?} {}->{}:{}", handle.kind, handle.class, handle.name, handle.signature)),
+                                Some("Field method handles (getters/setters) are not bridged yet; report the app so this kind gets prioritized"),
+                            );
+                        }
+                        return Err(format!(
+                            "Unsupported field method handle {}->{}:{} at PC {}",
+                            handle.class, handle.name, handle.signature, pc));
+                    }
+                    if *call_proto != handle.signature {
+                        if let Some(diagnostics) = self.diagnostics {
+                            diagnostics.record_detailed(
+                                DiagnosticSeverity::MissingApi, "ART", "UNSUPPORTED_METHOD_HANDLE_ASTYPE",
+                                "invoke-polymorphic call site signature differs from the handle signature",
+                                Some(&format!("handle {}->{}{} called as {} (MethodHandles.asType is not implemented)",
+                                    handle.class, handle.name, handle.signature, call_proto)),
+                                Some("Only exact-signature polymorphic calls are supported; signature conversion needs MethodHandles.asType"),
+                            );
+                        }
+                        return Err(format!(
+                            "invoke-polymorphic signature mismatch: handle {}->{}{} called as {} at PC {}",
+                            handle.class, handle.name, handle.signature, call_proto, pc));
+                    }
+                    let method_id = self.method_lookup
+                        .and_then(|lookup| lookup.get(&(handle.class.clone(), handle.name.clone(), handle.signature.clone())).copied());
+                    let Some(method_id) = method_id else {
+                        if let Some(diagnostics) = self.diagnostics {
+                            diagnostics.record_detailed(
+                                DiagnosticSeverity::MissingApi, "ART", "POLYMORPHIC_TARGET_UNRESOLVED",
+                                "invoke-polymorphic target has no executable DEX body",
+                                Some(&format!("{}->{}{}", handle.class, handle.name, handle.signature)),
+                                Some("The handle member is linked but has no loaded method body"),
+                            );
+                        }
+                        return Err(format!(
+                            "invoke-polymorphic target {}->{}{} has no executable body at PC {}",
+                            handle.class, handle.name, handle.signature, pc));
+                    };
+                    // Drop the method-handle register; the remaining registers hold
+                    // the target invocation (its receiver for instance kinds).
+                    let is_static_target = handle.kind == stride_dex_inspector::linkage::MethodHandleKind::InvokeStatic;
+                    let invoke_args = self.cached_invoke_arguments(
+                        &rf, &argument_registers[1..], call_proto, is_static_target)?;
+                    let remaining = step_limit.saturating_sub(steps);
+                    let trace_depth_before_call = trace.frames.len();
+                    let sub_report = self.execute_internal(method_id, &invoke_args, remaining, call_depth + 1, trace)
+                        .map_err(|error| format!(
+                            "invoke-polymorphic {}->{}{} at PC {}: {}",
+                            handle.class, handle.name, handle.signature, pc, error))?;
+                    steps += sub_report.steps_executed;
+                    match sub_report.stop_reason {
+                        ExecutionStopReason::ReturnedValue(value) => {
+                            pending_result = Some(value);
+                        }
+                        ExecutionStopReason::ReturnedVoid | ExecutionStopReason::StepLimitExceeded => {
+                            pending_result = None;
+                        }
+                        ExecutionStopReason::UncaughtException(mut uncaught_ex) => {
+                            let mut caught_pc = None;
+                            for block in try_blocks.iter() {
+                                if block.covers(pc) {
+                                    if let Some(target) = block.find_handler(&uncaught_ex.class_descriptor, |t, s| self.hierarchy.is_assignable_from(t, s)) {
+                                        caught_pc = Some(target);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(target) = caught_pc {
+                                trace.frames.truncate(trace_depth_before_call);
+                                pending_exception = Some(uncaught_ex.exception_object);
+                                pc = target;
+                                continue;
+                            } else {
+                                trace.push_frame(&method_class, &method_name, &method_proto, pc);
+                                uncaught_ex.stack_trace = trace.clone();
+                                return Ok(InterpreterReport {
+                                    stop_reason: ExecutionStopReason::UncaughtException(uncaught_ex),
+                                    steps_executed: steps,
+                                });
+                            }
+                        }
+                    }
+                    pc += 4;
+                }
+                0xfc | 0xfd => { // invoke-custom[/range] (formats 35c / 3rc)
+                    let (argument_registers, call_site_index) = if op == 0xfc {
+                        let count = ((first >> 12) & 0x0f) as usize;
+                        let packed = code_units[pc + 2];
+                        let g = ((first >> 8) & 0x0f) as u16;
+                        let registers = [
+                            packed & 0x0f, (packed >> 4) & 0x0f, (packed >> 8) & 0x0f, (packed >> 12) & 0x0f, g,
+                        ];
+                        (registers[..count].to_vec(), code_units[pc + 1] as usize)
+                    } else {
+                        let count = a8 as usize;
+                        let start = code_units[pc + 2];
+                        let mut registers = Vec::with_capacity(count);
+                        for i in 0..count {
+                            registers.push(start.checked_add(i as u16)
+                                .ok_or_else(|| "invoke-custom register range overflow".to_string())?);
+                        }
+                        (registers, code_units[pc + 1] as usize)
+                    };
+                    let call_site = self.call_site_table
+                        .and_then(|table| table.get(call_site_index))
+                        .ok_or_else(|| format!(
+                            "invoke-custom call-site index {} is outside the DEX call-site table at PC {}",
+                            call_site_index, pc))?;
+                    // The invokedynamic registers carry the call-site arguments in the
+                    // call signature's own kinds (wide values occupy two registers).
+                    // There is no receiver: for instance-capturing lambdas the captured
+                    // object arrives as the first declared parameter.
+                    let call_args = self.cached_invoke_arguments(
+                        &rf, &argument_registers, &call_site.method_type, true)?;
+                    let bootstrap = &call_site.bootstrap;
+                    if bootstrap.class == "Ljava/lang/invoke/StringConcatFactory;"
+                        && (bootstrap.name == "makeConcatWithConstants" || bootstrap.name == "makeConcat") {
+                        // StringConcatFactory: dynamic args fill \u0001 slots in the
+                        // recipe; bootstrap constants fill \u0002 slots.
+                        let (recipe, constants) = if bootstrap.name == "makeConcat" {
+                            // makeConcat has no recipe: every dynamic operand appends
+                            // in order, which is a \u{1} slot per argument.
+                            ("\u{1}".repeat(call_args.len()), Vec::<BootstrapValue>::new())
+                        } else {
+                            let Some(BootstrapValue::String(recipe)) = call_site.arguments.first() else {
+                                return Err(format!(
+                                    "StringConcatFactory call site {} has no recipe string at PC {}", call_site.index, pc));
+                            };
+                            (recipe.clone(), call_site.arguments.iter().skip(1).cloned().collect())
+                        };
+                        let mut pieces = String::new();
+                        let mut dynamic = call_args.iter();
+                        let mut constant = constants.iter();
+                        let _ = &dynamic;
+                        for character in recipe.chars() {
+                            match character {
+                                '\u{1}' => {
+                                    let value = dynamic.next()
+                                        .ok_or_else(|| format!(
+                                            "StringConcatFactory recipe has more \\u0001 slots than arguments at PC {}", pc))?;
+                                    pieces.push_str(&self.concat_operand_text(value, pc)?);
+                                }
+                                '\u{2}' => {
+                                    let value = constant.next()
+                                        .ok_or_else(|| format!(
+                                            "StringConcatFactory recipe has more \\u0002 slots than constants at PC {}", pc))?;
+                                    match value {
+                                        BootstrapValue::String(text) => pieces.push_str(text),
+                                        BootstrapValue::Int(v) => pieces.push_str(&v.to_string()),
+                                        BootstrapValue::Long(v) => pieces.push_str(&v.to_string()),
+                                        BootstrapValue::Null => pieces.push_str("null"),
+                                        BootstrapValue::Boolean(v) => pieces.push_str(if *v { "true" } else { "false" }),
+                                        other => return Err(format!(
+                                            "StringConcatFactory constant of unsupported kind {:?} at PC {}", other, pc)),
+                                    }
+                                }
+                                other => pieces.push(other),
+                            }
+                        }
+                        let result = self.heap.allocate_string(&pieces)
+                            .map_err(|error| format!("StringConcatFactory allocation failed: {:?}", error))?;
+                        pending_result = Some(Value::Object(result));
+                        pc += 3;
+                        continue;
+                    }
+                    if bootstrap.class == "Ljava/lang/invoke/LambdaMetafactory;"
+                        && (bootstrap.name == "metafactory" || bootstrap.name == "altMetafactory") {
+                        // LambdaMetafactory: arguments = [samMethodType, implMethod,
+                        // instantiatedMethodType, (flags...)]. The call site target is
+                        // the implementation method; the invokedynamic registers carry
+                        // the captured arguments followed by the SAM arguments.
+                        let Some(BootstrapValue::MethodHandle(target)) = call_site.arguments.get(1) else {
+                            return Err(format!(
+                                "LambdaMetafactory call site {} has no implementation MethodHandle at PC {}",
+                                call_site.index, pc));
+                        };
+                        if target.kind.references_field() {
+                            return Err(format!(
+                                "LambdaMetafactory implementation is a field handle at PC {}: field handles are not bridged", pc));
+                        }
+                        let method_id = self.method_lookup
+                            .and_then(|lookup| lookup.get(&(target.class.clone(), target.name.clone(), target.signature.clone())).copied());
+                        let Some(method_id) = method_id else {
+                            if let Some(diagnostics) = self.diagnostics {
+                                diagnostics.record_detailed(
+                                    DiagnosticSeverity::MissingApi, "ART", "LAMBDA_IMPLEMENTATION_UNRESOLVED",
+                                    "A LambdaMetafactory call site has no executable implementation body",
+                                    Some(&format!("{}->{}{}", target.class, target.name, target.signature)),
+                                    Some("The lambda implementation method is not loaded"),
+                                );
+                            }
+                            return Err(format!(
+                                "invoke-custom lambda implementation {}->{}{} has no executable body at PC {}",
+                                target.class, target.name, target.signature, pc));
+                        };
+                        let remaining = step_limit.saturating_sub(steps);
+                        let trace_depth_before_call = trace.frames.len();
+                        let sub_report = self.execute_internal(method_id, &call_args, remaining, call_depth + 1, trace)
+                            .map_err(|error| format!(
+                                "invoke-custom lambda {}->{}{} at PC {}: {}",
+                                target.class, target.name, target.signature, pc, error))?;
+                        steps += sub_report.steps_executed;
+                        match sub_report.stop_reason {
+                            ExecutionStopReason::ReturnedValue(value) => {
+                                pending_result = Some(value);
+                            }
+                            ExecutionStopReason::ReturnedVoid | ExecutionStopReason::StepLimitExceeded => {
+                                pending_result = None;
+                            }
+                            ExecutionStopReason::UncaughtException(mut uncaught_ex) => {
+                                let mut caught_pc = None;
+                                for block in try_blocks.iter() {
+                                    if block.covers(pc) {
+                                        if let Some(target_pc) = block.find_handler(&uncaught_ex.class_descriptor, |t, s| self.hierarchy.is_assignable_from(t, s)) {
+                                            caught_pc = Some(target_pc);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(handler_pc) = caught_pc {
+                                    trace.frames.truncate(trace_depth_before_call);
+                                    pending_exception = Some(uncaught_ex.exception_object);
+                                    pc = handler_pc;
+                                    continue;
+                                } else {
+                                    trace.push_frame(&method_class, &method_name, &method_proto, pc);
+                                    uncaught_ex.stack_trace = trace.clone();
+                                    return Ok(InterpreterReport {
+                                        stop_reason: ExecutionStopReason::UncaughtException(uncaught_ex),
+                                        steps_executed: steps,
+                                    });
+                                }
+                            }
+                        }
+                        pc += 3;
+                        continue;
+                    }
+                    if let Some(diagnostics) = self.diagnostics {
+                        diagnostics.record_detailed(
+                            DiagnosticSeverity::MissingApi, "ART", "UNSUPPORTED_BOOTSTRAP_METHOD",
+                            "invoke-custom used a bootstrap method that is not implemented",
+                            Some(&format!(
+                                "bootstrap {}->{}{}; call site {} signature {}; this DEX cannot execute this call until the bootstrap is bridged",
+                                bootstrap.class, bootstrap.name, bootstrap.signature, call_site.index, call_site.method_type)),
+                            Some("Report the app so this bootstrap gets prioritized; only StringConcatFactory and LambdaMetafactory are bridged"),
+                        );
+                    }
+                    return Err(format!(
+                        "Unsupported invoke-custom bootstrap {}->{}{} at PC {} (call site {})",
+                        bootstrap.class, bootstrap.name, bootstrap.signature, pc, call_site.index));
                 }
                 0x6e | 0x6f | 0x70 | 0x71 | 0x72 | 0x74 | 0x75 | 0x76 | 0x77 | 0x78 => { // Method invoke family
                     let dex_method_index = code_units[pc + 1];
@@ -4548,7 +4966,8 @@ mod tests {
             field_references: vec![],
             strings: vec![],
             type_descriptors: vec![],
-        }];
+        proto_references: Vec::new(), method_handles: Vec::new(), call_sites: Vec::new(),
+}];
         let method_owners = HashMap::from([(1u32, 0usize)]);
         let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
         let shared: Vec<Arc<ClassInventory>> = inventories.iter().cloned().map(Arc::new).collect();
@@ -4582,7 +5001,8 @@ mod tests {
             field_references: vec![],
             strings: vec![],
             type_descriptors: vec![],
-        }];
+        proto_references: Vec::new(), method_handles: Vec::new(), call_sites: Vec::new(),
+}];
         let method_owners = HashMap::from([(1u32, 0usize)]);
         let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
         let shared: Vec<Arc<ClassInventory>> = inventories.iter().cloned().map(Arc::new).collect();
@@ -4617,7 +5037,8 @@ mod tests {
             field_references: vec![],
             strings: vec![],
             type_descriptors: vec![],
-        }];
+        proto_references: Vec::new(), method_handles: Vec::new(), call_sites: Vec::new(),
+}];
         let method_owners = HashMap::from([(1u32, 0usize)]);
         let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
         let shared: Vec<Arc<ClassInventory>> = inventories.iter().cloned().map(Arc::new).collect();
@@ -4651,7 +5072,8 @@ mod tests {
             field_references: vec![],
             strings: vec![],
             type_descriptors: vec![],
-        }];
+        proto_references: Vec::new(), method_handles: Vec::new(), call_sites: Vec::new(),
+}];
         let method_owners = HashMap::from([(1u32, 0usize)]);
         let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
         let shared: Vec<Arc<ClassInventory>> = inventories.iter().cloned().map(Arc::new).collect();
@@ -4687,10 +5109,12 @@ mod tests {
             ClassInventory {
                 classes: vec![], method_references: vec![], field_references: vec![],
                 strings: vec!["primary-dex".into()], type_descriptors: vec![],
+                proto_references: Vec::new(), method_handles: Vec::new(), call_sites: Vec::new(),
             },
             ClassInventory {
                 classes: vec![], method_references: vec![], field_references: vec![],
                 strings: vec!["secondary-dex".into()], type_descriptors: vec![],
+                proto_references: Vec::new(), method_handles: Vec::new(), call_sites: Vec::new(),
             },
         ];
         let method_owners = HashMap::from([(1u32, 0usize), (2u32, 1usize)]);
@@ -7525,5 +7949,368 @@ mod tests {
             !taken.validated_invokes.is_empty(),
             "the carried invoke-site validation must survive the round trip"
         );
+    }
+}
+
+
+/// B1 coverage: the DEX 038+ dynamic-linkage opcodes — const-method-handle,
+/// const-method-type, invoke-polymorphic[/range], invoke-custom[/range] with the
+/// two bridged bootstraps (StringConcatFactory, LambdaMetafactory) — plus the
+/// fail-closed paths (field handles, unknown bootstraps).
+#[cfg(test)]
+mod dynamic_linkage_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use stride_dex_inspector::linkage::MethodHandleKind;
+
+    fn handle(kind: MethodHandleKind, class: &str, name: &str, signature: &str) -> ResolvedMethodHandle {
+        ResolvedMethodHandle { index: 0, kind, class: class.into(), name: name.into(), signature: signature.into() }
+    }
+
+    fn concat_bootstrap(make_concat_with_constants: bool) -> ResolvedMethodHandle {
+        handle(
+            MethodHandleKind::InvokeStatic,
+            "Ljava/lang/invoke/StringConcatFactory;",
+            if make_concat_with_constants { "makeConcatWithConstants" } else { "makeConcat" },
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        )
+    }
+
+    /// Runs `entry` in a VM built from the given methods, lookup, and linkage
+    /// tables. `receiver_class` pre-allocates one instance on the same heap the
+    /// VM uses, so tests can pass a receiver as the entry method's argument.
+    fn run_with_linkage(
+        methods: &[(u32, &str, &str, &str, Vec<u16>, usize, usize)],
+        lookup: Vec<((String, String, String), u32)>,
+        proto_references: Vec<String>,
+        method_handles: Vec<ResolvedMethodHandle>,
+        call_sites: Vec<ResolvedCallSite>,
+        receiver_class: Option<&str>,
+        entry: u32,
+        args: &[Value],
+        step_limit: usize,
+    ) -> (ManagedHeap, Result<InterpreterReport, String>) {
+        let extra_strings: Vec<String> = Vec::new();
+        run_with_strings(
+            methods, lookup, proto_references, method_handles, call_sites,
+            receiver_class, entry, args, step_limit, extra_strings)
+    }
+
+    /// Same as `run_with_linkage` but with a DEX string table for const-string.
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_strings(
+        methods: &[(u32, &str, &str, &str, Vec<u16>, usize, usize)],
+        lookup: Vec<((String, String, String), u32)>,
+        proto_references: Vec<String>,
+        method_handles: Vec<ResolvedMethodHandle>,
+        call_sites: Vec<ResolvedCallSite>,
+        receiver_class: Option<&str>,
+        entry: u32,
+        args: &[Value],
+        step_limit: usize,
+        extra_strings: Vec<String>,
+    ) -> (ManagedHeap, Result<InterpreterReport, String>) {
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let receiver = receiver_class.map(|class| heap.allocate_instance(class).unwrap());
+        let method_map: HashMap<u32, MethodCode> = methods.iter().map(|(id, class, name, proto, units, regs, ins)| (
+            *id,
+            MethodCode {
+                class_descriptor: class.to_string(),
+                name: name.to_string(),
+                prototype: proto.to_string(),
+                code_units: units.clone(),
+                registers_size: *regs,
+                ins_size: *ins,
+                try_blocks: vec![],
+            },
+        )).collect();
+        let references: Vec<MethodReference> = methods.iter().map(|(id, class, name, proto, _, _, _)| (
+            MethodReference {
+                method_index: *id,
+                class_descriptor: class.to_string(),
+                name: name.to_string(),
+                prototype: proto.to_string(),
+            })).collect();
+        let _ = &mut hierarchy;
+        let _ = &mut monitors;
+        let _ = &mut jni;
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &method_map, &[]);
+        let lookup_map: HashMap<(String, String, String), u32> = lookup.into_iter().collect();
+        vm.attach_method_resolver(&references, &lookup_map);
+        let inventory = ClassInventory {
+            classes: vec![],
+            method_references: references.clone(),
+            field_references: vec![],
+            strings: extra_strings,
+            type_descriptors: vec![],
+            proto_references,
+            method_handles,
+            call_sites,
+        };
+        let shared: Vec<Arc<ClassInventory>> = vec![Arc::new(inventory)];
+        let method_dex_indices: HashMap<u32, usize> =
+            methods.iter().map(|(id, _, _, _, _, _, _)| (*id, 0usize)).collect();
+        vm.attach_multi_dex_metadata(&shared, &method_dex_indices);
+        let arguments: Vec<Value> = match receiver {
+            Some(id) => {
+                assert_eq!(args.len(), 0, "receiver_class and args are mutually exclusive");
+                vec![Value::Object(id)]
+            }
+            None => args.to_vec(),
+        };
+        let result = vm.execute_method(entry, &arguments, step_limit);
+        (heap, result)
+    }
+
+    #[test]
+    fn invoke_polymorphic_calls_a_static_target_through_a_method_handle() {
+        // main (id 1): v1 = 6; v0 = handle; invoke-polymorphic {v0, v1}; move-result v0.
+        let main_units = vec![
+            0x6112, // const/4 v1, #6
+            0x00fe, 0x0000, // const-method-handle v0, handle@0
+            0x20fa, 0x0000, 0x0000, 0x0010, // invoke-polymorphic {v0, v1}, meth@0, proto@0
+            0x000a, // move-result v0
+            0x000f, // return v0
+        ];
+        let (_, result) = run_with_linkage(
+            &[
+                (1, "Lmain/Main;", "run", "()I", main_units, 3, 0),
+                (2, "Lmain/Helper;", "square", "(I)I", vec![0x0192, 0x0101, 0x010f], 2, 1),
+            ],
+            vec![(("Lmain/Helper;".into(), "square".into(), "(I)I".into()), 2)],
+            vec!["(I)I".into()],
+            vec![handle(MethodHandleKind::InvokeStatic, "Lmain/Helper;", "square", "(I)I")],
+            vec![],
+            None,
+            1,
+            &[],
+            64,
+        );
+        let report = result.expect("main runs");
+        assert_eq!(report.stop_reason, ExecutionStopReason::ReturnedValue(Value::Int(36)), "{:?}", report);
+    }
+
+    #[test]
+    fn invoke_polymorphic_range_dispatches_an_instance_target() {
+        // The entry method receives the receiver as its own argument in v1.
+        let main_units = vec![
+            0x00fe, 0x0000, // const-method-handle v0, handle@0
+            0x02fb, 0x0000, 0x0000, 0x0000, // invoke-polymorphic/range {v0, v1}, proto@0
+            0x010c, // move-result-object v1
+            0x0111, // return-object v1
+        ];
+        let (heap, result) = run_with_linkage(
+            &[
+                (1, "Lmain/Main;", "run", "(Lmain/Calc;)Lmain/Calc;", main_units, 2, 1),
+                (2, "Lmain/Calc;", "same", "()Lmain/Calc;", vec![0x0011], 1, 1),
+            ],
+            vec![(("Lmain/Calc;".into(), "same".into(), "()Lmain/Calc;".into()), 2)],
+            vec!["()Lmain/Calc;".into()],
+            vec![handle(MethodHandleKind::InvokeInstance, "Lmain/Calc;", "same", "()Lmain/Calc;")],
+            vec![],
+            Some("Lmain/Calc;"),
+            1,
+            &[],
+            64,
+        );
+        let report = result.expect("main runs");
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(id)) => {
+                assert_eq!(heap.get(id).unwrap().class_descriptor(), "Lmain/Calc;",
+                    "the instance handle returned the receiver itself");
+            }
+            other => panic!("expected the receiver object back, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn const_method_type_boxes_a_resolvable_method_type_object() {
+        let main_units = vec![
+            0x00ff, 0x0000, // const-method-type v0, proto@0
+            0x0011, // return-object v0
+        ];
+        let (heap, result) = run_with_linkage(
+            &[(1, "Lmain/Main;", "proto", "()Ljava/lang/invoke/MethodType;", main_units, 1, 0)],
+            vec![],
+            vec!["(Ljava/lang/String;I)V".into()],
+            vec![],
+            vec![],
+            None,
+            1,
+            &[],
+            32,
+        );
+        let report = result.expect("main runs");
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(id)) => {
+                assert_eq!(heap.get(id).unwrap().class_descriptor(), "Ljava/lang/invoke/MethodType;");
+                let proto_string = heap.get_instance_field(id, "__stride_target_proto").unwrap()
+                    .as_object().filter(|id| *id != 0).expect("proto field boxed");
+                assert_eq!(heap.get_string(proto_string).unwrap(), "(Ljava/lang/String;I)V");
+            }
+            other => panic!("expected a boxed MethodType, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn invoke_custom_string_concat_factory_builds_the_recipe() {
+        let main_units = vec![
+            0x0013, 42, // const/16 v0, #42
+            0x011a, 0x0000, // const-string v1, string@0 (heap string id comes from strings[0])
+            0x20fc, 0x0000, 0x0010, // invoke-custom {v0, v1}, site@0
+            0x000c, // move-result-object v0
+            0x0011, // return-object v0
+        ];
+        let (heap, result) = run_with_strings(
+            &[(1, "Lmain/Main;", "build", "()Ljava/lang/String;", main_units, 2, 0)],
+            vec![],
+            vec![],
+            vec![],
+            vec![ResolvedCallSite {
+                index: 0,
+                bootstrap: concat_bootstrap(true),
+                method_type: "(ILjava/lang/String;)Ljava/lang/String;".into(),
+                arguments: vec![
+                    BootstrapValue::String("A\u{1}\u{1}B\u{2}C".into()),
+                    BootstrapValue::String("K".into()),
+                ],
+            }],
+            None,
+            1,
+            &[],
+            64,
+            vec!["s-text".into()],
+        );
+        let report = result.expect("concat runs");
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(id)) => {
+                assert_eq!(heap.get_string(id).unwrap(), "A42s-textBKC",
+                    "recipe slots in order: int 42, String operand, then constant K");
+            }
+            other => panic!("expected the concatenated string, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn invoke_custom_lambda_metafactory_invokes_the_implementation_method() {
+        let main_units = vec![
+            0x3012, // const/4 v0, #3
+            0x4112, // const/4 v1, #4
+            0x20fc, 0x0000, 0x0010, // invoke-custom {v0, v1}, site@0
+            0x000a, // move-result v0
+            0x000f, // return v0
+        ];
+        let impl_handle = handle(MethodHandleKind::InvokeStatic, "Lmain/Math;", "add", "(II)I");
+        let (_, result) = run_with_linkage(
+            &[
+                (1, "Lmain/Main;", "run", "()I", main_units, 2, 0),
+                (2, "Lmain/Math;", "add", "(II)I", vec![0x0290, 0x0302, 0x020f], 4, 2),
+            ],
+            vec![(("Lmain/Math;".into(), "add".into(), "(II)I".into()), 2)],
+            vec![],
+            vec![],
+            vec![ResolvedCallSite {
+                index: 0,
+                bootstrap: handle(
+                    MethodHandleKind::InvokeStatic,
+                    "Ljava/lang/invoke/LambdaMetafactory;",
+                    "metafactory",
+                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;".into(),
+                ),
+                method_type: "(II)I".into(),
+                arguments: vec![
+                    BootstrapValue::MethodType("(II)I".into()),
+                    BootstrapValue::MethodHandle(impl_handle),
+                    BootstrapValue::MethodType("(II)I".into()),
+                ],
+            }],
+            None,
+            1,
+            &[],
+            64,
+        );
+        let report = result.expect("lambda runs");
+        assert_eq!(report.stop_reason, ExecutionStopReason::ReturnedValue(Value::Int(7)), "{:?}", report);
+    }
+
+    #[test]
+    fn unknown_bootstrap_and_field_handles_fail_closed_with_exact_diagnostics() {
+        // Unknown bootstrap: the error must name owner, method and call site.
+        let (_, result) = run_with_linkage(
+            &[(1, "Lmain/Main;", "run", "()V", vec![0x10fc, 0x0000, 0x0000], 1, 0)],
+            vec![],
+            vec![],
+            vec![],
+            vec![ResolvedCallSite {
+                index: 0,
+                bootstrap: handle(MethodHandleKind::InvokeStatic, "Lcustom/Bridge;", "weave", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+                method_type: "(Ljava/lang/Object;)Ljava/lang/Object;".into(),
+                arguments: vec![],
+            }],
+            None,
+            1,
+            &[],
+            64,
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("Unsupported invoke-custom bootstrap Lcustom/Bridge;->weave"), "{error}");
+        assert!(error.contains("call site 0"), "{error}");
+
+        // Field method handle: precise failure naming the member.
+        let main_units = vec![
+            0x00fe, 0x0000, // const-method-handle v0, handle@0
+            0x10fa, 0x0000, 0x0000, 0x0000, // invoke-polymorphic {v0}, proto@0
+        ];
+        let (_, result) = run_with_linkage(
+            &[(1, "Lmain/Main;", "run2", "()V", main_units, 2, 0)],
+            vec![],
+            vec!["()I".into()],
+            vec![handle(MethodHandleKind::StaticGet, "Lmain/Conf;", "value", "I")],
+            vec![],
+            None,
+            1,
+            &[],
+            64,
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("Unsupported field method handle Lmain/Conf;->value:I"), "{error}");
+    }
+
+    #[test]
+    fn invoke_custom_range_concats_dynamic_operands() {
+        // invoke-custom/range {v0..v1} with two int constants through makeConcat.
+        let main_units = vec![
+            0x3012, // const/4 v0, #3
+            0x4112, // const/4 v1, #4
+            0x02fd, 0x0000, 0x0000, // invoke-custom/range {v0, v1}, site@0
+            0x000c, // move-result-object v0
+            0x0011, // return-object v0
+        ];
+        let (heap, result) = run_with_linkage(
+            &[(1, "Lmain/Main;", "run", "()Ljava/lang/String;", main_units, 2, 0)],
+            vec![],
+            vec![],
+            vec![],
+            vec![ResolvedCallSite {
+                index: 0,
+                bootstrap: concat_bootstrap(false),
+                method_type: "(II)Ljava/lang/String;".into(),
+                arguments: vec![],
+            }],
+            None,
+            1,
+            &[],
+            64,
+        );
+        let report = result.expect("range concat runs");
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(id)) => {
+                assert_eq!(heap.get_string(id).unwrap(), "34", "makeConcat appends both dynamic operands");
+            }
+            other => panic!("expected the concatenated string, got {:?}", other),
+        }
     }
 }

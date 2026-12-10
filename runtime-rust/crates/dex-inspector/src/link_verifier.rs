@@ -301,6 +301,7 @@ mod tests {
         ClassInventory {
             classes: Vec::new(), method_references: Vec::new(), field_references: Vec::new(),
             strings: Vec::new(), type_descriptors: Vec::new(),
+            proto_references: Vec::new(), method_handles: Vec::new(), call_sites: Vec::new(),
         }
     }
 
