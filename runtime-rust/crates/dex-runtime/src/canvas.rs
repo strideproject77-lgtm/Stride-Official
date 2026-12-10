@@ -511,7 +511,10 @@ impl<'a> Canvas<'a> {
                     }
                 }
             }
-            return x + bytes.len() as f32 * paint.text_size.max(1.0) * 0.56;
+            // Both the native-font path and the builtin rasterizer report the
+            // same advance: the shared font-metrics table that Paint.measureText
+            // uses, so centered/right-aligned text lands where it was measured.
+            return x + crate::font_metrics::text_width(&bytes.iter().map(|&b| b as char).collect::<String>(), paint.text_size.max(1.0));
         }
 
         #[cfg(not(target_os = "ios"))]
@@ -533,7 +536,10 @@ impl<'a> Canvas<'a> {
     }
 
     /// 5x7 built-in glyphs scaled to the text size. Used on hosts without a native text
-    /// stack and as the safety net when the native one draws nothing.
+    /// stack and as the safety net when the native one draws nothing. The per-glyph
+    /// pen advance uses the shared font-metrics table so the returned cursor
+    /// matches Paint.measureText exactly (previously 6/7 em, which desynced
+    /// measured layouts from painted text).
     fn draw_builtin_glyph_text(&mut self, text: &str, x: f32, baseline: f32, paint: &Paint) -> f32 {
         let scale = (paint.text_size / 7.0).max(1.0);
         let mut cursor = x;
@@ -549,7 +555,7 @@ impl<'a> Canvas<'a> {
                     }
                 }
             }
-            cursor += 6.0 * scale;
+            cursor += crate::font_metrics::char_width(ch, paint.text_size.max(1.0));
         }
         cursor
     }
@@ -701,6 +707,47 @@ impl Drop for Canvas<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draw_text_advance_matches_paint_measure_text_exactly() {
+        // The 2048-class layout pattern is: measure with Paint.measureText,
+        // then draw with Canvas.drawText, then keep drawing from the returned
+        // cursor. Any advance mismatch between the two APIs compounds into
+        // visibly miscentered tiles and scores.
+        for (text, size) in [
+            ("2048", 24.0),
+            ("SCORE", 18.0),
+            ("Tap to start", 12.0),
+            ("OK", 40.0),
+        ] {
+            let measured = crate::font_metrics::text_width(text, size);
+            let mut surface = Surface::new(256, 96);
+            let mut canvas = Canvas::new(&mut surface);
+            let mut paint = Paint::new();
+            paint.text_size = size;
+            let cursor = canvas.draw_text_with_font(text, 4.0, 40.0, &paint, None);
+            drop(canvas);
+            assert!(
+                (cursor - 4.0 - measured).abs() < 0.001,
+                "drawText advance {} must equal measureText width {} for {:?}",
+                cursor - 4.0, measured, text
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_glyph_pen_advance_uses_shared_metrics() {
+        let mut surface = Surface::new(64, 32);
+        let mut canvas = Canvas::new(&mut surface);
+        let mut paint = Paint::new();
+        paint.text_size = 20.0;
+        let advance = canvas.draw_builtin_glyph_text("ii", 2.0, 24.0, &paint);
+        drop(canvas);
+        // 'i' measures 0.28 em: the pen must step with the shared table
+        // instead of the previous fixed 6/7 em glyph cell.
+        let expected = 2.0 + 2.0 * crate::font_metrics::char_width('i', 20.0);
+        assert!((advance - expected).abs() < 0.001, "advance {} vs {}", advance, expected);
+    }
 
     #[test]
     fn numeric_text_uses_the_shared_font_rendering_path() {
