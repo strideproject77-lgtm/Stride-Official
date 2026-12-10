@@ -15,7 +15,7 @@ use crate::heap::ManagedHeap;
 use crate::hierarchy::ClassHierarchy;
 use crate::exceptions::{TryBlock, ThrownException, RuntimeStackTrace};
 use crate::sync::MonitorTable;
-use crate::jni::{JniEnv, JniNativeRegistry};
+use crate::jni::JniNativeRegistry;
 use stride_dex_inspector::classes::{ClassInventory, FieldReference, MethodReference};
 use crate::diagnostics::{DiagnosticSeverity, RuntimeDiagnostics};
 
@@ -28,7 +28,7 @@ use crate::diagnostics::{DiagnosticSeverity, RuntimeDiagnostics};
 /// Small multiplicative hasher (FxHash-style) for the interpreter's integer-keyed caches, where
 /// SipHash dominated the per-call cost. Keys are never attacker-controlled hash-flooding input.
 #[derive(Default, Clone, Copy)]
-struct FastHasher(u64);
+pub struct FastHasher(u64);
 
 impl std::hash::Hasher for FastHasher {
     fn finish(&self) -> u64 { self.0 }
@@ -48,7 +48,7 @@ impl std::hash::Hasher for FastHasher {
     }
 }
 
-type FastBuild = std::hash::BuildHasherDefault<FastHasher>;
+pub type FastBuild = std::hash::BuildHasherDefault<FastHasher>;
 
 fn trace_calls_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -252,6 +252,89 @@ pub struct ArtVm<'a> {
     virtual_dispatch: HashMap<(usize, u16), HashMap<String, u32, FastBuild>, FastBuild>,
     /// Stable managed java.lang.Class mirrors keyed by the represented DEX descriptor.
     class_mirrors: HashMap<String, u32>,
+    /// Prototype argument kinds parsed once per distinct prototype string, so
+    /// the hot invoke path stops re-scanning descriptor text on every call.
+    argument_kinds: HashMap<String, Arc<Vec<ArgKind>>, FastBuild>,
+}
+
+/// One interpreter "argument kind": how a decoded invoke parameter reads its
+/// register slot(s), independent of the descriptor string it came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ArgKind {
+    /// 32-bit primitive (boolean/byte/char/short/int).
+    Int,
+    /// 64-bit long occupying a register pair.
+    Long,
+    /// 32-bit float.
+    Float,
+    /// 64-bit double occupying a register pair.
+    Double,
+    /// Reference or array (object handles, including arrays of primitives).
+    Ref,
+}
+
+/// Interpreter dispatch caches that survive one VM instance.
+///
+/// `AndroidRuntime` creates a fresh `ArtVm` for every guest callback on its
+/// frame pump (touch events, lifecycle calls, runnables). All cache keys are
+/// stable across those instances — the DEX method-reference table pointer,
+/// method indexes, opcodes and receiver class descriptors — so carrying the
+/// caches between events avoids re-resolving the same call sites for every
+/// frame. Values are runtime method IDs from the shared method-code map, so
+/// they are equally stable.
+///
+/// The caches deliberately live in a plain struct instead of shared mutable
+/// state: exactly one VM runs at a time per runtime, and the runtime moves
+/// the struct in and out of each VM around the callback.
+#[derive(Default)]
+pub struct DispatchCaches {
+    /// Method references already resolved to runtime IDs.
+    pub resolved_methods: HashMap<(usize, u16), Option<u32>, FastBuild>,
+    /// Invoke sites already proven against their linked declarations.
+    pub validated_invokes: std::collections::HashSet<(usize, u16, u8), FastBuild>,
+    /// Virtual/interface dispatch decisions per call site and receiver class.
+    pub virtual_dispatch: HashMap<(usize, u16), HashMap<String, u32, FastBuild>, FastBuild>,
+    /// Stable java.lang.Class mirrors keyed by represented DEX descriptor.
+    pub class_mirrors: HashMap<String, u32>,
+    /// Parsed invoke argument kinds per prototype string.
+    pub argument_kinds: HashMap<String, Arc<Vec<ArgKind>>, FastBuild>,
+}
+
+impl ArtVm<'_> {
+    /// Moves all dispatch caches out of this VM. Safe to call after the last
+    /// execute_method on the instance; the returned value feeds the next VM.
+    pub fn take_dispatch_caches(&mut self) -> DispatchCaches {
+        DispatchCaches {
+            resolved_methods: std::mem::take(&mut self.resolved_methods),
+            validated_invokes: std::mem::take(&mut self.validated_invokes),
+            virtual_dispatch: std::mem::take(&mut self.virtual_dispatch),
+            class_mirrors: std::mem::take(&mut self.class_mirrors),
+            argument_kinds: std::mem::take(&mut self.argument_kinds),
+        }
+    }
+
+    /// Adopts caches produced by a previous VM instance over the same DEX
+    /// inventories and method-code map. Existing entries are kept; incoming
+    /// entries never overwrite live state.
+    pub fn restore_dispatch_caches(&mut self, caches: DispatchCaches) {
+        let DispatchCaches { resolved_methods, validated_invokes, virtual_dispatch, class_mirrors, argument_kinds } = caches;
+        for (key, value) in resolved_methods {
+            self.resolved_methods.entry(key).or_insert(value);
+        }
+        self.validated_invokes.extend(validated_invokes);
+        for (site, per_class) in virtual_dispatch {
+            self.virtual_dispatch.entry(site).or_default().extend(per_class);
+        }
+        for (descriptor, mirror) in class_mirrors {
+            // Drop mirrors whose objects the collector reclaimed.
+            if self.class_mirrors.get(&descriptor).is_none() && self.heap.contains(mirror) {
+                self.class_mirrors.insert(descriptor, mirror);
+            }
+        }
+        for (prototype, kinds) in argument_kinds {
+            self.argument_kinds.entry(prototype).or_insert(kinds);
+        }
+    }
 }
 
 fn allocate_reflective_array(
@@ -278,23 +361,97 @@ fn allocate_reflective_array(
     Ok(array)
 }
 
-fn decode_invoke_arguments(
-    registers: &RegisterFile,
-    register_indices: &[u16],
-    prototype: &str,
-    is_static: bool,
-) -> Result<Vec<Value>, String> {
+/// Splits a method prototype into its parameter descriptors, e.g.
+/// `(ILjava/lang/String;)V` -> `["I", "Ljava/lang/String;"]`.
+fn parse_parameter_descriptors(prototype: &str) -> Result<Vec<String>, String> {
     let params = prototype.strip_prefix('(')
         .and_then(|tail| tail.split_once(')').map(|(params, _)| params))
         .ok_or_else(|| format!("Malformed method prototype: {}", prototype))?;
-    let mut args = Vec::with_capacity(register_indices.len());
-    let mut word = 0usize;
-    if !is_static {
-        let reg = *register_indices.get(word).ok_or("Missing receiver register")?;
-        args.push(Value::Object(registers.read_object(reg).map_err(|r| format!("Invalid receiver register {}", r))?));
-        word += 1;
+    let mut descriptors = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < params.len() {
+        let start = cursor;
+        while params.as_bytes().get(cursor) == Some(&b'[') { cursor += 1; }
+        let kind = *params.as_bytes().get(cursor).ok_or("Truncated parameter descriptor")?;
+        cursor += 1;
+        if kind == b'L' {
+            let end = params.get(cursor..).and_then(|s| s.find(';'))
+                .ok_or("Unterminated object parameter descriptor")?;
+            cursor += end + 1;
+        } else if !matches!(kind, b'Z' | b'B' | b'C' | b'S' | b'I' | b'F' | b'J' | b'D') {
+            return Err(format!("Unsupported parameter descriptor at byte {}", start));
+        }
+        descriptors.push(params[start..cursor].to_owned());
     }
+    Ok(descriptors)
+}
+
+/// Returns the return descriptor of a method prototype, e.g. `(I)V` -> `V`.
+fn parse_return_descriptor(prototype: &str) -> Result<String, String> {
+    let (_, returns) = prototype.strip_prefix('(')
+        .and_then(|tail| tail.split_once(')'))
+        .ok_or_else(|| format!("Malformed method prototype: {}", prototype))?;
+    if returns.is_empty() {
+        return Err(format!("Prototype has no return descriptor: {}", prototype));
+    }
+    Ok(returns.to_owned())
+}
+
+/// Converts a DEX type descriptor to the binary-name form returned by
+/// `java.lang.Class.getName()`: `Lgame/Car;` -> `game.Car`, `I` -> `int`,
+/// arrays keep the JVM spelling, e.g. `[I` and `[Ljava.lang.String;`.
+fn class_descriptor_to_java_name(descriptor: &str) -> String {
+    let array_depth = descriptor.chars().take_while(|c| *c == '[').count();
+    let component = &descriptor[array_depth..];
+    let primitive = match component {
+        "Z" => Some("boolean"), "B" => Some("byte"), "C" => Some("char"),
+        "S" => Some("short"), "I" => Some("int"), "J" => Some("long"),
+        "F" => Some("float"), "D" => Some("double"), "V" => Some("void"),
+        _ => None,
+    };
+    if let Some(name) = primitive {
+        return format!("{}{}", "[".repeat(array_depth), name);
+    }
+    let object_name = component.strip_prefix('L')
+        .and_then(|inner| inner.strip_suffix(';'))
+        .map(|inner| inner.replace('/', "."))
+        .unwrap_or_else(|| component.to_owned());
+    if array_depth == 0 {
+        return object_name;
+    }
+    // Java's Class.getName() spells object arrays with the L...; form, e.g.
+    // `[Ljava.lang.String;`, while primitive arrays are `[I`.
+    format!("[L{};", object_name)
+}
+
+/// The simple name per `java.lang.Class.getSimpleName()`: the last component
+/// of the binary name, with array suffixes after it.
+fn class_descriptor_to_simple_name(descriptor: &str) -> String {
+    let array_depth = descriptor.chars().take_while(|c| *c == '[').count();
+    let component = &descriptor[array_depth..];
+    let simple = match component {
+        "Z" => "boolean", "B" => "byte", "C" => "char", "S" => "short",
+        "I" => "int", "J" => "long", "F" => "float", "D" => "double", "V" => "void",
+        _ => component
+            .strip_prefix('L')
+            .and_then(|inner| inner.strip_suffix(';'))
+            // Unclosed/odd descriptors degrade to the full component string.
+            .unwrap_or(component)
+            .rsplit(['.', '/'])
+            .next()
+            .unwrap_or(component),
+    };
+    format!("{}{}", simple, "[]".repeat(array_depth))
+}
+
+/// Parses a method prototype's parameter list into register-slot argument
+/// kinds. The receiver is not part of the returned list; callers prepend it.
+fn parse_argument_kinds(prototype: &str) -> Result<Vec<ArgKind>, String> {
+    let params = prototype.strip_prefix('(')
+        .and_then(|tail| tail.split_once(')').map(|(params, _)| params))
+        .ok_or_else(|| format!("Malformed method prototype: {}", prototype))?;
     let bytes = params.as_bytes();
+    let mut kinds = Vec::new();
     let mut cursor = 0usize;
     while cursor < bytes.len() {
         let start = cursor;
@@ -309,17 +466,44 @@ fn decode_invoke_arguments(
             return Err(format!("Unsupported parameter descriptor at byte {}", start));
         }
         let is_array = bytes[start] == b'[';
-        let reg = *register_indices.get(word).ok_or("Invoke register count is smaller than prototype")?;
-        if is_array || kind == b'L' {
-            args.push(Value::Object(registers.read_object(reg).map_err(|r| format!("Invalid object register {}", r))?));
-            word += 1;
+        kinds.push(if is_array || kind == b'L' {
+            ArgKind::Ref
         } else {
             match kind {
-                b'J' => { args.push(Value::Long(registers.read_long(reg).map_err(|r| format!("Invalid wide register {}", r))?)); word += 2; }
-                b'D' => { args.push(Value::Double(registers.read_double(reg).map_err(|r| format!("Invalid wide register {}", r))?)); word += 2; }
-                b'F' => { args.push(Value::Float(registers.read_float(reg).map_err(|r| format!("Invalid float register {}", r))?)); word += 1; }
-                _ => { args.push(Value::Int(registers.read_int(reg).map_err(|r| format!("Invalid integer register {}", r))?)); word += 1; }
+                b'J' => ArgKind::Long,
+                b'D' => ArgKind::Double,
+                b'F' => ArgKind::Float,
+                _ => ArgKind::Int,
             }
+        });
+    }
+    Ok(kinds)
+}
+
+/// Decodes invoke arguments from the call-site registers using pre-parsed
+/// argument kinds, producing the same values the descriptor-driven decoder
+/// produced before the kind cache existed.
+fn build_invoke_arguments(
+    registers: &RegisterFile,
+    register_indices: &[u16],
+    kinds: &[ArgKind],
+    is_static: bool,
+) -> Result<Vec<Value>, String> {
+    let mut args = Vec::with_capacity(register_indices.len());
+    let mut word = 0usize;
+    if !is_static {
+        let reg = *register_indices.get(word).ok_or("Missing receiver register")?;
+        args.push(Value::Object(registers.read_object(reg).map_err(|r| format!("Invalid receiver register {}", r))?));
+        word += 1;
+    }
+    for kind in kinds {
+        let reg = *register_indices.get(word).ok_or("Invoke register count is smaller than prototype")?;
+        match kind {
+            ArgKind::Ref => { args.push(Value::Object(registers.read_object(reg).map_err(|r| format!("Invalid object register {}", r))?)); word += 1; }
+            ArgKind::Long => { args.push(Value::Long(registers.read_long(reg).map_err(|r| format!("Invalid wide register {}", r))?)); word += 2; }
+            ArgKind::Double => { args.push(Value::Double(registers.read_double(reg).map_err(|r| format!("Invalid wide register {}", r))?)); word += 2; }
+            ArgKind::Float => { args.push(Value::Float(registers.read_float(reg).map_err(|r| format!("Invalid float register {}", r))?)); word += 1; }
+            ArgKind::Int => { args.push(Value::Int(registers.read_int(reg).map_err(|r| format!("Invalid integer register {}", r))?)); word += 1; }
         }
     }
     if word != register_indices.len() {
@@ -357,7 +541,29 @@ impl<'a> ArtVm<'a> {
             validated_invokes: std::collections::HashSet::default(),
             virtual_dispatch: HashMap::default(),
             class_mirrors: HashMap::new(),
+            argument_kinds: HashMap::default(),
         }
+    }
+
+    /// Decodes invoke arguments using the prototype-kind cache, so repeated
+    /// calls through one call site stop re-scanning descriptor text.
+    fn cached_invoke_arguments(
+        &mut self,
+        registers: &RegisterFile,
+        register_indices: &[u16],
+        prototype: &str,
+        is_static: bool,
+    ) -> Result<Vec<Value>, String> {
+        let kinds = if let Some(kinds) = self.argument_kinds.get(prototype) {
+            kinds.clone()
+        } else {
+            // Parse failures are never cached; the caller reports the same
+            // error the descriptor-driven decoder produced.
+            let kinds = Arc::new(parse_argument_kinds(prototype)?);
+            self.argument_kinds.insert(prototype.to_owned(), kinds.clone());
+            kinds
+        };
+        build_invoke_arguments(registers, register_indices, &kinds, is_static)
     }
 
     /// Shares application static fields with the owning AndroidRuntime so values survive
@@ -484,6 +690,136 @@ impl<'a> ArtVm<'a> {
     /// Attaches the session recorder without coupling standalone VM tests to a global logger.
     pub fn attach_diagnostics(&mut self, diagnostics: &'a RuntimeDiagnostics) {
         self.diagnostics = Some(diagnostics);
+    }
+
+    /// Boxes a primitive return value from a reflective `Method.invoke` into
+    /// the matching java wrapper object, mirroring the JNI bridge's `value`
+    /// field convention. Reference values pass through unchanged.
+    fn box_reflection_value(&mut self, value: Value, descriptor: &str) -> Result<Value, String> {
+        let wrapper = match (value, descriptor) {
+            (Value::Int(number), "B") => ("Ljava/lang/Byte;", Value::Int(number)),
+            (Value::Int(number), "S") => ("Ljava/lang/Short;", Value::Int(number)),
+            (Value::Int(number), "C") => ("Ljava/lang/Character;", Value::Int(number)),
+            (Value::Int(number), "I") => ("Ljava/lang/Integer;", Value::Int(number)),
+            (Value::Int(number), "Z") => ("Ljava/lang/Boolean;", Value::Int(number)),
+            (Value::Long(number), "J") => ("Ljava/lang/Long;", Value::Long(number)),
+            (Value::Float(number), "F") => ("Ljava/lang/Float;", Value::Float(number)),
+            (Value::Double(number), "D") => ("Ljava/lang/Double;", Value::Double(number)),
+            (other, _) => return Ok(other),
+        };
+        let object = self.heap.allocate_instance(wrapper.0)
+            .map_err(|error| format!("Method.invoke boxing allocation failed for {}: {:?}", wrapper.0, error))?;
+        self.heap.set_instance_field(object, "value", wrapper.1)
+            .map_err(|error| format!("Method.invoke boxing field write failed: {:?}", error))?;
+        Ok(Value::Object(object))
+    }
+
+    /// Unboxes a `java.lang` wrapper object (or passes references/null through)
+    /// into the primitive `Value` expected for a reflective call parameter.
+    fn unbox_reflection_value(&self, value: &Value, descriptor: &str, index: usize) -> Result<Value, String> {
+        if descriptor == "J" {
+            return match value {
+                Value::Long(_) | Value::Null | Value::Object(0) => Ok(value.clone()),
+                other => Err(format!("Method.invoke parameter {index} expects long, got {:?}", other)),
+            };
+        }
+        if descriptor == "F" || descriptor == "D" {
+            return match value {
+                Value::Float(_) | Value::Double(_) | Value::Null | Value::Object(0) => Ok(value.clone()),
+                other => Err(format!("Method.invoke parameter {index} expects {}, got {:?}", descriptor, other)),
+            };
+        }
+        let Some(id) = value.as_object().filter(|id| *id != 0) else {
+            // Null, or already-primitive Int values (the caller boxed them into
+            // the argument array as raw Ints) pass through unchanged.
+            return Ok(value.clone());
+        };
+        if matches!(descriptor, "B" | "C" | "S" | "I" | "Z") {
+            // Object arrays can only carry primitives as wrappers; read the
+            // `value` field. A raw Int in a mixed array keeps its type.
+            if let Ok(inner) = self.heap.get_instance_field(id, "value") {
+                if matches!(inner, Value::Int(_)) {
+                    return Ok(inner);
+                }
+            }
+        }
+        Ok(value.clone())
+    }
+
+    /// Allocates a `java.lang.reflect.Method` object carrying the reflected
+    /// target signature in private runtime fields.
+    fn allocate_reflect_method(
+        &mut self,
+        class: &str,
+        name: &str,
+        proto: &str,
+        access_flags: u32,
+    ) -> Result<u32, String> {
+        let method = self.heap.allocate_instance("Ljava/lang/reflect/Method;")
+            .map_err(|error| format!("Method reflection allocation failed: {:?}", error))?;
+        let class_string = self.heap.allocate_string(class)
+            .map_err(|error| format!("Method class allocation failed: {:?}", error))?;
+        let name_string = self.heap.allocate_string(name)
+            .map_err(|error| format!("Method name allocation failed: {:?}", error))?;
+        let proto_string = self.heap.allocate_string(proto)
+            .map_err(|error| format!("Method prototype allocation failed: {:?}", error))?;
+        self.heap.set_instance_field(method, "__stride_target_class", Value::Object(class_string))
+            .map_err(|error| format!("Method class setup failed: {:?}", error))?;
+        self.heap.set_instance_field(method, "__stride_target_name", Value::Object(name_string))
+            .map_err(|error| format!("Method name setup failed: {:?}", error))?;
+        self.heap.set_instance_field(method, "__stride_target_proto", Value::Object(proto_string))
+            .map_err(|error| format!("Method prototype setup failed: {:?}", error))?;
+        self.heap.set_instance_field(method, "__stride_modifiers", Value::Int(access_flags as i32))
+            .map_err(|error| format!("Method modifier setup failed: {:?}", error))?;
+        Ok(method)
+    }
+
+    /// Allocates a `java.lang.reflect.Field` object carrying the reflected
+    /// field metadata in private runtime fields.
+    fn allocate_reflect_field(
+        &mut self,
+        class: &str,
+        name: &str,
+        field_type: &str,
+        access_flags: u32,
+        is_static: bool,
+    ) -> Result<u32, String> {
+        let field = self.heap.allocate_instance("Ljava/lang/reflect/Field;")
+            .map_err(|error| format!("Field reflection allocation failed: {:?}", error))?;
+        let class_string = self.heap.allocate_string(class)
+            .map_err(|error| format!("Field class allocation failed: {:?}", error))?;
+        let name_string = self.heap.allocate_string(name)
+            .map_err(|error| format!("Field name allocation failed: {:?}", error))?;
+        let type_string = self.heap.allocate_string(field_type)
+            .map_err(|error| format!("Field type allocation failed: {:?}", error))?;
+        self.heap.set_instance_field(field, "__stride_target_class", Value::Object(class_string))
+            .map_err(|error| format!("Field class setup failed: {:?}", error))?;
+        self.heap.set_instance_field(field, "__stride_target_name", Value::Object(name_string))
+            .map_err(|error| format!("Field name setup failed: {:?}", error))?;
+        self.heap.set_instance_field(field, "__stride_field_type", Value::Object(type_string))
+            .map_err(|error| format!("Field type setup failed: {:?}", error))?;
+        self.heap.set_instance_field(field, "__stride_modifiers", Value::Int(access_flags as i32))
+            .map_err(|error| format!("Field modifier setup failed: {:?}", error))?;
+        self.heap.set_instance_field(field, "__stride_field_static", Value::Int(if is_static { 1 } else { 0 }))
+            .map_err(|error| format!("Field static flag setup failed: {:?}", error))?;
+        Ok(field)
+    }
+
+    /// Reads the private `__stride_*` String field of a reflect object.
+    fn reflect_string_field(&self, object: u32, field: &str) -> Result<String, String> {
+        let string_id = self.heap.get_instance_field(object, field)
+            .map_err(|error| format!("reflect metadata lookup failed for {}: {:?}", field, error))?
+            .as_object().filter(|id| *id != 0)
+            .ok_or_else(|| format!("reflect object is missing its {} metadata", field))?;
+        self.heap.get_string(string_id).map(|value| value.to_owned())
+            .map_err(|error| format!("reflect {} metadata is not a String: {:?}", field, error))
+    }
+
+    /// Reads the private `__stride_modifiers` Int field of a reflect object.
+    fn reflect_modifiers(&self, object: u32) -> Result<i32, String> {
+        Ok(self.heap.get_instance_field(object, "__stride_modifiers")
+            .map_err(|error| format!("reflect modifier lookup failed: {:?}", error))?
+            .as_int())
     }
 
     /// Connects DEX-local method reference indexes to loaded runtime method IDs.
@@ -1860,7 +2196,7 @@ impl<'a> ArtVm<'a> {
                     }
 
                     let is_static_invoke = matches!(op, 0x71 | 0x77);
-                    let args = decode_invoke_arguments(&rf, argument_registers, target_proto, is_static_invoke)
+                    let args = self.cached_invoke_arguments(&rf, argument_registers, target_proto, is_static_invoke)
                         .map_err(|error| format!(
                             "Invalid invoke arguments for {}->{}{} at PC {}: {}",
                             target_class, target_name, target_proto, pc, error
@@ -2231,6 +2567,739 @@ impl<'a> ArtVm<'a> {
                         pending_result = Some(Value::Int(if primitive { 1 } else { 0 }));
                         pc += 3;
                         continue;
+                    }
+
+                    // ---- Java reflection: java.lang.Class metadata ----
+                    // Serialization and JSON libraries (Gson, Jackson-style
+                    // mappers) drive app models through Class.getName(),
+                    // getSuperclass(), isInstance()/isAssignableFrom() and
+                    // the Method/Field lookup families.
+                    if target_class == "Ljava/lang/Class;" && target_name == "getName"
+                        && target_proto == "()Ljava/lang/String;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.getName receiver is null at PC {}", pc))?;
+                        let descriptor = self.represented_class_descriptor(receiver)?;
+                        let name = class_descriptor_to_java_name(&descriptor);
+                        let string = self.heap.allocate_string(&name)
+                            .map_err(|error| format!("Class.getName allocation failed at PC {}: {:?}", pc, error))?;
+                        pending_result = Some(Value::Object(string));
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/Class;" && target_name == "getSimpleName"
+                        && target_proto == "()Ljava/lang/String;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.getSimpleName receiver is null at PC {}", pc))?;
+                        let descriptor = self.represented_class_descriptor(receiver)?;
+                        let name = class_descriptor_to_simple_name(&descriptor);
+                        let string = self.heap.allocate_string(&name)
+                            .map_err(|error| format!("Class.getSimpleName allocation failed at PC {}: {:?}", pc, error))?;
+                        pending_result = Some(Value::Object(string));
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/Class;" && target_name == "getSuperclass"
+                        && target_proto == "()Ljava/lang/Class;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.getSuperclass receiver is null at PC {}", pc))?;
+                        let descriptor = self.represented_class_descriptor(receiver)?;
+                        let superclass = self.hierarchy.get_class(&descriptor)
+                            .and_then(|class| class.superclass_descriptor.clone());
+                        pending_result = match superclass {
+                            Some(parent) => {
+                                let mirror = self.get_or_create_class_mirror(&parent)?;
+                                Some(Value::Object(mirror))
+                            }
+                            None => Some(Value::Null),
+                        };
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/Class;" && target_name == "isInstance"
+                        && target_proto == "(Ljava/lang/Object;)Z"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.isInstance receiver is null at PC {}", pc))?;
+                        let descriptor = self.represented_class_descriptor(receiver)?;
+                        let matches = match args.get(1).and_then(Value::as_object).filter(|id| *id != 0) {
+                            Some(object) => {
+                                let object_class = self.heap.get(object)
+                                    .map_err(|error| format!("Class.isInstance argument lookup failed at PC {}: {:?}", pc, error))?
+                                    .class_descriptor().to_owned();
+                                self.hierarchy.is_assignable_from(&descriptor, &object_class)
+                            }
+                            None => false,
+                        };
+                        pending_result = Some(Value::Int(if matches { 1 } else { 0 }));
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/Class;" && target_name == "isAssignableFrom"
+                        && target_proto == "(Ljava/lang/Class;)Z"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.isAssignableFrom receiver is null at PC {}", pc))?;
+                        let target = self.represented_class_descriptor(receiver)?;
+                        let argument_mirror = args.get(1).and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.isAssignableFrom argument Class is null at PC {}", pc))?;
+                        let source = self.represented_class_descriptor(argument_mirror)?;
+                        pending_result = Some(Value::Int(
+                            if self.hierarchy.is_assignable_from(&target, &source) { 1 } else { 0 },
+                        ));
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/Class;" && target_name == "getModifiers"
+                        && target_proto == "()I"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.getModifiers receiver is null at PC {}", pc))?;
+                        let descriptor = self.represented_class_descriptor(receiver)?;
+                        let modifiers = self.hierarchy.get_class(&descriptor)
+                            .map(|class| class.access_flags)
+                            .unwrap_or(0x0001);
+                        pending_result = Some(Value::Int(modifiers as i32));
+                        pc += 3;
+                        continue;
+                    }
+
+                    // Class.getDeclaredMethod(String, Class[]) / getMethod(...)
+                    // resolve against linked class declarations. The parameter
+                    // Class[] mirrors are turned back into descriptors; the
+                    // return type comes from the single matching declaration.
+                    if target_class == "Ljava/lang/Class;"
+                        && matches!(target_name, "getDeclaredMethod" | "getMethod")
+                        && target_proto == "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.{} receiver is null at PC {}", target_name, pc))?;
+                        let descriptor = self.represented_class_descriptor(receiver)?;
+                        let name_id = args.get(1).and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.{} method name is null at PC {}", target_name, pc))?;
+                        let method_name = self.heap.get_string(name_id)
+                            .map_err(|error| format!("Class.{} name is not a String at PC {}: {:?}", target_name, pc, error))?
+                            .to_owned();
+                        let mut parameter_descriptors = Vec::new();
+                        if let Some(array) = args.get(2).and_then(Value::as_object).filter(|id| *id != 0) {
+                            let length = self.heap.array_length(array)
+                                .map_err(|error| format!("Class.{} parameter array lookup failed at PC {}: {:?}", target_name, pc, error))?;
+                            for index in 0..length {
+                                let mirror = self.heap.get_array_element(array, index as i32)
+                                    .map_err(|error| format!("Class.{} parameter read failed at PC {}: {:?}", target_name, pc, error))?
+                                    .as_object().filter(|id| *id != 0)
+                                    .ok_or_else(|| format!("Class.{} parameter {} Class is null at PC {}", target_name, index, pc))?;
+                                parameter_descriptors.push(self.represented_class_descriptor(mirror)?);
+                            }
+                        }
+                        // Walk the class chain; getMethod only considers public
+                        // declarations like the Java API.
+                        let public_only = target_name == "getMethod";
+                        let mut owner = descriptor.clone();
+                        // Signatures are collected into owned strings because the
+                        // walk borrows the shared hierarchy behind `&self`.
+                        let mut found_signature: Option<(String, String, u32)> = None;
+                        for _ in 0..128 {
+                            let Some(class) = self.hierarchy.get_class(&owner) else { break };
+                            for ((candidate_name, candidate_proto), definition) in class.methods.iter() {
+                                if candidate_name != &method_name { continue; }
+                                let candidate_params = parse_parameter_descriptors(candidate_proto)?;
+                                if candidate_params != parameter_descriptors { continue; }
+                                if public_only && definition.access_flags & 0x0001 == 0 { continue; }
+                                found_signature = Some((
+                                    owner.clone(),
+                                    candidate_proto.clone(),
+                                    definition.access_flags,
+                                ));
+                                break;
+                            }
+                            if found_signature.is_some() { break; }
+                            match &class.superclass_descriptor {
+                                Some(parent) => owner = parent.clone(),
+                                None => break,
+                            }
+                        }
+                        let Some((declaring, prototype, access_flags)) = found_signature else {
+                            if let Some(diagnostics) = self.diagnostics {
+                                diagnostics.record_detailed(
+                                    DiagnosticSeverity::MissingApi, "Reflection", "REFLECT_METHOD_NOT_FOUND",
+                                    "A reflected method lookup found no linked DEX declaration",
+                                    Some(&format!("{}->{}{}", descriptor, method_name, parameter_descriptors.join(""))),
+                                    Some("Check the reflected class, method name and parameter types against the loaded DEX declarations"),
+                                );
+                            }
+                            return Err(format!(
+                                "java.lang.NoSuchMethodException: {}.{}({}) at PC {}",
+                                class_descriptor_to_java_name(&descriptor), method_name,
+                                parameter_descriptors.join(""), pc
+                            ));
+                        };
+                        let method = self.allocate_reflect_method(&declaring, &method_name, &prototype, access_flags)?;
+                        pending_result = Some(Value::Object(method));
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/Class;"
+                        && matches!(target_name, "getDeclaredMethods" | "getMethods")
+                        && target_proto == "()[Ljava/lang/reflect/Method;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.{} receiver is null at PC {}", target_name, pc))?;
+                        let descriptor = self.represented_class_descriptor(receiver)?;
+                        let public_only = target_name == "getMethods";
+                        let mut signatures: Vec<(String, String, String)> = Vec::new();
+                        let mut owner = descriptor.clone();
+                        for _ in 0..128 {
+                            let Some(class) = self.hierarchy.get_class(&owner) else { break };
+                            for ((name, prototype), definition) in class.methods.iter() {
+                                if public_only && definition.access_flags & 0x0001 == 0 { continue; }
+                                signatures.push((owner.clone(), name.clone(), prototype.clone()));
+                            }
+                            match &class.superclass_descriptor {
+                                Some(parent) => owner = parent.clone(),
+                                None => break,
+                            }
+                        }
+                        // getDeclaredMethods returns only the receiver class's own
+                        // declarations; getMethods walks the whole chain.
+                        if !public_only {
+                            signatures.retain(|(declaring, _, _)| declaring == &descriptor);
+                        }
+                        let array = self.heap.allocate_array(
+                            "[Ljava/lang/reflect/Method;", signatures.len() as i32
+                        ).map_err(|error| format!("Class.{} array allocation failed at PC {}: {:?}", target_name, pc, error))?;
+                        for (index, (declaring, name, prototype)) in signatures.iter().enumerate() {
+                            let access_flags = self.hierarchy.get_class(declaring)
+                                .and_then(|class| class.methods.get(&(name.clone(), prototype.clone())))
+                                .map(|definition| definition.access_flags)
+                                .unwrap_or(0x0001);
+                            let method = self.allocate_reflect_method(declaring, name, prototype, access_flags)?;
+                            self.heap.set_array_element(array, index as i32, Value::Object(method))
+                                .map_err(|error| format!("Class.{} array write failed at PC {}: {:?}", target_name, pc, error))?;
+                        }
+                        pending_result = Some(Value::Object(array));
+                        pc += 3;
+                        continue;
+                    }
+
+                    // Class.getDeclaredField(String) / getField(String).
+                    if target_class == "Ljava/lang/Class;"
+                        && matches!(target_name, "getDeclaredField" | "getField")
+                        && target_proto == "(Ljava/lang/String;)Ljava/lang/reflect/Field;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.{} receiver is null at PC {}", target_name, pc))?;
+                        let descriptor = self.represented_class_descriptor(receiver)?;
+                        let name_id = args.get(1).and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.{} field name is null at PC {}", target_name, pc))?;
+                        let field_name = self.heap.get_string(name_id)
+                            .map_err(|error| format!("Class.{} name is not a String at PC {}: {:?}", target_name, pc, error))?
+                            .to_owned();
+                        let public_only = target_name == "getField";
+                        let mut owner = descriptor.clone();
+                        let mut found: Option<(String, String, u32, bool)> = None;
+                        for _ in 0..128 {
+                            let Some(class) = self.hierarchy.get_class(&owner) else { break };
+                            if let Some(definition) = class.fields.get(&field_name) {
+                                if !(public_only && definition.access_flags & 0x0001 == 0) {
+                                    found = Some((
+                                        owner.clone(),
+                                        definition.field_type.clone(),
+                                        definition.access_flags,
+                                        definition.is_static,
+                                    ));
+                                    break;
+                                }
+                            }
+                            match &class.superclass_descriptor {
+                                Some(parent) => owner = parent.clone(),
+                                None => break,
+                            }
+                        }
+                        let Some((declaring, field_type, access_flags, is_static)) = found else {
+                            if let Some(diagnostics) = self.diagnostics {
+                                diagnostics.record_detailed(
+                                    DiagnosticSeverity::MissingApi, "Reflection", "REFLECT_FIELD_NOT_FOUND",
+                                    "A reflected field lookup found no linked DEX declaration",
+                                    Some(&format!("{}->{}", descriptor, field_name)),
+                                    Some("Check the reflected class and field name against the loaded DEX declarations"),
+                                );
+                            }
+                            return Err(format!(
+                                "java.lang.NoSuchFieldException: {}.{} at PC {}",
+                                class_descriptor_to_java_name(&descriptor), field_name, pc
+                            ));
+                        };
+                        let field = self.allocate_reflect_field(&declaring, &field_name, &field_type, access_flags, is_static)?;
+                        pending_result = Some(Value::Object(field));
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/Class;" && target_name == "getDeclaredFields"
+                        && target_proto == "()[Ljava/lang/reflect/Field;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.getDeclaredFields receiver is null at PC {}", pc))?;
+                        let descriptor = self.represented_class_descriptor(receiver)?;
+                        let mut entries: Vec<(String, u32, bool, String)> = Vec::new();
+                        if let Some(class) = self.hierarchy.get_class(&descriptor) {
+                            for (name, definition) in class.fields.iter() {
+                                entries.push((
+                                    definition.field_type.clone(),
+                                    definition.access_flags,
+                                    definition.is_static,
+                                    name.clone(),
+                                ));
+                            }
+                        }
+                        let array = self.heap.allocate_array(
+                            "[Ljava/lang/reflect/Field;", entries.len() as i32
+                        ).map_err(|error| format!("Class.getDeclaredFields array allocation failed at PC {}: {:?}", pc, error))?;
+                        for (index, (field_type, access_flags, is_static, name)) in entries.iter().enumerate() {
+                            let field = self.allocate_reflect_field(&descriptor, name, field_type, *access_flags, *is_static)?;
+                            self.heap.set_array_element(array, index as i32, Value::Object(field))
+                                .map_err(|error| format!("Class.getDeclaredFields array write failed at PC {}: {:?}", pc, error))?;
+                        }
+                        pending_result = Some(Value::Object(array));
+                        pc += 3;
+                        continue;
+                    }
+
+                    // Class.newInstance(): allocate the represented class and
+                    // run its no-argument constructor like Object.<init>.
+                    if target_class == "Ljava/lang/Class;" && target_name == "newInstance"
+                        && target_proto == "()Ljava/lang/Object;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Class.newInstance receiver is null at PC {}", pc))?;
+                        let descriptor = self.represented_class_descriptor(receiver)?;
+                        let constructor_proto = "()V";
+                        let mut owner = descriptor.clone();
+                        let mut constructor_id = None;
+                        for _ in 0..128 {
+                            let Some(class) = self.hierarchy.get_class(&owner) else { break };
+                            if class.methods.contains_key(&("<init>".to_owned(), constructor_proto.to_owned())) {
+                                if let Some(id) = self.method_lookup
+                                    .and_then(|lookup| lookup.get(&(owner.clone(), "<init>".to_owned(), constructor_proto.to_owned())).copied()) {
+                                    constructor_id = Some(id);
+                                    break;
+                                }
+                            }
+                            match &class.superclass_descriptor {
+                                Some(parent) => owner = parent.clone(),
+                                None => break,
+                            }
+                        }
+                        let instance = self.heap.allocate_instance(&descriptor)
+                            .map_err(|error| format!("Class.newInstance allocation failed for {} at PC {}: {:?}", descriptor, pc, error))?;
+                        if let Some(id) = constructor_id {
+                            let remaining = step_limit.saturating_sub(steps);
+                            let trace_depth_before_call = trace.frames.len();
+                            let sub_report = self.execute_internal(id, &[Value::Object(instance)], remaining, call_depth + 1, trace)
+                                .map_err(|error| format!("Class.newInstance constructor for {} failed at PC {}: {}", descriptor, pc, error))?;
+                            steps += sub_report.steps_executed;
+                            if let ExecutionStopReason::UncaughtException(mut uncaught_ex) = sub_report.stop_reason {
+                                // Mirror the standard nested-call exception handling:
+                                // a handler in this frame catches the constructor
+                                // exception; otherwise it keeps unwinding.
+                                let mut caught_pc = None;
+                                for block in try_blocks.iter() {
+                                    if block.covers(pc) {
+                                        if let Some(target) = block.find_handler(&uncaught_ex.class_descriptor, |t, s| self.hierarchy.is_assignable_from(t, s)) {
+                                            caught_pc = Some(target);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(target) = caught_pc {
+                                    trace.frames.truncate(trace_depth_before_call);
+                                    pending_exception = Some(uncaught_ex.exception_object);
+                                    pc = target;
+                                    continue;
+                                }
+                                trace.push_frame(&method_class, &method_name, &method_proto, pc);
+                                uncaught_ex.stack_trace = trace.clone();
+                                return Ok(InterpreterReport {
+                                    stop_reason: ExecutionStopReason::UncaughtException(uncaught_ex),
+                                    steps_executed: steps,
+                                });
+                            }
+                            if let ExecutionStopReason::StepLimitExceeded = sub_report.stop_reason {
+                                return Ok(InterpreterReport {
+                                    stop_reason: ExecutionStopReason::StepLimitExceeded,
+                                    steps_executed: steps,
+                                });
+                            }
+                        }
+                        pending_result = Some(Value::Object(instance));
+                        pc += 3;
+                        continue;
+                    }
+
+                    // ---- java.lang.reflect.Method ----
+                    // Method.invoke re-enters the interpreter with the resolved
+                    // DEX declaration, unboxing the Object[] arguments and boxing
+                    // primitive returns like the JVM does for reflective calls.
+                    if target_class == "Ljava/lang/reflect/Method;" && target_name == "invoke"
+                        && target_proto == "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Method.invoke receiver is null at PC {}", pc))?;
+                        if self.heap.get(receiver)
+                            .map_err(|error| format!("Method.invoke receiver lookup failed at PC {}: {:?}", pc, error))?
+                            .class_descriptor() != "Ljava/lang/reflect/Method;" {
+                            return Err(format!("Method.invoke receiver is not a Method object at PC {}", pc));
+                        }
+                        let declaring = self.reflect_string_field(receiver, "__stride_target_class")?;
+                        let method_name = self.reflect_string_field(receiver, "__stride_target_name")?;
+                        let prototype = self.reflect_string_field(receiver, "__stride_target_proto")?;
+                        let access_flags = self.reflect_modifiers(receiver)? as u32;
+                        let is_static = access_flags & 0x0008 != 0;
+                        let parameter_descriptors = parse_parameter_descriptors(&prototype)?;
+                        let return_descriptor = parse_return_descriptor(&prototype)?;
+                        // Resolve the target declaration to a runtime method ID.
+                        let method_id = self.method_lookup
+                            .and_then(|lookup| lookup.get(&(declaring.clone(), method_name.clone(), prototype.clone())).copied());
+                        let Some(method_id) = method_id else {
+                            if let Some(diagnostics) = self.diagnostics {
+                                diagnostics.record_detailed(
+                                    DiagnosticSeverity::MissingApi, "Reflection", "REFLECT_INVOKE_TARGET_UNRESOLVED",
+                                    "A reflective invocation found no executable DEX body for the reflected declaration",
+                                    Some(&format!("{}->{}{}", declaring, method_name, prototype)),
+                                    Some("The declaration is linked but has no loaded method body; framework reflect targets are not yet bridged"),
+                                );
+                            }
+                            return Err(format!(
+                                "java.lang.reflect.InvocationTargetException: no executable body for {}->{}{} at PC {}",
+                                declaring, method_name, prototype, pc
+                            ));
+                        };
+                        // Receiver for instance methods; static methods ignore it.
+                        let receiver_object = if is_static {
+                            None
+                        } else {
+                            match args.get(1).and_then(Value::as_object).filter(|id| *id != 0) {
+                                Some(object) => Some(object),
+                                None => return Err(format!(
+                                    "java.lang.NullPointerException: Method.invoke receiver for instance method {}->{} at PC {}",
+                                    declaring, method_name, pc
+                                )),
+                            }
+                        };
+                        // Unbox Object[] arguments per the prototype.
+                        let mut invoke_args = Vec::with_capacity(parameter_descriptors.len() + 1);
+                        if let Some(object) = receiver_object {
+                            invoke_args.push(Value::Object(object));
+                        }
+                        if let Some(array) = args.get(2).and_then(Value::as_object).filter(|id| *id != 0) {
+                            let length = self.heap.array_length(array)
+                                .map_err(|error| format!("Method.invoke argument array lookup failed at PC {}: {:?}", pc, error))?;
+                            if length as usize != parameter_descriptors.len() {
+                                return Err(format!(
+                                    "java.lang.IllegalArgumentException: Method.invoke expected {} arguments, received {} at PC {}",
+                                    parameter_descriptors.len(), length, pc
+                                ));
+                            }
+                            for (index, descriptor) in parameter_descriptors.iter().enumerate() {
+                                let element = self.heap.get_array_element(array, index as i32)
+                                    .map_err(|error| format!("Method.invoke argument read failed at PC {}: {:?}", pc, error))?;
+                                invoke_args.push(self.unbox_reflection_value(&element, descriptor, index)?);
+                            }
+                        } else if !parameter_descriptors.is_empty() {
+                            return Err(format!(
+                                "java.lang.IllegalArgumentException: Method.invoke expected {} arguments, received null array at PC {}",
+                                parameter_descriptors.len(), pc
+                            ));
+                        }
+                        let remaining = step_limit.saturating_sub(steps);
+                        let trace_depth_before_call = trace.frames.len();
+                        let sub_report = self.execute_internal(method_id, &invoke_args, remaining, call_depth + 1, trace)
+                            .map_err(|error| format!(
+                                "Reflective {}->{}{} invocation at PC {}: {}",
+                                declaring, method_name, prototype, pc, error
+                            ))?;
+                        steps += sub_report.steps_executed;
+                        match sub_report.stop_reason {
+                            ExecutionStopReason::ReturnedValue(value) => {
+                                pending_result = Some(self.box_reflection_value(value, &return_descriptor)?);
+                            }
+                            ExecutionStopReason::ReturnedVoid | ExecutionStopReason::StepLimitExceeded => {
+                                pending_result = None;
+                            }
+                            ExecutionStopReason::UncaughtException(mut uncaught_ex) => {
+                                let mut caught_pc = None;
+                                for block in try_blocks.iter() {
+                                    if block.covers(pc) {
+                                        if let Some(target) = block.find_handler(&uncaught_ex.class_descriptor, |t, s| self.hierarchy.is_assignable_from(t, s)) {
+                                            caught_pc = Some(target);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(target) = caught_pc {
+                                    trace.frames.truncate(trace_depth_before_call);
+                                    pending_exception = Some(uncaught_ex.exception_object);
+                                    pc = target;
+                                    continue;
+                                }
+                                trace.push_frame(&method_class, &method_name, &method_proto, pc);
+                                uncaught_ex.stack_trace = trace.clone();
+                                return Ok(InterpreterReport {
+                                    stop_reason: ExecutionStopReason::UncaughtException(uncaught_ex),
+                                    steps_executed: steps,
+                                });
+                            }
+                        }
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/reflect/Method;" && target_name == "getName"
+                        && target_proto == "()Ljava/lang/String;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Method.getName receiver is null at PC {}", pc))?;
+                        let name = self.reflect_string_field(receiver, "__stride_target_name")?;
+                        let string = self.heap.allocate_string(&name)
+                            .map_err(|error| format!("Method.getName allocation failed at PC {}: {:?}", pc, error))?;
+                        pending_result = Some(Value::Object(string));
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/reflect/Method;" && target_name == "getDeclaringClass"
+                        && target_proto == "()Ljava/lang/Class;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Method.getDeclaringClass receiver is null at PC {}", pc))?;
+                        let declaring = self.reflect_string_field(receiver, "__stride_target_class")?;
+                        let mirror = self.get_or_create_class_mirror(&declaring)?;
+                        pending_result = Some(Value::Object(mirror));
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/reflect/Method;" && target_name == "getParameterTypes"
+                        && target_proto == "()[Ljava/lang/Class;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Method.getParameterTypes receiver is null at PC {}", pc))?;
+                        let prototype = self.reflect_string_field(receiver, "__stride_target_proto")?;
+                        let parameters = parse_parameter_descriptors(&prototype)?;
+                        let array = self.heap.allocate_array("[Ljava/lang/Class;", parameters.len() as i32)
+                            .map_err(|error| format!("Method.getParameterTypes allocation failed at PC {}: {:?}", pc, error))?;
+                        for (index, descriptor) in parameters.iter().enumerate() {
+                            let mirror = self.get_or_create_class_mirror(descriptor)?;
+                            self.heap.set_array_element(array, index as i32, Value::Object(mirror))
+                                .map_err(|error| format!("Method.getParameterTypes write failed at PC {}: {:?}", pc, error))?;
+                        }
+                        pending_result = Some(Value::Object(array));
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/reflect/Method;" && target_name == "getReturnType"
+                        && target_proto == "()Ljava/lang/Class;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Method.getReturnType receiver is null at PC {}", pc))?;
+                        let prototype = self.reflect_string_field(receiver, "__stride_target_proto")?;
+                        let returns = parse_return_descriptor(&prototype)?;
+                        let mirror = self.get_or_create_class_mirror(&returns)?;
+                        pending_result = Some(Value::Object(mirror));
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/reflect/Method;" && target_name == "getModifiers"
+                        && target_proto == "()I"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Method.getModifiers receiver is null at PC {}", pc))?;
+                        pending_result = Some(Value::Int(self.reflect_modifiers(receiver)?));
+                        pc += 3;
+                        continue;
+                    }
+
+                    // ---- java.lang.reflect.Field ----
+                    // Field.get/set operate on the managed heap: instance fields
+                    // through the receiver object, static fields through the shared
+                    // static-field store. Java access checks are not enforced;
+                    // Stride's reflective surface is already host-privileged.
+                    if target_class == "Ljava/lang/reflect/Field;" && target_name == "get"
+                        && target_proto == "(Ljava/lang/Object;)Ljava/lang/Object;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Field.get receiver is null at PC {}", pc))?;
+                        let declaring = self.reflect_string_field(receiver, "__stride_target_class")?;
+                        let field_name = self.reflect_string_field(receiver, "__stride_target_name")?;
+                        let field_type = self.reflect_string_field(receiver, "__stride_field_type")?;
+                        let is_static = self.heap.get_instance_field(receiver, "__stride_field_static")
+                            .map_err(|error| format!("Field.get static lookup failed at PC {}: {:?}", pc, error))?
+                            .as_int() != 0;
+                        let raw = if is_static {
+                            self.read_static_field(&(declaring, field_name))
+                        } else {
+                            let object = args.get(1).and_then(Value::as_object)
+                                .filter(|id| *id != 0)
+                                .ok_or_else(|| format!("java.lang.NullPointerException: Field.get instance receiver is null at PC {}", pc))?;
+                            self.heap.get_instance_field(object, &field_name)
+                                .map_err(|error| format!("Field.get instance field {} lookup failed at PC {}: {:?}", field_name, pc, error))?
+                        };
+                        pending_result = Some(self.box_reflection_value(raw, &field_type)?);
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/reflect/Field;" && target_name == "set"
+                        && target_proto == "(Ljava/lang/Object;Ljava/lang/Object;)V"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Field.set receiver is null at PC {}", pc))?;
+                        let declaring = self.reflect_string_field(receiver, "__stride_target_class")?;
+                        let field_name = self.reflect_string_field(receiver, "__stride_target_name")?;
+                        let field_type = self.reflect_string_field(receiver, "__stride_field_type")?;
+                        let is_static = self.heap.get_instance_field(receiver, "__stride_field_static")
+                            .map_err(|error| format!("Field.set static lookup failed at PC {}: {:?}", pc, error))?
+                            .as_int() != 0;
+                        let value = args.get(2).cloned().unwrap_or(Value::Null);
+                        let unboxed = self.unbox_reflection_value(&value, &field_type, 0)?;
+                        if is_static {
+                            self.write_static_field((declaring, field_name), unboxed);
+                        } else {
+                            let object = args.get(1).and_then(Value::as_object)
+                                .filter(|id| *id != 0)
+                                .ok_or_else(|| format!("java.lang.NullPointerException: Field.set instance receiver is null at PC {}", pc))?;
+                            self.heap.set_instance_field(object, &field_name, unboxed)
+                                .map_err(|error| format!("Field.set instance write failed at PC {}: {:?}", pc, error))?;
+                        }
+                        pending_result = None;
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/reflect/Field;" && target_name == "getName"
+                        && target_proto == "()Ljava/lang/String;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Field.getName receiver is null at PC {}", pc))?;
+                        let name = self.reflect_string_field(receiver, "__stride_target_name")?;
+                        let string = self.heap.allocate_string(&name)
+                            .map_err(|error| format!("Field.getName allocation failed at PC {}: {:?}", pc, error))?;
+                        pending_result = Some(Value::Object(string));
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/reflect/Field;" && target_name == "getType"
+                        && target_proto == "()Ljava/lang/Class;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Field.getType receiver is null at PC {}", pc))?;
+                        let field_type = self.reflect_string_field(receiver, "__stride_field_type")?;
+                        let mirror = self.get_or_create_class_mirror(&field_type)?;
+                        pending_result = Some(Value::Object(mirror));
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/reflect/Field;" && target_name == "getModifiers"
+                        && target_proto == "()I"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Field.getModifiers receiver is null at PC {}", pc))?;
+                        pending_result = Some(Value::Int(self.reflect_modifiers(receiver)?));
+                        pc += 3;
+                        continue;
+                    }
+
+                    // setAccessible only records the requested state. Stride's
+                    // reflective surface does not enforce Java access checks, so
+                    // the flag is stored for guest-visible getAccessible queries.
+                    if target_class == "Ljava/lang/reflect/Field;" && target_name == "setAccessible"
+                        && target_proto == "(Z)V"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Field.setAccessible receiver is null at PC {}", pc))?;
+                        let flag = args.get(1).map(Value::as_int).unwrap_or(0) != 0;
+                        self.heap.set_instance_field(receiver, "__stride_accessible", Value::Int(if flag { 1 } else { 0 }))
+                            .map_err(|error| format!("Field.setAccessible write failed at PC {}: {:?}", pc, error))?;
+                        pending_result = None;
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/reflect/Field;" && target_name == "getDeclaringClass"
+                        && target_proto == "()Ljava/lang/Class;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Field.getDeclaringClass receiver is null at PC {}", pc))?;
+                        let declaring = self.reflect_string_field(receiver, "__stride_target_class")?;
+                        let mirror = self.get_or_create_class_mirror(&declaring)?;
+                        pending_result = Some(Value::Object(mirror));
+                        pc += 3;
+                        continue;
+                    }
+
+                    // ---- java.lang.reflect.Modifier ----
+                    if target_class == "Ljava/lang/reflect/Modifier;" && target_proto == "(I)Z" {
+                        let bit = match target_name {
+                            "isPublic" => 0x0001,
+                            "isPrivate" => 0x0002,
+                            "isProtected" => 0x0004,
+                            "isStatic" => 0x0008,
+                            "isFinal" => 0x0010,
+                            "isSynchronized" => 0x0020,
+                            "isVolatile" => 0x0040,
+                            "isTransient" => 0x0080,
+                            "isNative" => 0x0100,
+                            "isInterface" => 0x0200,
+                            "isAbstract" => 0x0400,
+                            "isStrict" => 0x0800,
+                            _ => 0,
+                        };
+                        if bit != 0 {
+                            let modifiers = args.first().map(Value::as_int).unwrap_or(0);
+                            pending_result = Some(Value::Int(if modifiers & bit as i32 != 0 { 1 } else { 0 }));
+                            pc += 3;
+                            continue;
+                        }
                     }
 
                     // Thread.getStackTrace exposes the active guest DEX call frames.
@@ -5928,4 +6997,533 @@ mod tests {
         assert_eq!(method, "capture");
     }
 
+    // ------------------------------------------------------------------
+    // Java reflection: Class metadata, Method.invoke, Field.get/set.
+    // ------------------------------------------------------------------
+
+    /// Model target method ids used by the reflection fixtures.
+    const REFLECT_ADD_METHOD: u32 = 100;
+    const REFLECT_INIT_METHOD: u32 = 101;
+
+    /// Builds a VM with caller methods plus a linked Model hierarchy entry
+    /// whose `add(II)I` and `<init>()V` bodies are resolvable through the
+    /// method lookup. Every fixture state is leaked for the VM's lifetime,
+    /// which is fine for an isolated #[test].
+    fn reflection_vm(callers: &[(u32, MethodCode, MethodReference)]) -> ArtVm<'static> {
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut model = crate::hierarchy::RuntimeClass::new("Ltest/Model;", Some("Ljava/lang/Object;"));
+        model.register_method_with_flags("add", "(II)I", REFLECT_ADD_METHOD, false, 0x0009);
+        model.register_method_with_flags("<init>", "()V", REFLECT_INIT_METHOD, true, 0x0001);
+        model.fields.insert("score".into(), stride_dex_inspector::classes::FieldDefinition {
+            field_index: 0, name: "score".into(), field_type: "I".into(),
+            access_flags: 0x0001, is_static: false, initial_int_value: None,
+        });
+        hierarchy.register_class(model);
+        let mut methods = HashMap::new();
+        let mut references = Vec::new();
+        for (id, code, reference) in callers {
+            methods.insert(*id, code.clone());
+            references.push(reference.clone());
+        }
+        methods.insert(REFLECT_ADD_METHOD, MethodCode {
+            class_descriptor: "Ltest/Model;".into(),
+            name: "add".into(),
+            prototype: "(II)I".into(),
+            // add-int v0, v2, v3; return v0
+            code_units: vec![0x0090, 0x0203, 0x000f, 0x0000],
+            registers_size: 4,
+            ins_size: 2,
+            try_blocks: vec![],
+        });
+        methods.insert(REFLECT_INIT_METHOD, MethodCode {
+            class_descriptor: "Ltest/Model;".into(),
+            name: "<init>".into(),
+            prototype: "()V".into(),
+            // const/4 v0, #7; iput v0, v1, field@0; return-void
+            code_units: vec![0x7012, 0x1059, 0x0000, 0x000e],
+            registers_size: 2,
+            ins_size: 1,
+            try_blocks: vec![],
+        });
+        let lookup = HashMap::from([
+            (("Ltest/Model;".to_string(), "add".to_string(), "(II)I".to_string()), REFLECT_ADD_METHOD),
+            (("Ltest/Model;".to_string(), "<init>".to_string(), "()V".to_string()), REFLECT_INIT_METHOD),
+        ]);
+        let types = vec!["Ltest/Model;".to_string()];
+        let fields = vec![FieldReference {
+            field_index: 0,
+            class_descriptor: "Ltest/Model;".into(),
+            name: "constructed".into(),
+            field_type: "I".into(),
+        }];
+        let heap = Box::leak(Box::new(heap));
+        let hierarchy = Box::leak(Box::new(hierarchy));
+        let monitors = Box::leak(Box::new(MonitorTable::new()));
+        let jni = Box::leak(Box::new(JniNativeRegistry::new()));
+        let methods = Box::leak(Box::new(methods));
+        let references = Box::leak(Box::new(references));
+        let lookup = Box::leak(Box::new(lookup));
+        let types = Box::leak(Box::new(types));
+        let fields = Box::leak(Box::new(fields));
+        let mut vm = ArtVm::new(heap, hierarchy, monitors, jni, methods, &[]);
+        vm.attach_dex_metadata(types, fields);
+        vm.attach_method_resolver(references, lookup);
+        vm
+    }
+
+    fn caller(code_units: Vec<u16>, registers: usize, ins: usize) -> MethodCode {
+        MethodCode {
+            class_descriptor: "Ltest/Caller;".into(),
+            name: "reflect".into(),
+            prototype: "()Ljava/lang/Object;".into(),
+            code_units,
+            registers_size: registers,
+            ins_size: ins,
+            try_blocks: vec![],
+        }
+    }
+
+    fn reference(owner: &str, name: &str, prototype: &str) -> MethodReference {
+        MethodReference {
+            method_index: 0,
+            class_descriptor: owner.into(),
+            name: name.into(),
+            prototype: prototype.into(),
+        }
+    }
+
+    #[test]
+    fn class_reflection_reports_java_names_and_simple_names() {
+        let mut vm = reflection_vm(&[(
+            1,
+            // invoke-virtual {v1}, Class.getName; move-result-object v0; return-object v0
+            caller(vec![0x106e, 0x0000, 0x0001, 0x000c, 0x0000, 0x0011], 2, 1),
+            reference("Ljava/lang/Class;", "getName", "()Ljava/lang/String;"),
+        ), (
+            2,
+            // invoke-virtual {v1}, Class.getSimpleName; move-result-object v0; return-object v0
+            caller(vec![0x106e, 0x0001, 0x0001, 0x000c, 0x0000, 0x0011], 2, 1),
+            reference("Ljava/lang/Class;", "getSimpleName", "()Ljava/lang/String;"),
+        )]);
+        for (descriptor, expected_name, expected_simple) in [
+            ("Ltest/Model;", "test.Model", "Model"),
+            ("[Ltest/Model;", "[Ltest.Model;", "Model[]"),
+            ("[I", "[int", "int[]"),
+            ("I", "int", "int"),
+        ] {
+            let mirror = vm.get_or_create_class_mirror(descriptor).unwrap();
+            match vm.execute_method(1, &[Value::Object(mirror)], 16).unwrap().stop_reason {
+                ExecutionStopReason::ReturnedValue(Value::Object(string)) => {
+                    assert_eq!(vm.heap.get_string(string).unwrap(), expected_name);
+                }
+                other => panic!("Class.getName for {} failed: {:?}", descriptor, other),
+            }
+            match vm.execute_method(2, &[Value::Object(mirror)], 16).unwrap().stop_reason {
+                ExecutionStopReason::ReturnedValue(Value::Object(string)) => {
+                    assert_eq!(vm.heap.get_string(string).unwrap(), expected_simple);
+                }
+                other => panic!("Class.getSimpleName for {} failed: {:?}", descriptor, other),
+            }
+        }
+    }
+
+    #[test]
+    fn class_reflection_reports_superclass_from_hierarchy() {
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        hierarchy.register_class(crate::hierarchy::RuntimeClass::new("Ltest/Model;", Some("Ltest/Base;")));
+        hierarchy.register_class(crate::hierarchy::RuntimeClass::new("Ltest/Base;", Some("Ljava/lang/Object;")));
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let methods = HashMap::from([(
+            1u32,
+            caller(
+                vec![0x106e, 0x0000, 0x0001, 0x000c, 0x0000, 0x0011],
+                2,
+                1,
+            ),
+        )]);
+        let references = vec![reference("Ljava/lang/Class;", "getSuperclass", "()Ljava/lang/Class;")];
+        let lookup = HashMap::new();
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        vm.attach_method_resolver(&references, &lookup);
+        let model_mirror = vm.get_or_create_class_mirror("Ltest/Model;").unwrap();
+        let report = vm.execute_method(1, &[Value::Object(model_mirror)], 16).unwrap();
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(mirror)) => {
+                assert_eq!(vm.represented_class_descriptor(mirror).unwrap(), "Ltest/Base;");
+            }
+            other => panic!("Class.getSuperclass failed: {:?}", other),
+        }
+        // java.lang.Object itself has no superclass: the intrinsic must return null.
+        let object_mirror = vm.get_or_create_class_mirror("Ljava/lang/Object;").unwrap();
+        let report = vm.execute_method(1, &[Value::Object(object_mirror)], 16).unwrap();
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(value) => {
+                assert!(value.is_null(), "Object superclass must be null, got {:?}", value);
+            }
+            other => panic!("Expected null superclass, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn class_is_instance_and_is_assignable_from_follow_hierarchy() {
+        let mut heap = ManagedHeap::default();
+        let instance = heap.allocate_instance("Ltest/Model;").unwrap();
+        let mut hierarchy = ClassHierarchy::new();
+        hierarchy.register_class(crate::hierarchy::RuntimeClass::new("Ltest/Model;", Some("Ltest/Base;")));
+        hierarchy.register_class(crate::hierarchy::RuntimeClass::new("Ltest/Base;", Some("Ljava/lang/Object;")));
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let methods = HashMap::from([
+            (
+                1u32,
+                MethodCode {
+                    class_descriptor: "Ltest/Caller;".into(),
+                    name: "instanceCheck".into(),
+                    prototype: "(Ljava/lang/Class;Ljava/lang/Object;)Z".into(),
+                    // invoke-virtual {v1, v2}, Class.isInstance; move-result v0; return v0
+                    code_units: vec![0x206e, 0x0000, 0x0021, 0x000a, 0x0000, 0x000f, 0x0000],
+                    registers_size: 3,
+                    ins_size: 2,
+                    try_blocks: vec![],
+                },
+            ),
+            (
+                2u32,
+                MethodCode {
+                    class_descriptor: "Ltest/Caller;".into(),
+                    name: "assignableCheck".into(),
+                    prototype: "(Ljava/lang/Class;Ljava/lang/Class;)Z".into(),
+                    // invoke-virtual {v1, v2}, Class.isAssignableFrom; move-result v0; return v0
+                    code_units: vec![0x206e, 0x0001, 0x0021, 0x000a, 0x0000, 0x000f, 0x0000],
+                    registers_size: 3,
+                    ins_size: 2,
+                    try_blocks: vec![],
+                },
+            ),
+        ]);
+        let references = vec![
+            reference("Ljava/lang/Class;", "isInstance", "(Ljava/lang/Object;)Z"),
+            MethodReference { method_index: 1, class_descriptor: "Ljava/lang/Class;".into(), name: "isAssignableFrom".into(), prototype: "(Ljava/lang/Class;)Z".into() },
+        ];
+        let lookup = HashMap::new();
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &methods, &[]);
+        vm.attach_method_resolver(&references, &lookup);
+        let model_mirror = vm.get_or_create_class_mirror("Ltest/Model;").unwrap();
+        let base_mirror = vm.get_or_create_class_mirror("Ltest/Base;").unwrap();
+        let run = |vm: &mut ArtVm, method: u32, args: &[Value]| -> i32 {
+            match vm.execute_method(method, args, 16).unwrap().stop_reason {
+                ExecutionStopReason::ReturnedValue(Value::Int(value)) => value,
+                other => panic!("reflection check failed: {:?}", other),
+            }
+        };
+        assert_eq!(run(&mut vm, 1, &[Value::Object(model_mirror), Value::Object(instance)]), 1);
+        assert_eq!(run(&mut vm, 1, &[Value::Object(base_mirror), Value::Object(instance)]), 1);
+        assert_eq!(run(&mut vm, 1, &[Value::Object(model_mirror), Value::Null]), 0);
+        assert_eq!(run(&mut vm, 2, &[Value::Object(base_mirror), Value::Object(model_mirror)]), 1);
+        assert_eq!(run(&mut vm, 2, &[Value::Object(model_mirror), Value::Object(base_mirror)]), 0);
+    }
+
+    #[test]
+    fn class_get_declared_method_and_method_invoke_execute_target() {
+        let mut vm = reflection_vm(&[
+            (
+                1,
+                // invoke-virtual {v1, v2, v3}, Class.getDeclaredMethod;
+                // move-result-object v0; return-object v0
+                caller(vec![0x306e, 0x0000, 0x0321, 0x000c, 0x0000, 0x0011], 4, 3),
+                reference("Ljava/lang/Class;", "getDeclaredMethod", "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;"),
+            ),
+            (
+                2,
+                // const/4 v0, #0; invoke-virtual {v1, v0, v2}, Method.invoke;
+                // move-result-object v0; return-object v0
+                caller(vec![0x0012, 0x306e, 0x0001, 0x0201, 0x000c, 0x0000, 0x0011], 3, 2),
+                reference("Ljava/lang/reflect/Method;", "invoke", "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;"),
+            ),
+        ]);
+        let model_mirror = vm.get_or_create_class_mirror("Ltest/Model;").unwrap();
+        let name = vm.heap.allocate_string("add").unwrap();
+        // Class[] { int.class, int.class } for add(int, int).
+        let int_mirror = vm.get_or_create_class_mirror("I").unwrap();
+        let params = vm.heap.allocate_array("[Ljava/lang/Class;", 2).unwrap();
+        for index in 0..2 {
+            vm.heap.set_array_element(params, index, Value::Object(int_mirror)).unwrap();
+        }
+        let report = vm.execute_method(
+            1,
+            &[Value::Object(model_mirror), Value::Object(name), Value::Object(params)],
+            32,
+        ).expect("getDeclaredMethod should resolve Model.add");
+        let method_object = match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(id)) => id,
+            other => panic!("Expected Method object, got {:?}", other),
+        };
+        assert_eq!(vm.reflect_string_field(method_object, "__stride_target_name").unwrap(), "add");
+        assert_eq!(vm.reflect_string_field(method_object, "__stride_target_proto").unwrap(), "(II)I");
+        assert_eq!(vm.reflect_modifiers(method_object).unwrap(), 0x0009);
+
+        // Build the Object[] argument array with boxed Integers and invoke the
+        // reflected Method through the second caller method.
+        let arguments = vm.heap.allocate_array("[Ljava/lang/Object;", 2).unwrap();
+        for (index, value) in [3, 4].into_iter().enumerate() {
+            let boxed = vm.heap.allocate_instance("Ljava/lang/Integer;").unwrap();
+            vm.heap.set_instance_field(boxed, "value", Value::Int(value)).unwrap();
+            vm.heap.set_array_element(arguments, index as i32, Value::Object(boxed)).unwrap();
+        }
+        let report = vm.execute_method(2, &[Value::Object(method_object), Value::Object(arguments)], 64)
+            .expect("Method.invoke should execute Model.add");
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(boxed)) => {
+                assert_eq!(vm.heap.get(boxed).unwrap().class_descriptor(), "Ljava/lang/Integer;");
+                assert_eq!(
+                    vm.heap.get_instance_field(boxed, "value").unwrap(),
+                    Value::Int(7),
+                    "Method.invoke must unbox Integer arguments, execute add(3, 4) and box the result"
+                );
+            }
+            other => panic!("Expected boxed result, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn method_invoke_rejects_wrong_argument_count_and_missing_targets() {
+        let mut vm = reflection_vm(&[(
+            1,
+            // const/4 v0, #0; invoke-virtual {v1, v0, v2}, Method.invoke;
+            // move-result-object v0; return-object v0
+            caller(vec![0x0012, 0x306e, 0x0000, 0x0201, 0x000c, 0x0000, 0x0011], 3, 2),
+            reference("Ljava/lang/reflect/Method;", "invoke", "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;"),
+        )]);
+        let missing_target = vm.allocate_reflect_method(
+            "Ltest/Model;", "subtract", "(II)I", 0x0009,
+        ).unwrap();
+        let empty_arguments = vm.heap.allocate_array("[Ljava/lang/Object;", 0).unwrap();
+        let error = vm.execute_method(1, &[Value::Object(missing_target), Value::Object(empty_arguments)], 32)
+            .expect_err("invoking an unresolved reflect target must fail");
+        assert!(error.contains("no executable body"), "unexpected error: {}", error);
+
+        let real_target = vm.allocate_reflect_method(
+            "Ltest/Model;", "add", "(II)I", 0x0009,
+        ).unwrap();
+        let too_few = vm.heap.allocate_array("[Ljava/lang/Object;", 1).unwrap();
+        let boxed = vm.heap.allocate_instance("Ljava/lang/Integer;").unwrap();
+        vm.heap.set_instance_field(boxed, "value", Value::Int(3)).unwrap();
+        vm.heap.set_array_element(too_few, 0, Value::Object(boxed)).unwrap();
+        let error = vm.execute_method(1, &[Value::Object(real_target), Value::Object(too_few)], 32)
+            .expect_err("argument-count mismatch must fail");
+        assert!(error.contains("expected 2 arguments"), "unexpected error: {}", error);
+    }
+
+    #[test]
+    fn class_get_declared_field_and_field_get_set_round_trip() {
+        let mut vm = reflection_vm(&[
+            (
+                1,
+                // invoke-virtual {v1, v2}, Field.get;
+                // move-result-object v0; return-object v0
+                caller(vec![0x206e, 0x0000, 0x0021, 0x000c, 0x0000, 0x0011], 3, 2),
+                reference("Ljava/lang/reflect/Field;", "get", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+            ),
+            (
+                2,
+                // invoke-virtual {v1, v2, v3}, Field.set; return-void
+                MethodCode {
+                    class_descriptor: "Ltest/Caller;".into(),
+                    name: "writeField".into(),
+                    prototype: "(Ljava/lang/reflect/Field;Ljava/lang/Object;Ljava/lang/Object;)V".into(),
+                    code_units: vec![0x306e, 0x0001, 0x0321, 0x000e],
+                    registers_size: 4,
+                    ins_size: 3,
+                    try_blocks: vec![],
+                },
+                MethodReference {
+                    method_index: 1,
+                    class_descriptor: "Ljava/lang/reflect/Field;".into(),
+                    name: "set".into(),
+                    prototype: "(Ljava/lang/Object;Ljava/lang/Object;)V".into(),
+                },
+            ),
+        ]);
+        let instance = vm.heap.allocate_instance("Ltest/Model;").unwrap();
+        vm.heap.set_instance_field(instance, "score", Value::Int(41)).unwrap();
+        let field = vm.allocate_reflect_field("Ltest/Model;", "score", "I", 0x0001, false).unwrap();
+        let report = vm.execute_method(1, &[Value::Object(field), Value::Object(instance)], 16)
+            .expect("Field.get should read the instance field");
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(boxed)) => {
+                assert_eq!(vm.heap.get_instance_field(boxed, "value").unwrap(), Value::Int(41));
+            }
+            other => panic!("Expected boxed field value, got {:?}", other),
+        }
+
+        // Field.set writes through the reflected metadata.
+        let replacement = vm.heap.allocate_instance("Ljava/lang/Integer;").unwrap();
+        vm.heap.set_instance_field(replacement, "value", Value::Int(99)).unwrap();
+        vm.execute_method(2, &[Value::Object(field), Value::Object(instance), Value::Object(replacement)], 16)
+            .expect("Field.set should write the instance field");
+        assert_eq!(vm.heap.get_instance_field(instance, "score").unwrap(), Value::Int(99));
+    }
+
+    #[test]
+    fn class_new_instance_allocates_and_runs_no_arg_constructor() {
+        let mut vm = reflection_vm(&[(
+            1,
+            // invoke-virtual {v1}, Class.newInstance;
+            // move-result-object v0; return-object v0
+            caller(vec![0x106e, 0x0000, 0x0001, 0x000c, 0x0000, 0x0011], 2, 1),
+            reference("Ljava/lang/Class;", "newInstance", "()Ljava/lang/Object;"),
+        )]);
+        let model_mirror = vm.get_or_create_class_mirror("Ltest/Model;").unwrap();
+        let report = vm.execute_method(1, &[Value::Object(model_mirror)], 32)
+            .expect("Class.newInstance should allocate Model and run <init>");
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(instance)) => {
+                assert_eq!(vm.heap.get(instance).unwrap().class_descriptor(), "Ltest/Model;");
+                assert_eq!(
+                    vm.heap.get_instance_field(instance, "constructed").unwrap(),
+                    Value::Int(7),
+                    "the constructor body must have executed through the interpreter"
+                );
+            }
+            other => panic!("Expected constructed instance, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn modifier_checks_decode_access_flag_bits() {
+        let mut vm = reflection_vm(&[(
+            1,
+            // invoke-static {v1}, Modifier.isPublic; move-result v0; return v0
+            caller(vec![0x1071, 0x0000, 0x0001, 0x000a, 0x0000, 0x000f, 0x0000], 2, 1),
+            reference("Ljava/lang/reflect/Modifier;", "isPublic", "(I)Z"),
+        )]);
+        for (modifiers, expected) in [(0x0009i32, 1i32), (0x0002, 0), (0x0012, 0)] {
+            let report = vm.execute_method(1, &[Value::Int(modifiers)], 16).unwrap();
+            match report.stop_reason {
+                ExecutionStopReason::ReturnedValue(Value::Int(value)) => assert_eq!(value, expected),
+                other => panic!("Modifier.isPublic failed: {:?}", other),
+            }
+        }
+    }
+
+    #[test]
+    fn reflect_missing_method_reports_nosuchmethod_exception() {
+        let mut vm = reflection_vm(&[(
+            1,
+            // invoke-virtual {v1, v2, v3}, Class.getDeclaredMethod;
+            // move-result-object v0; return-object v0
+            caller(vec![0x306e, 0x0000, 0x0321, 0x000c, 0x0000, 0x0011], 4, 3),
+            reference("Ljava/lang/Class;", "getDeclaredMethod", "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;"),
+        )]);
+        let model_mirror = vm.get_or_create_class_mirror("Ltest/Model;").unwrap();
+        let name = vm.heap.allocate_string("subtract").unwrap();
+        let empty_params = vm.heap.allocate_array("[Ljava/lang/Class;", 0).unwrap();
+        let error = vm.execute_method(
+            1,
+            &[Value::Object(model_mirror), Value::Object(name), Value::Object(empty_params)],
+            32,
+        ).expect_err("missing reflected methods must fail closed");
+        assert!(error.contains("NoSuchMethodException"), "unexpected error: {}", error);
+    }
+
+    #[test]
+    fn dispatch_caches_survive_across_vm_instances() {
+        // AndroidRuntime creates one short-lived VM per guest callback, and
+        // every VM attaches the SAME Arc'd DEX inventory slices, so cache keys
+        // (table pointer + method index) are stable across instances. This
+        // fixture mimics two consecutive event dispatches over shared tables.
+        let mut hierarchy_setup = || {
+            let mut hierarchy = ClassHierarchy::new();
+            let mut worker = crate::hierarchy::RuntimeClass::new("Ltest/Worker;", Some("Ljava/lang/Object;"));
+            worker.register_method_with_flags("value", "()I", 2, false, 0x0001);
+            hierarchy.register_class(worker);
+            hierarchy
+        };
+        let methods = HashMap::from([
+            (
+                1u32,
+                MethodCode {
+                    class_descriptor: "Ltest/Caller;".into(),
+                    name: "call".into(),
+                    prototype: "(Ltest/Worker;)I".into(),
+                    // invoke-virtual {v1}, Worker.value; move-result v0; return v0
+                    code_units: vec![0x106e, 0x0000, 0x0001, 0x000a, 0x0000, 0x000f, 0x0000],
+                    registers_size: 2,
+                    ins_size: 1,
+                    try_blocks: vec![],
+                },
+            ),
+            (
+                2u32,
+                MethodCode {
+                    class_descriptor: "Ltest/Worker;".into(),
+                    name: "value".into(),
+                    prototype: "()I".into(),
+                    // const/4 v0, #7; return v0
+                    code_units: vec![0x7012, 0x000f, 0x0000],
+                    registers_size: 2,
+                    ins_size: 1,
+                    try_blocks: vec![],
+                },
+            ),
+        ]);
+        let references = vec![MethodReference {
+            method_index: 0,
+            class_descriptor: "Ltest/Worker;".into(),
+            name: "value".into(),
+            prototype: "()I".into(),
+        }];
+        let lookup = HashMap::from([(("Ltest/Worker;".to_string(), "value".to_string(), "()I".to_string()), 2u32)]);
+        // Share the DEX tables across both VM instances exactly like the
+        // launcher shares Arc'd inventory slices.
+        let references: &'static [MethodReference] = Box::leak(references.into_boxed_slice());
+        let lookup: &'static HashMap<(String, String, String), u32> = Box::leak(Box::new(lookup));
+        let methods: &'static HashMap<u32, MethodCode> = Box::leak(Box::new(methods));
+        let table_key = references.as_ptr() as usize;
+
+        // First "event dispatch" VM.
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = hierarchy_setup();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let worker_object = heap.allocate_instance("Ltest/Worker;").unwrap();
+        let mut first = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, methods, &[]);
+        first.attach_method_resolver(references, lookup);
+        let report = first.execute_method(1, &[Value::Object(worker_object)], 32).unwrap();
+        assert!(matches!(report.stop_reason, ExecutionStopReason::ReturnedValue(Value::Int(7))));
+        let caches = first.take_dispatch_caches();
+        drop(first);
+        assert!(
+            caches.resolved_methods.contains_key(&(table_key, 0)),
+            "the first VM must have cached the resolved method reference"
+        );
+        assert!(
+            !caches.validated_invokes.is_empty(),
+            "the first VM must have proven the invoke site against the linked class"
+        );
+
+        // Second "event dispatch" VM over the same shared tables.
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = hierarchy_setup();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let worker_object = heap.allocate_instance("Ltest/Worker;").unwrap();
+        let mut second = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, methods, &[]);
+        second.attach_method_resolver(references, lookup);
+        second.restore_dispatch_caches(caches);
+        let report = second.execute_method(1, &[Value::Object(worker_object)], 32).unwrap();
+        assert!(matches!(report.stop_reason, ExecutionStopReason::ReturnedValue(Value::Int(7))));
+        let taken = second.take_dispatch_caches();
+        assert!(
+            taken.resolved_methods.contains_key(&(table_key, 0)),
+            "the second VM must keep the carried-over resolution under the shared table key"
+        );
+        assert!(
+            !taken.validated_invokes.is_empty(),
+            "the carried invoke-site validation must survive the round trip"
+        );
+    }
 }
