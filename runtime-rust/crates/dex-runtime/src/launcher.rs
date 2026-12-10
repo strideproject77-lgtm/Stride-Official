@@ -146,6 +146,11 @@ pub struct AndroidRuntime {
     pub native_process: Option<NativeGuestProcess>,
     /// Guest CPU used for native constructors and entry points.
     pub native_cpu: Arm64Cpu,
+    /// Interpreter dispatch caches carried between the short-lived ArtVm
+    /// instances this runtime creates for every guest callback (touch events,
+    /// lifecycle calls, runnables). Cache keys are stable across instances,
+    /// so a warm cache from one frame speeds up every later frame.
+    pub dispatch_caches: crate::interpreter::DispatchCaches,
 }
 
 impl AndroidRuntime {
@@ -717,6 +722,7 @@ impl AndroidRuntime {
                 &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                 &mut self.jni, &method_map, dex_strings,
             );
+            vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
             vm.attach_diagnostics(&self.diagnostics);
             vm.attach_static_fields(&mut self.static_fields);
             let dex_inventories = self.class_loader.dex_inventories.clone();
@@ -727,6 +733,8 @@ impl AndroidRuntime {
                 vm.attach_dex_metadata(&inventory.type_descriptors, &inventory.field_references);
                 vm.attach_method_resolver(&inventory.method_references, &method_lookup);
             }
+            let dispatch_caches_saved_1 = vm.take_dispatch_caches();
+            self.dispatch_caches = dispatch_caches_saved_1;
             self.activity_manager.start_activity(intent, &mut self.class_loader, &mut vm)?
         };
         if let Some(top) = self.activity_manager.current_activity() {
@@ -784,6 +792,7 @@ impl AndroidRuntime {
                 &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                 &mut self.jni, &method_map, dex_strings,
             );
+            vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
             vm.attach_diagnostics(&self.diagnostics);
             vm.attach_static_fields(&mut self.static_fields);
             let dex_inventories = self.class_loader.dex_inventories.clone();
@@ -794,6 +803,8 @@ impl AndroidRuntime {
                 vm.attach_dex_metadata(&inventory.type_descriptors, &inventory.field_references);
                 vm.attach_method_resolver(&inventory.method_references, &method_lookup);
             }
+            let dispatch_caches_saved_2 = vm.take_dispatch_caches();
+            self.dispatch_caches = dispatch_caches_saved_2;
             self.activity_manager.handle_back_pressed(&mut self.class_loader, &mut vm)?
         };
         if let Some(top) = self.activity_manager.current_activity() {
@@ -876,6 +887,7 @@ impl AndroidRuntime {
             &mut self.heap, &mut self.hierarchy, &mut self.monitors,
             &mut self.jni, &method_map, strings,
         );
+        vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
         vm.attach_diagnostics(&self.diagnostics);
         vm.attach_static_fields(&mut self.static_fields);
         vm.attach_multi_dex_metadata(
@@ -887,6 +899,7 @@ impl AndroidRuntime {
         }
         let report = vm.execute_method(method_id, &[Value::Object(activity)], 250_000)
             .map_err(|error| format!("Guest Activity.onPause interpreter error: {}", error))?;
+            let dispatch_caches_saved_3 = vm.take_dispatch_caches();
         drop(vm);
         match report.stop_reason {
             ExecutionStopReason::UncaughtException(exception) => {
@@ -910,6 +923,7 @@ impl AndroidRuntime {
             Some(&format!("activity={} instructions={} stop={:?}", class_descriptor, report.steps_executed, report.stop_reason)),
             None,
         );
+        self.dispatch_caches = dispatch_caches_saved_3;
         Ok(true)
     }
 
@@ -966,6 +980,8 @@ impl AndroidRuntime {
         let native_library_ready = Arc::new(Mutex::new(HashSet::new()));
         let main_looper_ref = Arc::new(Mutex::new(None));
         let pending_runnables: RunnableQueue = Arc::new(Mutex::new(Vec::new()));
+        let dispatch_caches = crate::interpreter::DispatchCaches::default();
+        let dispatch_caches = crate::interpreter::DispatchCaches::default();
         let shared_assets = crate::resource_api::SharedAssets::default();
         Self::register_core_jni(&mut jni, shared_preferences_store.clone(), shared_preferences_editors.clone(), shared_resource_catalog.clone(), pending_intent_queue.clone(), pending_finish_requested.clone(), native_library_ready.clone());
         crate::resource_api::register_resource_api(&mut jni, shared_resource_catalog.clone(), shared_assets.clone());
@@ -1027,6 +1043,7 @@ impl AndroidRuntime {
             audio_session: AudioSession::new(),
             looper_coordinator: LooperCoordinator::new(),
             pending_runnables,
+            dispatch_caches,
             native_activity_launcher: NativeActivityLauncher::new(),
             native_images: HashMap::new(),
             native_process: None,
@@ -1789,6 +1806,7 @@ impl AndroidRuntime {
                     &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                     &mut self.jni, &method_map, dex_strings,
                 );
+                vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
                 vm.attach_diagnostics(&self.diagnostics);
                 vm.attach_static_fields(&mut self.static_fields);
                 vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
@@ -1851,6 +1869,8 @@ impl AndroidRuntime {
                         };
                     }
                 }
+                let dispatch_caches_saved_4 = vm.take_dispatch_caches();
+                self.dispatch_caches = dispatch_caches_saved_4;
             }
         }
 
@@ -1878,6 +1898,7 @@ impl AndroidRuntime {
                     &method_map,
                     dex_strings,
                 );
+                vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
                 vm.attach_diagnostics(&self.diagnostics);
                 vm.attach_static_fields(&mut self.static_fields);
                 vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
@@ -1961,6 +1982,8 @@ impl AndroidRuntime {
                         };
                     }
                 }
+                let dispatch_caches_saved_5 = vm.take_dispatch_caches();
+                self.dispatch_caches = dispatch_caches_saved_5;
             }
         }
 
@@ -1978,6 +2001,7 @@ impl AndroidRuntime {
                     &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                     &mut self.jni, &method_map, dex_strings,
                 );
+                vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
                 vm.attach_diagnostics(&self.diagnostics);
                 vm.attach_static_fields(&mut self.static_fields);
                 vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
@@ -2053,6 +2077,8 @@ impl AndroidRuntime {
                         };
                     }
                 }
+                let dispatch_caches_saved_6 = vm.take_dispatch_caches();
+                self.dispatch_caches = dispatch_caches_saved_6;
             }
         }
 
@@ -2074,6 +2100,7 @@ impl AndroidRuntime {
                     &method_map,
                     dex_strings,
                 );
+                vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
                 vm.attach_diagnostics(&self.diagnostics);
                 vm.attach_static_fields(&mut self.static_fields);
                 vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
@@ -2156,6 +2183,8 @@ impl AndroidRuntime {
                         };
                     }
                 }
+                let dispatch_caches_saved_7 = vm.take_dispatch_caches();
+                self.dispatch_caches = dispatch_caches_saved_7;
             }
         }
 
@@ -2235,6 +2264,7 @@ impl AndroidRuntime {
                 &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                 &mut self.jni, &methods, strings,
             );
+            vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
             vm.attach_diagnostics(&self.diagnostics);
             vm.attach_static_fields(&mut self.static_fields);
             vm.attach_multi_dex_metadata(
@@ -2250,6 +2280,8 @@ impl AndroidRuntime {
                 &[Value::Object(listener_id), Value::Object(view_id), Value::Object(insets_id)],
                 100_000,
             ).map_err(|error| format!("WindowInsets callback interpreter error: {}", error))?;
+            let dispatch_caches_saved_8 = vm.take_dispatch_caches();
+            drop(vm);
             match report.stop_reason {
                 ExecutionStopReason::UncaughtException(exception) => return Err(format!(
                     "WindowInsets listener threw {}: {:?}", exception.class_descriptor, exception.message
@@ -2273,6 +2305,7 @@ impl AndroidRuntime {
                 None,
             );
             dispatched = true;
+            self.dispatch_caches = dispatch_caches_saved_8;
         }
         Ok(dispatched)
     }
@@ -2584,9 +2617,10 @@ impl AndroidRuntime {
                     let mut paint = Paint::new();
                     paint.color = color("Arg3")?;
                     paint.text_size = number("Arg4")?;
-                    let digit_only = !text.is_empty() && text.chars().all(|ch| ch.is_ascii_digit());
-                    let measured_width = text.chars().count() as f32 * paint.text_size
-                        * if digit_only { 0.6 } else { 0.56 };
+                    // The layout anchor width comes from the same shared
+                    // font-metrics table as Paint.measureText so centered and
+                    // right-aligned text is positioned by the measured width.
+                    let measured_width = crate::font_metrics::text_width(&text, paint.text_size);
                     let alignment = read("Arg5")?.as_int();
                     let anchor_x = number("Arg1")? - match alignment {
                         1 => measured_width * 0.5,
@@ -2828,6 +2862,7 @@ impl AndroidRuntime {
                         &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                         &mut self.jni, &method_map, strings,
                     );
+                    vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
                     vm.attach_diagnostics(&self.diagnostics);
                     vm.attach_static_fields(&mut self.static_fields);
                     vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
@@ -2841,6 +2876,8 @@ impl AndroidRuntime {
                     ];
                     let size_report = vm.execute_method(size_method, &size_args, 250_000)
                         .map_err(|error| format!("Guest onSizeChanged interpreter error in {}: {}", class_descriptor, error))?;
+                        let dispatch_caches_saved_9 = vm.take_dispatch_caches();
+                        drop(vm);
                     match size_report.stop_reason {
                         ExecutionStopReason::UncaughtException(exception) =>
                             return Err(format!("Guest {}.onSizeChanged threw {}: {:?}", class_descriptor, exception.class_descriptor, exception.message)),
@@ -2850,6 +2887,7 @@ impl AndroidRuntime {
                     }
                     self.heap.set_instance_field(view_id, "mStrideSizeChanged", Value::Int(1))
                         .map_err(|error| format!("Custom View size state update failed: {:?}", error))?;
+                    self.dispatch_caches = dispatch_caches_saved_9;
                 }
             }
 
@@ -2873,6 +2911,7 @@ impl AndroidRuntime {
                 &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                 &mut self.jni, &method_map, strings,
             );
+            vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
             vm.attach_diagnostics(&self.diagnostics);
             vm.attach_static_fields(&mut self.static_fields);
             vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
@@ -2885,6 +2924,8 @@ impl AndroidRuntime {
                 &[Value::Object(view_id), Value::Object(canvas_id)],
                 250_000,
             ).map_err(|error| format!("Guest onDraw interpreter error in {}: {}", class_descriptor, error))?;
+            let dispatch_caches_saved_10 = vm.take_dispatch_caches();
+            drop(vm);
             match report.stop_reason {
                 ExecutionStopReason::UncaughtException(exception) => {
                     return Err(format!("Guest {}.onDraw threw {}: {:?}", class_descriptor, exception.class_descriptor, exception.message));
@@ -2944,6 +2985,7 @@ impl AndroidRuntime {
                 );
             }
             rendered_any = true;
+            self.dispatch_caches = dispatch_caches_saved_10;
         }
         if rendered_any {
             let now = std::time::Instant::now();
@@ -3023,6 +3065,7 @@ impl AndroidRuntime {
             &mut self.heap, &mut self.hierarchy, &mut self.monitors,
             &mut self.jni, &method_map, dex_strings,
         );
+        vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
         vm.attach_diagnostics(&self.diagnostics);
         vm.attach_static_fields(&mut self.static_fields);
         vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
@@ -3041,6 +3084,7 @@ impl AndroidRuntime {
             ];
             let report = vm.execute_method(method_id, &args, step_budget.max(1))
                 .map_err(|error| format!("TextWatcher.{} failed: {}", name, error))?;
+            self.dispatch_caches = vm.take_dispatch_caches();
             match report.stop_reason {
                 ExecutionStopReason::UncaughtException(exception) =>
                     return Err(format!("TextWatcher.{} threw {}: {:?}", name, exception.class_descriptor, exception.message)),
@@ -3126,6 +3170,7 @@ impl AndroidRuntime {
         let metadata = self.class_loader.dex_inventories.first().cloned();
         let strings = metadata.as_ref().map(|i| i.strings.as_slice()).unwrap_or(&[]);
         let mut vm = ArtVm::new(&mut self.heap, &mut self.hierarchy, &mut self.monitors, &mut self.jni, &method_map, strings);
+        vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
         vm.attach_diagnostics(&self.diagnostics);
         vm.attach_static_fields(&mut self.static_fields);
                 vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
@@ -3136,7 +3181,6 @@ impl AndroidRuntime {
         let args = [Value::Object(listener_id), Value::Object(view_id), Value::Object(event_id)];
         let report = vm.execute_method(method_id, &args, step_budget.max(1))
             .map_err(|error| format!("View touch listener interpreter error: {}", error))?;
-        drop(vm);
         self.diagnostics.record_detailed(
             DiagnosticSeverity::Info, "Input", "VIEW_TOUCH_CALLBACK_EXECUTED",
             "Guest View.OnTouchListener callback executed",
@@ -3146,6 +3190,7 @@ impl AndroidRuntime {
             )),
             None,
         );
+        self.dispatch_caches = vm.take_dispatch_caches();
         match report.stop_reason {
             ExecutionStopReason::ReturnedValue(value) => Ok(value.as_int() != 0),
             ExecutionStopReason::UncaughtException(exception) => Err(format!("View touch listener threw {}: {:?}", exception.class_descriptor, exception.message)),
@@ -3200,6 +3245,7 @@ impl AndroidRuntime {
             &method_map,
             dex_strings,
         );
+        vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
         vm.attach_diagnostics(&self.diagnostics);
         vm.attach_static_fields(&mut self.static_fields);
                 vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
@@ -3210,6 +3256,7 @@ impl AndroidRuntime {
         let args = [Value::Object(listener_id), Value::Object(view_id)];
         let report = vm.execute_method(method_id, &args, step_budget.max(1))
             .map_err(|error| format!("View click listener interpreter error: {}", error))?;
+            let dispatch_caches_saved_13 = vm.take_dispatch_caches();
         self.diagnostics.record_detailed(
             DiagnosticSeverity::Info,
             "Input",
@@ -3221,6 +3268,7 @@ impl AndroidRuntime {
             )),
             Some("Confirm the callback's state changes in the subsequent guest Surface render"),
         );
+        self.dispatch_caches = vm.take_dispatch_caches();
         match report.stop_reason {
             ExecutionStopReason::UncaughtException(exception) => Err(format!(
                 "View click listener threw {}: {:?}", exception.class_descriptor, exception.message
@@ -3262,6 +3310,7 @@ impl AndroidRuntime {
                 &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                 &mut self.jni, &methods, strings,
             );
+            vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
             vm.attach_diagnostics(&self.diagnostics);
             vm.attach_static_fields(&mut self.static_fields);
             vm.attach_multi_dex_metadata(
@@ -3275,6 +3324,7 @@ impl AndroidRuntime {
             let report = vm.execute_method(
                 method_id, &[Value::Object(callback.runnable_id)], step_budget.max(1),
             ).map_err(|error| format!("Handler Runnable {}.run interpreter error: {}", class, error))?;
+            let dispatch_caches_saved_14 = vm.take_dispatch_caches();
             match report.stop_reason {
                 ExecutionStopReason::UncaughtException(exception) => return Err(format!(
                     "Handler Runnable {}.run threw {}: {:?}",
@@ -3292,6 +3342,7 @@ impl AndroidRuntime {
                 None,
             );
             executed = true;
+            self.dispatch_caches = dispatch_caches_saved_14;
         }
         Ok(executed)
     }
@@ -3327,6 +3378,7 @@ impl AndroidRuntime {
                 &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                 &mut self.jni, &method_map, strings,
             );
+            vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
             vm.attach_diagnostics(&self.diagnostics);
             vm.attach_static_fields(&mut self.static_fields);
             vm.attach_multi_dex_metadata(
@@ -3342,6 +3394,7 @@ impl AndroidRuntime {
                 &[Value::Object(view_id)],
                 step_budget.max(1),
             ).map_err(|error| format!("Guest {}.tick interpreter error: {}", descriptor, error))?;
+            let dispatch_caches_saved_15 = vm.take_dispatch_caches();
             match report.stop_reason {
                 ExecutionStopReason::UncaughtException(exception) => {
                     return Err(format!(
@@ -3355,6 +3408,7 @@ impl AndroidRuntime {
                 _ => {}
             }
             ticked = true;
+            self.dispatch_caches = dispatch_caches_saved_15;
         }
         Ok(ticked)
     }
@@ -3425,6 +3479,7 @@ impl AndroidRuntime {
                     &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                     &mut self.jni, &method_map, dex_strings,
                 );
+                vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
                 vm.attach_diagnostics(&self.diagnostics);
                 vm.attach_static_fields(&mut self.static_fields);
                 vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
@@ -3435,6 +3490,7 @@ impl AndroidRuntime {
                 let args = [Value::Object(activity_obj), Value::Object(event_obj)];
                 let report = vm.execute_method(method_id, &args, step_budget.max(1))
                     .map_err(|error| format!("dispatchTouchEvent interpreter error: {}", error))?;
+                    let dispatch_caches_saved_16 = vm.take_dispatch_caches();
                 match report.stop_reason {
                     ExecutionStopReason::UncaughtException(exception) => return Err(format!(
                         "dispatchTouchEvent threw {}: {:?}", exception.class_descriptor, exception.message
@@ -3445,6 +3501,7 @@ impl AndroidRuntime {
                     ExecutionStopReason::ReturnedValue(value) => activity_consumed = value.as_int() != 0,
                     ExecutionStopReason::ReturnedVoid => activity_consumed = false,
                 }
+                self.dispatch_caches = dispatch_caches_saved_16;
             }
 
             let mut dispatched_touch_target = None;
@@ -3551,6 +3608,7 @@ impl AndroidRuntime {
                         &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                         &mut self.jni, &method_map, dex_strings,
                     );
+                    vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
                     vm.attach_diagnostics(&self.diagnostics);
                     vm.attach_static_fields(&mut self.static_fields);
                     vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
@@ -3561,6 +3619,8 @@ impl AndroidRuntime {
                     let args = [Value::Object(activity_obj), Value::Object(event_obj)];
                     let report = vm.execute_method(method_id, &args, step_budget.max(1))
                         .map_err(|error| format!("onTouchEvent fallback interpreter error: {}", error))?;
+                        let dispatch_caches_saved_17 = vm.take_dispatch_caches();
+                        drop(vm);
                     let callback_steps = report.steps_executed;
                     let callback_stop = format!("{:?}", report.stop_reason);
                     match report.stop_reason {
@@ -3573,7 +3633,6 @@ impl AndroidRuntime {
                         ExecutionStopReason::ReturnedValue(value) => activity_consumed = value.as_int() != 0,
                         ExecutionStopReason::ReturnedVoid => activity_consumed = false,
                     }
-                    drop(vm);
                     // The calculator fixture mutates its display on ACTION_DOWN and
                     // deliberately ignores ACTION_UP. Record both discrete transitions so
                     // diagnostics observe the state-changing callback, not only its release.
@@ -3592,6 +3651,7 @@ impl AndroidRuntime {
                             Some("A changed display value confirms the calculator's guest input and TextView update path"),
                         );
                     }
+                    self.dispatch_caches = dispatch_caches_saved_17;
                 }
             }
             if dispatch_callback_method_id.is_some() || on_touch_fallback_method_id.is_some() || child_consumed {
