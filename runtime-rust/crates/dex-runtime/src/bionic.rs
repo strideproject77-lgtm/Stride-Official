@@ -1062,6 +1062,17 @@ impl BionicEnvironment {
                 .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
         }
 
+        if crate::zlib::handles(name) {
+            let result = crate::zlib::call(name, &raw_arguments, guest_memory, &self.libc)?;
+            let value = match result {
+                crate::libc_extra::Ret::Int(v) => Arm64AbiValue::Integer(v),
+                crate::libc_extra::Ret::F32(v) => Arm64AbiValue::Float32(v),
+                crate::libc_extra::Ret::F64(v) => Arm64AbiValue::Float64(v),
+            };
+            return write_aapcs64_return(cpu, *return_type, value)
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
         let handler = self.symbols.get(name)
             .ok_or_else(|| format!("Bionic ABI handler {} is not registered", name))?;
         let mut arguments = Vec::with_capacity(raw_arguments.len());
@@ -1546,6 +1557,10 @@ impl BionicEnvironment {
         }
         for (name, arguments, returns) in crate::libc_shim::LIBC_ABI {
             self.register_guest_memory_abi(name, arguments, *returns).expect("static libc ABI table fits");
+        }
+
+        for (name, arguments, returns) in crate::zlib::ZLIB_ABI {
+            self.register_guest_memory_abi(name, arguments, *returns).expect("static zlib ABI table fits");
         }
 
         self.register_guest_memory_abi("__cxa_atexit",
@@ -2543,6 +2558,12 @@ mod tests {
         "atoi",
         "bind",
         "connect",
+        "compress",
+        "compressBound",
+        "deflate",
+        "deflateEnd",
+        "deflateInit2_",
+        "deflateInit_",
         "dl_iterate_phdr",
         "dladdr",
         "dlerror",
@@ -2659,6 +2680,10 @@ mod tests {
         "glValidateProgram",
         "glVertexAttribPointer",
         "glViewport",
+        "inflate",
+        "inflateEnd",
+        "inflateInit2_",
+        "inflateInit_",
         "listen",
         "localeconv",
         "mbrlen",
@@ -2738,6 +2763,7 @@ mod tests {
         "strxfrm_l",
         "swprintf",
         "uname",
+        "uncompress",
         "ungetc",
         "unsetenv",
         "vfprintf",
@@ -2753,6 +2779,7 @@ mod tests {
         "wcstoull",
         "wcsxfrm_l",
         "writev",
+        "zlibVersion",
     ];
     use super::*;
 

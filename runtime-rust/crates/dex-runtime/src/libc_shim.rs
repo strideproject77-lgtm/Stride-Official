@@ -100,6 +100,8 @@ pub fn handles(name: &str) -> bool {
 #[derive(Debug, Default)]
 pub struct LibcState {
     errno_cell: u64,
+    /// zlib streams of this environment, keyed by guest `z_stream` address.
+    pub zlib: crate::zlib::ZlibState,
     pub abort_message: Option<String>,
     /// Guest-heap copies of static strings handed out by `strerror`/`setlocale`.
     guest_strings: std::collections::HashMap<String, u64>,
