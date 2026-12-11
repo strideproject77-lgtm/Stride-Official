@@ -2226,7 +2226,28 @@ Honest limits (nothing fabricated):
   the platform's own error code.
 - Field-handle DEX-level tests cover get; the put path is implemented and
   compiled, exercised indirectly through the sput/unbox suites.
-- fscanf runs through the shared engine; a dedicated FILE* stream test is
-  still pending.
 - Nothing has been re-verified on a device yet; the probe delta is from the
   2026-12-03 session log replayed against the current linker.
+
+## 2026-12-11 — fscanf dedicated FILE* stream test (E2b/E2c/E2d follow-up)
+
+The honest-limit item "a dedicated FILE* stream test is still pending" is
+closed. `libc_more::tests::fscanf_scans_a_real_stream_and_re_pends_the_unread_tail`
+now drives the whole path against the sandbox filesystem: fopen (write) the
+file, fopen (read) it back, then three fscanf calls over the same stream.
+
+What it proves:
+- Assignments through the real stream: "%d %lf %s" on
+  "42 3.5 hello -99\nnext 7 tail-bytes" assigns 42, 3.5 and "hello".
+- The unread tail is re-pended in order: the first fgetc after fscanf returns
+  exactly the space that terminated %s, and fgets reads "-99\n" from there.
+- fscanf #2 continues where #1 left off: "%s %d" assigns "next" and 7.
+- The drain-to-EOF inside fscanf does not leak: ftell reports the consumed
+  position (12), feof is not latched while a tail is pending, and the third
+  fscanf reports -1 with feof latched once the stream is truly exhausted.
+
+Evidence (reproducible):
+- cargo test --offline --workspace: 738 passed / 0 failed / 6 ignored.
+- cargo check --target aarch64-apple-ios: 0 errors.
+- Device verification status is unchanged: nothing re-verified on a device
+  yet; the probe delta remains the 2026-12-03 session log replay.

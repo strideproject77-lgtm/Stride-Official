@@ -51,7 +51,7 @@ Only a **real device session log** moves an app between states. Each row below n
 | libc process/sched/fortified | complete for the probe set | probe: 670/670 RESOLVED |
 | libm additions | real (Rust correctly-rounded) | `hypot/logb/log2` in libc_more |
 | wide-char/collation | real | `wcscoll/wcsxfrm/iswblank/iswxdigit` |
-| fscanf | real via shared engine | `scan_with_cursor` + stream re-pend |
+| fscanf | real via shared engine | dedicated FILE* stream test: re-pend + EOF |
 | EGL (20 entries) | fail-closed honest errors | `eglInitialize` -> EGL_NOT_INITIALIZED |
 | AMediaCodec/Extractor | AMEDIA_ERROR_UNSUPPORTED | no codec backend exists |
 | AMediaFormat | real key/value store | set/get round-trip test |
@@ -62,3 +62,13 @@ Only a **real device session log** moves an app between states. Each row below n
 | field method handles | real stores + boxing | StaticGet/InstanceGet tests |
 
 Workspace: 737 passed / 0 failed / 6 ignored. iOS check: 0 errors.
+
+## 2026-12-11 — fscanf dedicated FILE* stream test (follow-up)
+
+| Item | State | Evidence |
+| --- | --- | --- |
+| fscanf on a real stream | tested end-to-end | fopen/fwrite/fclose + three fscanf calls |
+| unread-tail re-pend | byte order verified | fgetc/fgets continue where %s stopped |
+| position + EOF semantics | ftell hides read-ahead; -1 + feof latch | `libc_more::tests::fscanf_scans_a_real_stream_and_re_pends_the_unread_tail` |
+
+Workspace: 738 passed / 0 failed / 6 ignored. iOS check: 0 errors.

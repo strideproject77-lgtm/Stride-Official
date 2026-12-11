@@ -665,4 +665,105 @@ mod tests {
             }
         }
     }
+
+    /// The E2d honest-limit follow-up: fscanf exercised against a real `FILE*`
+    /// stream in the sandbox filesystem (fopen/fwrite/fclose), not just the
+    /// shared scanner. Checks assignments, the re-pended unread tail, the
+    /// guest-visible position, and EOF latching.
+    #[test]
+    fn fscanf_scans_a_real_stream_and_re_pends_the_unread_tail() {
+        let mut memory = GuestMemory::new(0x10000, 0x10000).unwrap();
+        memory.configure_heap(0x8000).unwrap();
+        let root = std::env::temp_dir()
+            .join(format!("stride-fscanf-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let libc = SharedLibcState::default();
+        {
+            let mut state = libc.lock().unwrap();
+            state.fs.sandbox = Some(crate::libc_fs::Sandbox {
+                root: std::sync::Arc::new(std::sync::Mutex::new(Some(root.clone()))),
+                package: "com.test".into(),
+            });
+        }
+
+        let put = |memory: &mut GuestMemory, text: &str| -> u64 {
+            let address = memory.heap_allocate(text.len() + 1).unwrap();
+            memory.write_bytes(address, text.as_bytes()).unwrap();
+            memory.write_u8(address + text.len() as u64, 0).unwrap();
+            address
+        };
+        let io = |memory: &mut GuestMemory, name: &str, args: &[u64]| -> u64 {
+            crate::libc_stdio::call(name, args, memory, &libc).unwrap()
+        };
+        let fscanf = |memory: &mut GuestMemory, stream: u64, format: u64, slots: &[u64]| -> i32 {
+            let mut cpu = Arm64Cpu::default();
+            for (index, slot) in slots.iter().enumerate() { cpu.x[2 + index] = *slot; }
+            match call(
+                "fscanf", &mut cpu,
+                &[Arm64AbiValue::Integer(stream), Arm64AbiValue::Integer(format)],
+                memory, &libc,
+            ).unwrap() {
+                Ret::Int(value) => value as u32 as i32,
+                _ => unreachable!("fscanf always returns an integer"),
+            }
+        };
+
+        // data.txt <- "42 3.5 hello -99\nnext 7 tail-bytes"
+        let text = b"42 3.5 hello -99\nnext 7 tail-bytes";
+        let path = put(&mut memory, "data.txt");
+        let mode_w = put(&mut memory, "w");
+        let mode_r = put(&mut memory, "r");
+        let out = io(&mut memory, "fopen", &[path, mode_w]);
+        assert_ne!(out, 0, "fopen for writing must succeed");
+        let payload = put(&mut memory, "42 3.5 hello -99\nnext 7 tail-bytes");
+        assert_eq!(io(&mut memory, "fwrite", &[payload, 1, text.len() as u64, out]), text.len() as u64);
+        assert_eq!(io(&mut memory, "fclose", &[out]), 0);
+
+        let stream = io(&mut memory, "fopen", &[path, mode_r]);
+        assert_ne!(stream, 0, "fopen for reading must succeed");
+
+        // fscanf #1: "%d %lf %s" assigns 42, 3.5, "hello" and stops at the
+        // space in front of "-99" (which is exactly where %s stopped).
+        let format = put(&mut memory, "%d %lf %s");
+        let int_slot = memory.heap_allocate(8).unwrap();
+        let double_slot = memory.heap_allocate(8).unwrap();
+        let str_slot = memory.heap_allocate(16).unwrap();
+        assert_eq!(fscanf(&mut memory, stream, format, &[int_slot, double_slot, str_slot]), 3);
+        assert_eq!(memory.read_u32(int_slot).unwrap(), 42);
+        assert_eq!(f64::from_bits(memory.read_u64(double_slot).unwrap()), 3.5);
+        assert_eq!(memory.read_c_string(str_slot, 16).unwrap(), b"hello");
+        // The drain-to-EOF inside fscanf must not leak: the guest-visible
+        // position sits after "42 3.5 hello" and feof is not latched.
+        assert_eq!(io(&mut memory, "ftell", &[stream]), 12);
+        assert_eq!(io(&mut memory, "feof", &[stream]), 0);
+
+        // The unread tail is still in order: the byte that terminated %s is
+        // the first byte the stream hands back, and fgets continues from there.
+        assert_eq!(io(&mut memory, "fgetc", &[stream]), b' ' as u64);
+        let line = memory.heap_allocate(16).unwrap();
+        assert_eq!(io(&mut memory, "fgets", &[line, 16, stream]), line);
+        assert_eq!(memory.read_c_string(line, 16).unwrap(), b"-99\n");
+
+        // fscanf #2 continues exactly where #1 left the stream.
+        let format2 = put(&mut memory, "%s %d");
+        let word_slot = memory.heap_allocate(16).unwrap();
+        let num_slot = memory.heap_allocate(8).unwrap();
+        assert_eq!(fscanf(&mut memory, stream, format2, &[word_slot, num_slot]), 2);
+        assert_eq!(memory.read_c_string(word_slot, 16).unwrap(), b"next");
+        assert_eq!(memory.read_u32(num_slot).unwrap(), 7);
+
+        // The second tail is intact as well; after it is drained the next
+        // fscanf reports EOF (-1) and the end-of-file flag latches.
+        assert_eq!(io(&mut memory, "fgetc", &[stream]), b' ' as u64);
+        let rest = memory.heap_allocate(16).unwrap();
+        assert_eq!(io(&mut memory, "fgets", &[rest, 16, stream]), rest);
+        assert_eq!(memory.read_c_string(rest, 16).unwrap(), b"tail-bytes");
+        let format3 = put(&mut memory, "%d");
+        let end_slot = memory.heap_allocate(8).unwrap();
+        assert_eq!(fscanf(&mut memory, stream, format3, &[end_slot]), -1);
+        assert_eq!(io(&mut memory, "feof", &[stream]), 1);
+        assert_eq!(io(&mut memory, "fclose", &[stream]), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
