@@ -2251,3 +2251,69 @@ Evidence (reproducible):
 - cargo check --target aarch64-apple-ios: 0 errors.
 - Device verification status is unchanged: nothing re-verified on a device
   yet; the probe delta remains the 2026-12-03 session log replay.
+
+## 2026-12-11 — Tier-1 ladder recorded; idle-skip rendering, shared text anchor, no-alloc flush
+
+Two inputs drove this batch: the app tier ladder (recorded verbatim as
+`docs/APP_TIER_LADDER.md` with an honest status note) and the 2048 `renders`
+row's two named blockers. Audit of both blockers against the current source:
+
+1. Tile numbers not visible — root cause (measureText 0.6/0.56 em vs builtin
+   6/7 em advance mismatch) was already fixed by Update 27's `font_metrics.rs`
+   for the guest-Canvas path; the widget path (framework TextViews) still used
+   a flat `chars * 6/7 em` estimate for centering. Fixed here: the widget
+   renderer now anchors text with the same shared
+   `font_metrics::text_width` table, so framework-laid-out text (scores,
+   buttons, tile numbers in apps that use TextViews) is positioned by its
+   measured width like Android.
+2. ~15 FPS from full-surface redraws — the pump already skipped idle frames
+   (Update: ACTION_MOVE exclusion + invalidate gating), but when any state
+   did change the whole surface was cleared and re-rasterized even though the
+   previous frame held identical pixels.
+
+Runtime changes (generic, no package-name checks):
+- `render_active_activity_surface` now snapshots each view's widget-relevant
+  state (visibility, background, text/size/color, padding, orientation,
+  weights, child handles — FNV-1a) plus the tree handle list. A render pass
+  whose snapshot matches the previous one, with no pending invalidate()
+  flags, skips rasterizing entirely and returns false (no clear, no draw
+  walk, no bounds rebuild). Any state change or invalidate() repaints.
+  Regression: `idle_pump_without_state_change_skips_rasterization`.
+- Widget text anchoring uses `font_metrics::text_width`
+  (regression: `widget_text_centering_uses_the_shared_advance_table`,
+  first-glyph-column vs table-based expectation).
+- `flush_guest_bitmap_canvases` iterates live instances through the new
+  zero-allocation `ManagedHeap::instances()` iterator instead of
+  materializing a full-heap handle Vec on every display-link frame; the
+  drain collects real offscreen Canvases first and then processes them
+  (regression: `flush_skips_canvases_without_commands_and_survives_extra_instances`).
+- `Surface::fill_rect` added: bounded rectangular fill that stops at the
+  rect edges (kept for callers that need partial fills; no damage API was
+  kept — a speculative `damage`/`damage_bounds` API was trimmed before commit
+  because no consumer exists yet).
+
+Docs:
+- `docs/APP_TIER_LADDER.md` — the tier ladder recorded verbatim with a status
+  note: expectations are engineering estimates, not verified facts; only a
+  device session log moves an app's state.
+- `COMPATIBILITY.md` — one `unverified` row per tier-ladder app (Tier 1:
+  Open Sudoku, Antimine, Simple Solitaire, Lexica, 2048 Privacy Friendly,
+  jwtc Chess; Tier 2: Vector Pinball, Tatham, DroidFish; Tier 3: Shattered
+  Pixel Dungeon; Tier 5: Mindustry; Tier 6: SuperTuxKart). No app above
+  `unverified`; 2048's tile-number row note stays (device re-verify pending).
+
+Honest limits (nothing fabricated):
+- No FPS claim: the idle-skip removes redundant rasterization in the widget
+  path; the 2048-class draw loop is the guest-Canvas path, which still
+  rasterizes per frame by design (the app's own onDraw). Measured FPS still
+  requires a device session log.
+- Tile-number visibility on device still needs the 2048 device re-run; the
+  source-level anchor fix only makes the two text paths consistent.
+- The Swift app was not compiled in this batch; `cargo check --target
+  aarch64-apple-ios` covers the Rust side only.
+
+Evidence (reproducible):
+- cargo test --offline --workspace: 741 passed / 0 failed / 6 ignored
+  (3 new: idle-skip, text anchor, flush).
+- cargo check --target aarch64-apple-ios: 0 errors.
+- Nothing device-verified; all ladder rows remain `unverified` by rule.

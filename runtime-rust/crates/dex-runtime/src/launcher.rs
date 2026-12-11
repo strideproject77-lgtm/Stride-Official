@@ -102,6 +102,15 @@ pub struct AndroidRuntime {
     pub initial_render_summary_recorded: bool,
     /// Last laid-out managed View bounds, in guest-surface pixels, used for hit testing.
     pub rendered_view_bounds: Vec<(u32, RectF)>,
+    /// View-tree handle list backing `rendered_view_bounds`, for damage-skip
+    /// equality checks that must not pass across a different tree.
+    rendered_view_tree: Vec<u32>,
+    /// Hashed widget state of each view in `rendered_view_tree` at the last
+    /// rasterization. A frame whose snapshot matches did not change any pixel.
+    widget_tree_snapshot: Vec<u64>,
+    /// Set once the first render populated the snapshot; a first render always
+    /// rasterizes.
+    widget_tree_valid: bool,
     /// When the guest surface was last redrawn; idle frames reuse it.
     last_surface_render: Option<std::time::Instant>,
     /// Views that have received their initial WindowInsets callback.
@@ -1082,6 +1091,9 @@ impl AndroidRuntime {
             teardown_lifecycle_dispatched: false,
             initial_render_summary_recorded: false,
             rendered_view_bounds: Vec::new(),
+            rendered_view_tree: Vec::new(),
+            widget_tree_snapshot: Vec::new(),
+            widget_tree_valid: false,
             last_surface_render: None,
             window_insets_dispatched: HashSet::new(),
             active_touch_view: None,
@@ -2391,6 +2403,78 @@ impl AndroidRuntime {
             text_color_matches_background: usize,
         }
 
+        // Snapshot each view's widget-relevant state. Two consecutive renders
+        // with identical snapshots and no invalidate() flags skip rasterizing
+        // entirely: the surface already holds the same pixels, so a display-link
+        // pulse without state changes must not pay the full-surface pass.
+        let snapshot = |heap: &ManagedHeap, id: u32| -> u64 {
+            let mut state: u64 = 0xcbf29ce484222325; // FNV-1a seed
+            let mut mix = |bytes: &[u8], state: &mut u64| {
+                for byte in bytes { *state ^= u64::from(*byte); *state = state.wrapping_mul(0x100000001b3); }
+            };
+            for field in [
+                "mVisibility", "mBackgroundColor", "mBackgroundResourceId", "mText",
+                "mTextResourceId", "mTextColor", "mTextSize", "mImageResourceId",
+                "mPaddingLeft", "mPaddingTop", "mPaddingRight", "mPaddingBottom",
+                "mOrientation", "mLayoutWeight", "mChildCount",
+            ] {
+                match heap.get_instance_field(id, field) {
+                    Ok(value) => match value {
+                        crate::types::Value::Int(v) => mix(&v.to_le_bytes(), &mut state),
+                        crate::types::Value::Float(v) => mix(&v.to_le_bytes(), &mut state),
+                        crate::types::Value::Object(v) => mix(&v.to_le_bytes(), &mut state),
+                        crate::types::Value::Null => mix(&[0], &mut state),
+                        other => mix(format!("{:?}", other).as_bytes(), &mut state),
+                    },
+                    Err(_) => mix(b"<missing>", &mut state),
+                }
+            }
+            for index in 0..heap.get_instance_field(id, "mChildCount")
+                .map(|value| value.as_int().clamp(0, 4096)).unwrap_or(0)
+            {
+                match heap.get_instance_field(id, &format!("mChild{index}")).ok().and_then(|v| v.as_object()) {
+                    Some(child) if child != 0 => mix(&child.to_le_bytes(), &mut state),
+                    _ => mix(b"<null-child>", &mut state),
+                }
+            }
+            state
+        };
+        fn collect_tree(heap: &ManagedHeap, id: u32, out: &mut Vec<u32>, seen: &mut std::collections::HashSet<u32>) {
+            if out.len() > 4096 || !seen.insert(id) { return; }
+            out.push(id);
+            let count = heap.get_instance_field(id, "mChildCount")
+                .map(|value| value.as_int().clamp(0, 4096)).unwrap_or(0);
+            for index in 0..count {
+                if let Some(child) = heap.get_instance_field(id, &format!("mChild{index}"))
+                    .ok().and_then(|value| value.as_object()).filter(|child| *child != 0)
+                { collect_tree(heap, child, out, seen); }
+            }
+        }
+        let mut tree = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        collect_tree(&self.heap, root_id, &mut tree, &mut seen);
+        let current: Vec<u64> = tree.iter()
+            .map(|&id| snapshot(&self.heap, id))
+            .collect();
+        let pending_invalidate = self.rendered_view_bounds.iter().any(|(view_id, _)| {
+            self.heap.get_instance_field(*view_id, "mNeedsDraw")
+                .map(|value| value.as_int() != 0).unwrap_or(false)
+        });
+        // The damage region is only trustworthy for the very same view tree.
+        // A first render after launch/resize must rasterize unconditionally.
+        let tree_matches_previous = self.rendered_view_tree == tree;
+        if self.widget_tree_valid
+            && tree_matches_previous
+            && self.widget_tree_snapshot == current
+            && !pending_invalidate
+            && self.rendered_view_bounds.len() == tree.len()
+        {
+            return Ok(false);
+        }
+        self.widget_tree_valid = true;
+        self.rendered_view_tree = tree;
+        self.widget_tree_snapshot = current;
+
         // Clear pending invalidate() flags before drawing: this frame satisfies
         // them, while an invalidate() issued by onDraw itself (an animation asking
         // for its next frame) is set afterwards and survives to the next pump.
@@ -2490,7 +2574,11 @@ impl AndroidRuntime {
                 let size = field("mTextSize")?.as_float();
                 paint.text_size = if size.is_finite() && size > 0.0 { size } else { 14.0 };
                 let baseline = (bounds.top + bounds.bottom) * 0.5 + paint.text_size * 0.35;
-                let text_width = text.chars().count() as f32 * paint.text_size * 6.0 / 7.0;
+                // The same shared advance table that backs Paint.measureText
+                // and the guest Canvas path, so centered widget text (scores,
+                // 2048 tile numbers, buttons) is positioned by its measured
+                // width like on Android, not by a flat per-glyph estimate.
+                let text_width = crate::font_metrics::text_width(&text, paint.text_size);
                 canvas.draw_text(
                     &text,
                     bounds.left + (bounds.width() - text_width).max(0.0) * 0.5,
@@ -2805,18 +2893,26 @@ impl AndroidRuntime {
     /// arrays before the screen Canvas consumes those bitmaps via drawBitmap().
     fn flush_guest_bitmap_canvases(&mut self) -> Result<(), String> {
         // Canvas instances are mixed with every other managed object in the heap.
-        // Avoid sorting the entire instance set and, critically, avoid copying and
-        // rewriting bitmap pixel arrays when their command queue is empty.
-        for canvas_id in self.heap.instance_ids() {
-            let is_canvas = self.heap.get(canvas_id)
+        // Iterate live instances in place: this drain runs on every display-link
+        // frame, so it must not allocate a fresh full-heap handle vector, and it
+        // must skip (without copying) bitmaps whose command queue is empty.
+        let mut canvas_ids: Vec<u32> = Vec::new();
+        for id in self.heap.instances() {
+            let is_canvas = self.heap.get(id)
                 .map_err(|error| format!("Canvas object lookup failed: {:?}", error))?
                 .class_descriptor() == "Landroid/graphics/Canvas;";
             if !is_canvas { continue; }
-            let command_count = crate::canvas_jni::recorded_command_count(&self.heap, canvas_id)?;
+            let command_count = crate::canvas_jni::recorded_command_count(&self.heap, id)?;
             if command_count == 0 { continue; }
-            let target = self.heap.get_instance_field(canvas_id, "mStrideBitmap")
+            let target = self.heap.get_instance_field(id, "mStrideBitmap")
                 .ok().and_then(|value| value.as_object());
-            let Some(bitmap_id) = target else { continue };
+            if target.is_some() { canvas_ids.push(id); }
+        }
+        for canvas_id in canvas_ids {
+            let bitmap_id = self.heap.get_instance_field(canvas_id, "mStrideBitmap")
+                .ok().and_then(|value| value.as_object())
+                .filter(|bitmap| *bitmap != 0)
+                .ok_or("Offscreen Canvas lost its target Bitmap between passes")?;
             let width = self.heap.get_instance_field(bitmap_id, "mStrideWidth")
                 .map_err(|error| format!("Offscreen Bitmap width lookup failed: {:?}", error))?.as_int();
             let height = self.heap.get_instance_field(bitmap_id, "mStrideHeight")
@@ -3933,6 +4029,123 @@ mod framework_bridge_tests {
                 signature
             );
         }
+    }
+
+    #[test]
+    fn idle_pump_without_state_change_skips_rasterization() {
+        let mut runtime = AndroidRuntime::new("com.stride.test");
+        let activity = runtime.heap.allocate_instance("Ltest/MainActivity;").unwrap();
+        let root = runtime.heap.allocate_instance("Landroid/widget/LinearLayout;").unwrap();
+        let display = runtime.heap.allocate_instance("Landroid/widget/TextView;").unwrap();
+        let text = runtime.heap.allocate_string("42").unwrap();
+        runtime.heap.set_instance_field(activity, "mContentView", Value::Object(root)).unwrap();
+        runtime.heap.set_instance_field(root, "mVisibility", Value::Int(0)).unwrap();
+        runtime.heap.set_instance_field(root, "mBackgroundColor", Value::Int(0xff101010u32 as i32)).unwrap();
+        runtime.heap.set_instance_field(root, "mOrientation", Value::Int(1)).unwrap();
+        runtime.heap.set_instance_field(root, "mChildCount", Value::Int(1)).unwrap();
+        runtime.heap.set_instance_field(root, "mChild0", Value::Object(display)).unwrap();
+        runtime.heap.set_instance_field(display, "mVisibility", Value::Int(0)).unwrap();
+        runtime.heap.set_instance_field(display, "mText", Value::Object(text)).unwrap();
+        runtime.heap.set_instance_field(display, "mTextColor", Value::Int(0xffffffffu32 as i32)).unwrap();
+        runtime.heap.set_instance_field(display, "mTextSize", Value::Float(40.0)).unwrap();
+        runtime.active_activity_obj = Some(activity);
+
+        // First render rasterizes and reports true.
+        assert!(runtime.render_active_activity_surface().unwrap());
+        assert!(runtime.widget_tree_valid);
+        let before = runtime.surface.as_ptr();
+
+        // Same widget state: the next pump must skip rasterizing entirely.
+        assert!(!runtime.render_active_activity_surface().unwrap());
+
+        // The skip must not leave stale flags: any view state change repaints.
+        let twenty_four = runtime.heap.allocate_string("24").unwrap();
+        runtime.heap.set_instance_field(display, "mText", Value::Object(twenty_four)).unwrap();
+        assert!(runtime.render_active_activity_surface().unwrap());
+
+        // An explicit invalidate() (mNeedsDraw) also forces the pass.
+        assert!(!runtime.render_active_activity_surface().unwrap());
+        for (view_id, _) in runtime.rendered_view_bounds.clone() {
+            runtime.heap.set_instance_field(view_id, "mNeedsDraw", Value::Int(1)).unwrap();
+        }
+        assert!(runtime.render_active_activity_surface().unwrap());
+        assert_eq!(before, runtime.surface.as_ptr());
+    }
+
+    #[test]
+    fn widget_text_centering_uses_the_shared_advance_table() {
+        let mut runtime = AndroidRuntime::new("com.stride.test");
+        let activity = runtime.heap.allocate_instance("Ltest/MainActivity;").unwrap();
+        let root = runtime.heap.allocate_instance("Landroid/widget/LinearLayout;").unwrap();
+        let label = runtime.heap.allocate_instance("Landroid/widget/TextView;").unwrap();
+        let text = runtime.heap.allocate_string("2048").unwrap();
+        runtime.heap.set_instance_field(activity, "mContentView", Value::Object(root)).unwrap();
+        runtime.heap.set_instance_field(root, "mVisibility", Value::Int(0)).unwrap();
+        runtime.heap.set_instance_field(root, "mBackgroundColor", Value::Int(0xff000000u32 as i32)).unwrap();
+        runtime.heap.set_instance_field(root, "mOrientation", Value::Int(1)).unwrap();
+        runtime.heap.set_instance_field(root, "mChildCount", Value::Int(1)).unwrap();
+        runtime.heap.set_instance_field(root, "mChild0", Value::Object(label)).unwrap();
+        runtime.heap.set_instance_field(label, "mVisibility", Value::Int(0)).unwrap();
+        runtime.heap.set_instance_field(label, "mText", Value::Object(text)).unwrap();
+        runtime.heap.set_instance_field(label, "mTextColor", Value::Int(0xffffffffu32 as i32)).unwrap();
+        runtime.heap.set_instance_field(label, "mTextSize", Value::Float(40.0)).unwrap();
+        runtime.active_activity_obj = Some(activity);
+        assert!(runtime.render_active_activity_surface().unwrap());
+
+        // With the 5x7 builtin pen the digits would start at ~0.855*0.6 =
+        // 51.3 px for "2048" (4 glyphs * 6/7 em * 40px = 137.1 -> left 46.4);
+        // the shared table puts each digit at 0.55 em, so the anchor is
+        // (1080 - 4*0.55*40)/2. Verify the first glyph pixel column matches the
+        // table-based expectation within the builtin glyph cell inset.
+        let expected_width = crate::font_metrics::text_width("2048", 40.0);
+        let expected_left = (1080.0 - expected_width) * 0.5;
+        // The label row is the only text on a black surface: scan its row band
+        // (the display band is the first 1080/1 px tall) for white pixels.
+        let surface = runtime.surface.as_slice();
+        let width = runtime.surface.width as usize;
+        let first_white_col = (0..width).find(|&x| {
+            (0..runtime.surface.height as usize).any(|y| surface[y * width + x] == 0xffffffff)
+        }).expect("text must rasterize");
+        assert!(
+            (first_white_col as f32) >= expected_left.floor() - 1.0
+                && (first_white_col as f32) <= expected_left.ceil() + 3.5,
+            "anchor mismatch: first white column {} vs table-based left {:.2} (width {:.2})",
+            first_white_col, expected_left, expected_width
+        );
+    }
+
+    #[test]
+    fn flush_skips_canvases_without_commands_and_survives_extra_instances() {
+        let mut runtime = AndroidRuntime::new("com.stride.test");
+        // A heap with many non-Canvas instances plus one live offscreen Canvas.
+        for index in 0..50 {
+            let filler = runtime.heap.allocate_instance("Ljava/lang/Object;").unwrap();
+            let _ = filler;
+            let _ = index;
+        }
+        let bitmap = runtime.heap.allocate_instance("Landroid/graphics/Bitmap;").unwrap();
+        let pixels = runtime.heap.allocate_array("[I", 4).unwrap();
+        runtime.heap.set_instance_field(bitmap, "mStrideWidth", Value::Int(2)).unwrap();
+        runtime.heap.set_instance_field(bitmap, "mStrideHeight", Value::Int(2)).unwrap();
+        runtime.heap.set_instance_field(bitmap, "mStridePixels", Value::Object(pixels)).unwrap();
+        let canvas = runtime.heap.allocate_instance("Landroid/graphics/Canvas;").unwrap();
+        let ctor = runtime.jni.find("Landroid/graphics/Canvas;", "<init>",
+            "(Landroid/graphics/Bitmap;)V").unwrap().clone();
+        ctor(&mut crate::jni::JniEnv::new(&mut runtime.heap),
+            &[Value::Object(canvas), Value::Object(bitmap)]).unwrap();
+        let draw = runtime.jni.find("Landroid/graphics/Canvas;", "drawColor", "(I)V").unwrap().clone();
+        draw(&mut crate::jni::JniEnv::new(&mut runtime.heap),
+            &[Value::Object(canvas), Value::Int(0xff112233u32 as i32)]).unwrap();
+
+        runtime.flush_guest_bitmap_canvases().unwrap();
+        for index in 0..4 {
+            assert_eq!(runtime.heap.get_array_element(pixels, index).unwrap(),
+                Value::Int(0xff112233u32 as i32));
+        }
+        // A second flush with an empty queue must leave the pixels untouched.
+        runtime.flush_guest_bitmap_canvases().unwrap();
+        assert_eq!(runtime.heap.get_array_element(pixels, 0).unwrap(),
+            Value::Int(0xff112233u32 as i32));
     }
 }
 

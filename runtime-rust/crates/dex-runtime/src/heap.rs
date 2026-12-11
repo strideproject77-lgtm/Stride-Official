@@ -183,6 +183,15 @@ impl ManagedHeap {
         }).collect()
     }
 
+    /// Iterates live instances in place, without materializing a handle Vec.
+    /// Per-frame drains (offscreen Canvas flush) must not allocate a fresh
+    /// full-heap vector on every display-link tick.
+    pub fn instances(&self) -> impl Iterator<Item = u32> + '_ {
+        self.objects.iter().filter_map(|(id, object)| {
+            matches!(object, HeapObject::Instance(_)).then_some(*id)
+        })
+    }
+
     pub fn allocated_bytes(&self) -> usize {
         self.allocated_bytes
     }

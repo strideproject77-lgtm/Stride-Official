@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 use std::sync::Mutex;
+use crate::canvas::RectF;
 
 /// Screen orientation matching Android Configuration.ORIENTATION_*.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +88,21 @@ impl Surface {
 
     pub fn clear(&mut self, color: u32) {
         self.pixels.fill(color);
+    }
+
+    /// Fills `color` inside `rect` only (guest-surface pixels, right/bottom
+    /// exclusive). Rasterizing stops at the rect edges; nothing is written
+    /// outside it even for huge fills.
+    pub fn fill_rect(&mut self, rect: RectF, color: u32) {
+        let left = (rect.left.max(0.0).ceil() as u32).min(self.width);
+        let top = (rect.top.max(0.0).ceil() as u32).min(self.height);
+        let right = (rect.right.max(0.0).ceil() as u32).min(self.width);
+        let bottom = (rect.bottom.max(0.0).ceil() as u32).min(self.height);
+        if right <= left || bottom <= top { return; }
+        for y in top..bottom {
+            let row = y as usize * self.width as usize;
+            self.pixels[row + left as usize..row + right as usize].fill(color);
+        }
     }
 
     pub fn set_pixel(&mut self, x: u32, y: u32, color: u32) {

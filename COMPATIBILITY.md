@@ -24,6 +24,23 @@ Only a **real device session log** moves an app between states. Each row below n
 | Beach Buggy Racing 2 | arm64 build | JIT-less | `broken` | Developer-test device sessions (pre-2026-12-10 logs): same constructor-death `MemoryOutOfBounds` signature | Same as above |
 | Subway Surfers | arm64 build | JIT-less | `broken` | Developer-test device sessions (pre-2026-12-10 logs): iOS jetsam termination during native load; unresolved DT_NEEDED names recorded | Memory residency (Update 30 adds `guest_resident_bytes`/`released_bytes` accounting to the log) + unresolved DT_NEEDED list; both must be re-measured on device |
 
+Tier-ladder targets (docs/APP_TIER_LADDER.md) — all `unverified` until a device session log exists for each:
+
+| App | Package | Tier | Mode | State | Last evidence | Known blockers |
+|---|---|---|---|---|---|---|
+| Open Sudoku | `org.moire.opensudoku` (F-Droid) | 1 | JIT-less | `unverified` | none (no device session) | Untested on device |
+| Antimine | `dev.lucanlm.antimine` (F-Droid) | 1 | JIT-less | `unverified` | none | Untested on device |
+| Simple Solitaire Collection | `de.tobiasbielefeld.solitaire` (F-Droid) | 1 | JIT-less | `unverified` | none | Untested on device |
+| Lexica | `com.serwylo.lexica` (F-Droid) | 1 | JIT-less | `unverified` | none | Untested on device |
+| 2048 (Privacy Friendly) | `org.secuso.privacyfriendly2048` (F-Droid) | 1 | JIT-less | `unverified` | none | Untested on device |
+| Chess (jwtc) | `jwtc.android.chess` (F-Droid) | 1 | JIT-less | `unverified` | none | Untested on device |
+| Vector Pinball | `com.dozingcatsoftware.bouncy` (F-Droid) | 2 | JIT-less | `unverified` | none | Untested on device |
+| Simon Tatham's Puzzles | `name.boyle.chris.sgtpuzzles` (F-Droid) | 2 | JIT-less | `unverified` | none | Untested on device |
+| DroidFish | `org.petero.droidfish` (F-Droid) | 2 | JIT-less | `unverified` | none | Untested on device |
+| Shattered Pixel Dungeon | `com.shatteredpixel.shatteredpixeldungeon` (F-Droid) | 3 | JIT-less | `unverified` | none | Untested on device |
+| Mindustry | `io.anuke.mindustry` (F-Droid) | 5 | JIT-less | `unverified` | none | Untested on device |
+| SuperTuxKart | F-Droid listing (package TBD) | 6 | JIT-less | `unverified` | none | Untested on device |
+
 ## How to advance a row
 
 1. Run one app on device with session logging enabled (Developer Mode). The session log is the only accepted evidence.
