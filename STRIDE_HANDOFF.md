@@ -2176,3 +2176,57 @@ Audit result: the interpreter handled 214 of the 220 Dalvik opcodes with defined
 Tests added (7 in `dynamic_linkage_tests`; workspace 713 passed / 0 failed / 6 ignored, x86-64 Linux; iOS check 0 errors): static and instance invoke-polymorphic (including /range) executing real method bodies and returning the receiver; boxed MethodType with its prototype; StringConcat recipe building "A42s-textBKC" from an int and a String plus a constant; makeConcat via /range appending both operands; LambdaMetafactory computing add(3,4)=7; unknown-bootstrap and field-handle fail-closed errors carrying the exact member and call site. Several test-side instruction encodings (const/4 nibble packing, 23x operand order, 35c A-nibble position, move-result-object vs move-result) were found wrong during the run and fixed — the passing tests now verify the encodings the interpreter actually accepts.
 
 Not done in this batch (still fail closed, with diagnostics): `MethodHandles.asType` signature conversion, field method handles (getters/setters) in invoke-polymorphic, `Object.toString`/`Double.toString` bridging for concat operands of object/float/double kind, and bootstrap methods other than the two above. Not device-verified: real minSdk-26+ APKs must be run on device to confirm the invoke-custom coverage end to end (unit tests prove interpreter semantics on hand-built method bodies). No Swift/Xcode/CI build was run (Linux host).
+
+
+## 2026-12-11 — E2b + E2c + E2d + B2: full native coverage and linkage follow-ups
+
+Native imports: every name in the 2026-12-03 device probe now resolves.
+`libc_more.rs` (previously an orphan module: table + handlers, never wired
+into bionic) is dispatched and registered; 33 further libc imports from the
+probe are implemented in it (libm `hypot/logb/log2`, `clock`/`clock_getres`,
+`sched_*`, `pthread_atfork/kill/attr/condattr`, `sem_timedwait`,
+`sigsuspend`, `getpwuid`, `inet_addr`, `strcasestr/strxfrm/wcscoll/wcsxfrm`,
+`iswblank/iswxdigit`, `lldiv`, `pipe/dup`, `__FD_ISSET_chk/__umask_chk`,
+`futimens/utime/utimes`, `inotify_*`, `fscanf` through the shared scanf
+engine with `scan_with_cursor` reporting the consumed cursor so the unread
+tail is re-pended on the stream).
+
+`egl_api.rs` (new): 20 EGL entry points with an honest model — a stable
+`eglGetDisplay` handle, `eglGetError` latching real EGL codes, and
+`eglInitialize`/`eglCreateContext`/`eglMakeCurrent`/`eglSwapBuffers` failing
+closed with the exact spec error. No surface, context or presentation is
+ever claimed.
+
+`ndk_media.rs` (new): 41 libandroid_media/window/looper/sensor entries.
+AMediaFormat holds a real key/value map; AMEDIAFORMAT_KEY_* resolve as data
+symbols (addresses in the shared libc data region, like the SL_IID
+constants). AMediaCodec/AMediaExtractor stateful calls return
+AMEDIA_ERROR_UNSUPPORTED (1008); `ASensorManager_getDefaultSensor` returns
+NULL. `ALooper_acquire/forThread` reuse the singleton identity
+`ALooper_prepare` hands out.
+
+Interpreter (B2): StringConcatFactory operands now include Float/Double with
+Java's `Double.toString`/`Float.toString` text and other objects through the
+`String.valueOf` bridge; invoke-polymorphic converts between call-site and
+handle signatures (MethodHandles.asType: primitive widen/narrow, box/unbox,
+reference pass-through) in both directions; field method handles
+(StaticGet/StaticPut/InstanceGet/InstancePut) execute against the real
+static-field store and instance fields, boxing like java.lang.reflect.Field.
+
+Evidence (reproducible):
+- symbol_probe on the 2026-12-03 device log (670 names):
+  RESOLVED 670 / NO_THUNK 0 / MISSING 0
+  (464 before this session-series, 477 after E2a, 670 now).
+- cargo test --offline --workspace: 737 passed / 0 failed / 6 ignored.
+- cargo check --target aarch64-apple-ios -p stride-dex-runtime: 0 errors.
+
+Honest limits (nothing fabricated):
+- No codec, demux, EGL surface/context, sensor device or presentation path
+  exists behind the new entry points; every stateful call fails closed with
+  the platform's own error code.
+- Field-handle DEX-level tests cover get; the put path is implemented and
+  compiled, exercised indirectly through the sput/unbox suites.
+- fscanf runs through the shared engine; a dedicated FILE* stream test is
+  still pending.
+- Nothing has been re-verified on a device yet; the probe delta is from the
+  2026-12-03 session log replayed against the current linker.

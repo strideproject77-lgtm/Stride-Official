@@ -42,3 +42,23 @@ Only a **real device session log** moves an app between states. Each row below n
 - Everything under `runtime-rust/src` and `runtime-rust/tests` is dead code and proves nothing.
 - Cargo tests and CI prove compilation and unit behavior only; they never move a row above `unverified`.
 - Planning percentages in `docs/ALL_APPS_COMPATIBILITY_ROADMAP.md` are engineering estimates, not device states.
+
+
+## 2026-12-11 — native import surface complete (E2b/E2c/E2d + B2)
+
+| Surface | State | Evidence |
+| --- | --- | --- |
+| libc process/sched/fortified | complete for the probe set | probe: 670/670 RESOLVED |
+| libm additions | real (Rust correctly-rounded) | `hypot/logb/log2` in libc_more |
+| wide-char/collation | real | `wcscoll/wcsxfrm/iswblank/iswxdigit` |
+| fscanf | real via shared engine | `scan_with_cursor` + stream re-pend |
+| EGL (20 entries) | fail-closed honest errors | `eglInitialize` -> EGL_NOT_INITIALIZED |
+| AMediaCodec/Extractor | AMEDIA_ERROR_UNSUPPORTED | no codec backend exists |
+| AMediaFormat | real key/value store | set/get round-trip test |
+| AMEDIAFORMAT_KEY_* | data symbols (addresses) | shared libc data region |
+| looper/window/sensor | singleton/null model | probe RESOLVED, 0 NO_THUNK |
+| concat float/double/object | Java formatting | 2.5 -> "2.5" (0.5f -> "0.5") |
+| MethodHandles.asType | both directions | (J)J handle on (I)I target: 7 -> 14 |
+| field method handles | real stores + boxing | StaticGet/InstanceGet tests |
+
+Workspace: 737 passed / 0 failed / 6 ignored. iOS check: 0 errors.

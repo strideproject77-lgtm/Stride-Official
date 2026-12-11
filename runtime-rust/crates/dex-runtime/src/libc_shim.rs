@@ -129,6 +129,10 @@ pub struct LibcState {
     pub posix: crate::libc_posix::PosixState,
     /// OpenGL ES object layer for `libGLESv2.so` imports.
     pub gles: crate::gles_api::GlesObjects,
+    /// EGL thread error state for `libEGL.so` imports.
+    pub egl: crate::egl_api::EglState,
+    /// AMediaFormat key/value state for `libandroid_media.so` imports.
+    pub media: crate::ndk_media::MediaState,
 }
 
 impl LibcState {

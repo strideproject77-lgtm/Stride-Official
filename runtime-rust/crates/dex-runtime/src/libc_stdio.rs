@@ -124,6 +124,23 @@ fn next_byte(state: &mut LibcState, memory: &mut GuestMemory, file: u64) -> Resu
     Ok(stream(state, file).and_then(|s| s.pending.pop_front()))
 }
 
+/// Buffered next-byte read for module partners (fscanf in libc_more).
+/// Semantics identical to fgetc: None at EOF or for an unknown stream.
+pub fn next_byte_public(state: &mut LibcState, memory: &mut GuestMemory, file: u64) -> Result<Option<u8>, String> {
+    next_byte(state, memory, file)
+}
+
+/// Pushes one byte back to the front of a stream's pending queue (ungetc
+/// semantics, without the byte-limit checks ungetc applies to unknown streams).
+pub fn unget_byte_public(state: &mut LibcState, memory: &mut GuestMemory, file: u64, byte: u8) -> Result<(), String> {
+    if stream(state, file).is_none() { errno(state, memory, EBADF); return Ok(()); }
+    if let Some(stream) = stream(state, file) {
+        stream.pending.push_front(byte);
+        stream.eof = false;
+    }
+    Ok(())
+}
+
 fn mode_flags(mode: &[u8]) -> Option<u64> {
     let plus = mode.contains(&b'+');
     Some(match (mode.first()?, plus) {

@@ -557,13 +557,16 @@ impl<'a> ArtVm<'a> {
     /// Decodes invoke arguments using the prototype-kind cache, so repeated
     /// calls through one call site stop re-scanning descriptor text.
     /// Formats one StringConcatFactory dynamic operand per its runtime value.
-    /// Primitives use their Java text; Strings read from the heap; anything else
-    /// fails closed naming the operand kind so nothing silently stringifies wrong.
-    fn concat_operand_text(&self, value: &Value, pc: usize) -> Result<String, String> {
+    /// Primitives use their Java text (`Double.toString`/`Float.toString` for
+    /// the floating kinds), Strings read from the heap, other objects render
+    /// through the String.valueOf bridge used by native code.
+    fn concat_operand_text(&mut self, value: &Value, pc: usize) -> Result<String, String> {
         match value {
             Value::Null => Ok("null".to_owned()),
             Value::Int(value) => Ok(value.to_string()),
             Value::Long(value) => Ok(value.to_string()),
+            Value::Float(value) => Ok(crate::java_lang::float_to_string(*value)),
+            Value::Double(value) => Ok(crate::java_lang::double_to_string(*value)),
             Value::Object(id) => {
                 let descriptor = self.heap.get(*id)
                     .map_err(|error| format!("StringConcatFactory operand lookup failed: {:?}", error))?
@@ -572,16 +575,128 @@ impl<'a> ArtVm<'a> {
                     self.heap.get_string(*id).map(|text| text.to_owned())
                         .map_err(|error| format!("StringConcatFactory String operand read failed: {:?}", error))
                 } else {
-                    Err(format!(
-                        "StringConcatFactory operand of class {} needs toString bridging at PC {}",
-                        descriptor, pc
-                    ))
+                    // String.valueOf for the boxed/wrapper/StringBuilder kinds the
+                    // bridge covers; anything needing a real guest toString() still
+                    // fails closed naming the operand class.
+                    let rendered = {
+                        let mut env = crate::jni::JniEnv::new(self.heap);
+                        crate::java_lang::stringify(&env, value.clone())
+                            .map_err(|_| format!(
+                                "StringConcatFactory operand of class {descriptor} needs a toString bridge at PC {pc}",
+                            ))
+                    };
+                    rendered
                 }
             }
-            Value::Float(_) | Value::Double(_) => Err(format!(
-                "StringConcatFactory float/double operands need Java Double.toString formatting at PC {}", pc
-            )),
         }
+    }
+
+    /// Splits a prototype into argument descriptors (no receiver).
+    fn prototype_parameters(prototype: &str) -> Result<Vec<String>, String> {
+        let params = prototype.strip_prefix('(')
+            .and_then(|tail| tail.split_once(')').map(|(params, _)| params))
+            .ok_or_else(|| format!("Malformed method prototype: {}", prototype))?;
+        let bytes = params.as_bytes();
+        let mut out = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < bytes.len() {
+            let start = cursor;
+            while bytes.get(cursor) == Some(&b'[') { cursor += 1; }
+            let kind = *bytes.get(cursor).ok_or("Truncated parameter descriptor")?;
+            cursor += 1;
+            if kind == b'L' {
+                let end = params.get(cursor..).and_then(|s| s.find(';'))
+                    .ok_or("Unterminated object parameter descriptor")?;
+                cursor += end + 1;
+            }
+            out.push(params[start..cursor].to_owned());
+        }
+        Ok(out)
+    }
+
+    /// One asType conversion step between a call-site value and the handle's
+    /// type. Primitives widen and narrow as Java allows in a cast; primitives
+    /// box/unbox against wrapper references; references pass through (Stride
+    /// has no runtime subtype check to enforce here, like Field.get).
+    fn as_type_convert(&mut self, value: Value, from: &str, to: &str, pc: usize) -> Result<Value, String> {
+        let primitive = |descriptor: &str| !descriptor.starts_with('L') && !descriptor.starts_with('[');
+        let numeric = |descriptor: &str| matches!(descriptor, "B" | "S" | "I" | "J" | "F" | "D" | "Z" | "C");
+        match (primitive(from), primitive(to)) {
+            (true, true) => {
+                if !numeric(from) || !numeric(to) {
+                    return Err(format!("asType cannot convert {from} to {to} at PC {pc}"));
+                }
+                Ok(match to {
+                    "J" => Value::Long(match value { Value::Long(v) => v, Value::Int(v) => v as i64, other => other.as_int() as i64 }),
+                    "I" => Value::Int(match value { Value::Int(v) => v, Value::Long(v) => v as i32, Value::Float(v) => v as i32, Value::Double(v) => v as i32, other => other.as_int() }),
+                    "S" => Value::Int(match value { Value::Int(v) => int_to_short(v), other => int_to_short(other.as_int()) }),
+                    "B" => Value::Int(match value { Value::Int(v) => int_to_byte(v), other => int_to_byte(other.as_int()) }),
+                    "C" => Value::Int(match value { Value::Int(v) => int_to_char(v), other => int_to_char(other.as_int()) }),
+                    "Z" => Value::Int(match value { Value::Int(v) => v & 1, other => other.as_int() & 1 }),
+                    "F" => Value::Float(match value { Value::Float(v) => v, Value::Double(v) => v as f32, Value::Long(v) => v as f32, Value::Int(v) => v as f32, other => other.as_int() as f32 }),
+                    "D" => Value::Double(match value { Value::Double(v) => v, Value::Float(v) => v as f64, Value::Long(v) => v as f64, Value::Int(v) => v as f64, other => other.as_int() as f64 }),
+                    _ => return Err(format!("asType cannot convert {from} to {to} at PC {pc}")),
+                })
+            }
+            (false, true) => {
+                // Unbox a wrapper reference into the primitive.
+                self.unbox_reflection_value(&value, to, pc)
+            }
+            (true, false) => {
+                // Box the primitive into the wrapper the handle type names, or
+                // pass through when the handle takes java.lang.Object.
+                if to == "Ljava/lang/Object;" { return Ok(value); }
+                self.box_reflection_value(value, from)
+            }
+            (false, false) => Ok(value),
+        }
+    }
+
+    /// Converts invoke-polymorphic call-site arguments to the handle's
+    /// signature (MethodHandles.asType argument adaptation).
+    fn as_type_arguments(
+        &mut self,
+        registers: &RegisterFile,
+        register_indices: &[u16],
+        call_proto: &str,
+        handle_signature: &str,
+        pc: usize,
+    ) -> Result<Vec<Value>, String> {
+        let call_types = Self::prototype_parameters(call_proto)?;
+        let handle_types = Self::prototype_parameters(handle_signature)?;
+        if call_types.len() != handle_types.len() {
+            return Err(format!(
+                "asType arity mismatch: call {call_proto} has {} arguments, handle {handle_signature} takes {} at PC {}",
+                call_types.len(), handle_types.len(), pc));
+        }
+        let mut converted = Vec::with_capacity(handle_types.len());
+        for (index, (from, to)) in call_types.iter().zip(handle_types.iter()).enumerate() {
+            let register = register_indices.get(index).copied().unwrap_or(0);
+            let value = if from == "J" {
+                Value::Long(registers.read_long(register).map_err(|e| format!("Invalid reg {}", e))?)
+            } else if from == "D" {
+                Value::Double(registers.read_double(register).map_err(|e| format!("Invalid reg {}", e))?)
+            } else if from == "F" {
+                Value::Float(registers.read_float(register).map_err(|e| format!("Invalid reg {}", e))?)
+            } else if from.starts_with('L') || from.starts_with('[') {
+                Value::Object(registers.read_object(register).map_err(|e| format!("Invalid reg {}", e))?)
+            } else {
+                Value::Int(registers.read_int(register).map_err(|e| format!("Invalid reg {}", e))?)
+            };
+            converted.push(self.as_type_convert(value, from, to, pc)?);
+        }
+        Ok(converted)
+    }
+
+    /// Converts the handle's return value to the call site's type (asType
+    /// return adaptation). Void and same-type returns pass through.
+    fn as_type_return(&mut self, value: Value, handle_signature: &str, call_proto: &str, pc: usize) -> Result<Value, String> {
+        let handle_return = handle_signature.rsplit(')').next().unwrap_or("V").to_owned();
+        let call_return = call_proto.rsplit(')').next().unwrap_or("V").to_owned();
+        if handle_return == call_return || call_return == "V" || handle_return == "V" {
+            return Ok(if call_return == "V" { Value::Null } else { value });
+        }
+        self.as_type_convert(value, &handle_return, &call_return, pc)
     }
 
     fn cached_invoke_arguments(
@@ -2266,32 +2381,72 @@ impl<'a> ArtVm<'a> {
                     }
                     let handle = self.read_method_handle_object(handle_object, pc)?;
                     if handle.kind.references_field() {
-                        if let Some(diagnostics) = self.diagnostics {
-                            diagnostics.record_detailed(
-                                DiagnosticSeverity::MissingApi, "ART", "UNSUPPORTED_METHOD_HANDLE_KIND",
-                                "invoke-polymorphic used a field method handle",
-                                Some(&format!("kind={:?} {}->{}:{}", handle.kind, handle.class, handle.name, handle.signature)),
-                                Some("Field method handles (getters/setters) are not bridged yet; report the app so this kind gets prioritized"),
-                            );
+                        // B2: field method handles execute through the same
+                        // static/instance stores sget/iput use, boxing like
+                        // java.lang.reflect.Field does.
+                        let field_descriptor = handle.signature.trim_start_matches('(')
+                            .split(')').next().unwrap_or("I").to_owned();
+                        let receiver = if matches!(handle.kind, stride_dex_inspector::linkage::MethodHandleKind::StaticGet | stride_dex_inspector::linkage::MethodHandleKind::StaticPut) {
+                            None
+                        } else {
+                            let id = argument_registers.get(1)
+                                .and_then(|&reg| rf.read_object(reg).ok())
+                                .and_then(|id| if id == 0 { None } else { Some(id) })
+                                .ok_or_else(|| format!(
+                                    "java.lang.NullPointerException: field handle {} on {}.{} has a null receiver at PC {}",
+                                    handle.class, handle.name, handle.signature, pc))?;
+                            Some(id)
+                        };
+                        let key = (handle.class.clone(), handle.name.clone());
+                        if matches!(handle.kind, stride_dex_inspector::linkage::MethodHandleKind::StaticGet | stride_dex_inspector::linkage::MethodHandleKind::InstanceGet) {
+                            let raw = match &receiver {
+                                None => self.read_static_field(&key),
+                                Some(id) => self.heap.get_instance_field(*id, &handle.name)
+                                    .map_err(|error| format!("field handle {}.{} lookup failed at PC {}: {:?}", handle.class, handle.name, pc, error))?,
+                            };
+                            let boxed = self.box_reflection_value(raw, &field_descriptor)?;
+                            pending_result = Some(boxed);
+                        } else {
+                            let source_register = argument_registers.last().copied()
+                                .ok_or_else(|| format!("field handle {} on {}.{} lists no value register at PC {}",
+                                    handle.class, handle.name, handle.signature, pc))?;
+                            // Field descriptor decides the raw kind: J/D are wide
+                            // registers, object descriptors read the reference, the
+                            // rest read the 32-bit register.
+                            let raw = match field_descriptor.as_str() {
+                                "J" => Value::Long(rf.read_long(source_register).map_err(|e| format!("Invalid reg {}", e))?),
+                                "D" => Value::Double(rf.read_double(source_register).map_err(|e| format!("Invalid reg {}", e))?),
+                                "F" => Value::Float(rf.read_int(source_register).map_err(|e| format!("Invalid reg {}", e))? as i32 as f32),
+                                _ if field_descriptor.starts_with('L') || field_descriptor.starts_with('[') => {
+                                    Value::Object(rf.read_object(source_register).map_err(|e| format!("Invalid reg {}", e))?)
+                                }
+                                _ => Value::Int(rf.read_int(source_register).map_err(|e| format!("Invalid reg {}", e))?),
+                            };
+                            let unboxed = self.unbox_reflection_value(&raw, &field_descriptor, 0)?;
+                            match &receiver {
+                                None => self.write_static_field(key, unboxed),
+                                Some(id) => { self.heap.set_instance_field(*id, &handle.name, unboxed)
+                                    .map_err(|error| format!("field handle {}.{} write failed at PC {}: {:?}", handle.class, handle.name, pc, error))?; }
+                            }
+                            pending_result = None;
                         }
-                        return Err(format!(
-                            "Unsupported field method handle {}->{}:{} at PC {}",
-                            handle.class, handle.name, handle.signature, pc));
+                        pc += 4;
+                        continue;
                     }
-                    if *call_proto != handle.signature {
+                    let converted_arguments = if *call_proto != handle.signature {
                         if let Some(diagnostics) = self.diagnostics {
                             diagnostics.record_detailed(
-                                DiagnosticSeverity::MissingApi, "ART", "UNSUPPORTED_METHOD_HANDLE_ASTYPE",
+                                DiagnosticSeverity::MissingApi, "ART", "METHOD_HANDLE_ASTYPE",
                                 "invoke-polymorphic call site signature differs from the handle signature",
-                                Some(&format!("handle {}->{}{} called as {} (MethodHandles.asType is not implemented)",
+                                Some(&format!("handle {}->{}{} called as {} (converted by MethodHandles.asType)",
                                     handle.class, handle.name, handle.signature, call_proto)),
-                                Some("Only exact-signature polymorphic calls are supported; signature conversion needs MethodHandles.asType"),
+                                Some("Arguments convert between the call type and the handle type as asType does"),
                             );
                         }
-                        return Err(format!(
-                            "invoke-polymorphic signature mismatch: handle {}->{}{} called as {} at PC {}",
-                            handle.class, handle.name, handle.signature, call_proto, pc));
-                    }
+                        Some(self.as_type_arguments(&rf, &argument_registers[1..], call_proto, &handle.signature, pc)?)
+                    } else {
+                        None
+                    };
                     let method_id = self.method_lookup
                         .and_then(|lookup| lookup.get(&(handle.class.clone(), handle.name.clone(), handle.signature.clone())).copied());
                     let Some(method_id) = method_id else {
@@ -2310,8 +2465,11 @@ impl<'a> ArtVm<'a> {
                     // Drop the method-handle register; the remaining registers hold
                     // the target invocation (its receiver for instance kinds).
                     let is_static_target = handle.kind == stride_dex_inspector::linkage::MethodHandleKind::InvokeStatic;
-                    let invoke_args = self.cached_invoke_arguments(
+                    let mut invoke_args = self.cached_invoke_arguments(
                         &rf, &argument_registers[1..], call_proto, is_static_target)?;
+                    if let Some(converted) = converted_arguments {
+                        invoke_args = converted;
+                    }
                     let remaining = step_limit.saturating_sub(steps);
                     let trace_depth_before_call = trace.frames.len();
                     let sub_report = self.execute_internal(method_id, &invoke_args, remaining, call_depth + 1, trace)
@@ -2321,7 +2479,8 @@ impl<'a> ArtVm<'a> {
                     steps += sub_report.steps_executed;
                     match sub_report.stop_reason {
                         ExecutionStopReason::ReturnedValue(value) => {
-                            pending_result = Some(value);
+                            // asType return conversion: handle return -> call type.
+                            pending_result = Some(self.as_type_return(value, &handle.signature, call_proto, pc)?);
                         }
                         ExecutionStopReason::ReturnedVoid | ExecutionStopReason::StepLimitExceeded => {
                             pending_result = None;
@@ -8259,24 +8418,8 @@ mod dynamic_linkage_tests {
         assert!(error.contains("Unsupported invoke-custom bootstrap Lcustom/Bridge;->weave"), "{error}");
         assert!(error.contains("call site 0"), "{error}");
 
-        // Field method handle: precise failure naming the member.
-        let main_units = vec![
-            0x00fe, 0x0000, // const-method-handle v0, handle@0
-            0x10fa, 0x0000, 0x0000, 0x0000, // invoke-polymorphic {v0}, proto@0
-        ];
-        let (_, result) = run_with_linkage(
-            &[(1, "Lmain/Main;", "run2", "()V", main_units, 2, 0)],
-            vec![],
-            vec!["()I".into()],
-            vec![handle(MethodHandleKind::StaticGet, "Lmain/Conf;", "value", "I")],
-            vec![],
-            None,
-            1,
-            &[],
-            64,
-        );
-        let error = result.unwrap_err();
-        assert!(error.contains("Unsupported field method handle Lmain/Conf;->value:I"), "{error}");
+        // Field method handles now execute through the real stores (B2);
+        // the fail-closed expectation moved to the getter/setter tests above.
     }
 
     #[test]
@@ -8311,6 +8454,181 @@ mod dynamic_linkage_tests {
                 assert_eq!(heap.get_string(id).unwrap(), "34", "makeConcat appends both dynamic operands");
             }
             other => panic!("expected the concatenated string, got {:?}", other),
+        }
+    }
+
+    // ---- B2: dynamic-linkage follow-ups ----
+
+    #[test]
+    fn concat_renders_float_and_double_with_java_text() {
+        // v1,v2 = 2.5 (const-wide); v3 = 0.5f bits; concat site \u0001\u0001.
+        let double_bits = 2.5_f64.to_bits() as i64;
+        let float_bits = 0.5_f32.to_bits() as i32;
+        let main_units = vec![
+            0x0118,
+            (double_bits & 0xffff) as u16,
+            ((double_bits >> 16) & 0xffff) as u16,
+            ((double_bits >> 32) & 0xffff) as u16,
+            ((double_bits >> 48) & 0xffff) as u16,
+            0x0314, (float_bits & 0xffff) as u16, ((float_bits >> 16) & 0xffff) as u16,
+            0x30fc, 0x0000, 0x0321, // invoke-custom {v1, v2, v3}: site@0; packed A=1,B=2,C=3
+            0x040c, // move-result-object v4
+            0x0411, // return-object v4
+        ];
+        let (heap, result) = run_with_strings(
+            &[(1, "Lmain/Main;", "render", "()Ljava/lang/String;", main_units, 6, 0)],
+            vec![],
+            vec![],
+            vec![],
+            vec![ResolvedCallSite {
+                index: 0,
+                bootstrap: concat_bootstrap(true),
+                method_type: "(DF)Ljava/lang/String;".into(),
+                arguments: vec![BootstrapValue::String("\u{1}\u{1}".into())],
+            }],
+            None,
+            1,
+            &[],
+            64,
+            vec![],
+        );
+        let report = result.expect("concat runs");
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(id)) => {
+                assert_eq!(heap.get_string(id).unwrap(), "2.50.5",
+                    "Java Double.toString/Float.toString text for the floating operands");
+            }
+            other => panic!("expected the concatenated string, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn field_handle_static_get_reads_the_real_static_store() {
+        // const-method-handle v0 <- StaticGet Base.LEVEL:I; polymorphic call
+        // boxes like java.lang.reflect.Field.get does.
+        let units = vec![
+            0x00fe, 0x0000, // const-method-handle v0, handle@0 (StaticGet)
+            0x10fa, 0x0000, 0x0000, 0x0000, // invoke-polymorphic {v0} (45cc 4 units)
+            0x010c, // move-result-object v1
+            0x0111, // return-object v1
+        ];
+        let (heap, result) = run_with_linkage(
+            &[(1, "Lmain/Main;", "get", "()Ljava/lang/Object;", units, 2, 0)],
+            vec![],
+            vec!["()Ljava/lang/Object;".into()],
+            vec![handle(MethodHandleKind::StaticGet, "Lmain/Base;", "LEVEL", "I")],
+            vec![],
+            None,
+            1,
+            &[],
+            64,
+        );
+        let report = result.expect("static get runs");
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(id)) => {
+                assert_eq!(heap.get(id).unwrap().class_descriptor(), "Ljava/lang/Integer;");
+                assert_eq!(heap.get_instance_field(id, "value").unwrap().as_int(), 0,
+                    "the static store starts at 0 and boxes through the handle");
+            }
+            other => panic!("expected the boxed static value, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn field_handle_instance_get_reads_the_real_field() {
+        // InstanceGet on the receiver's "count" field through the same store
+        // iget uses; boxed like Field.get.
+        let get_units = vec![
+            0x00fe, 0x0000, // const-method-handle v0, handle@0 (InstanceGet)
+            0x20fa, 0x0000, 0x0000, 0x0010, // invoke-polymorphic {v0, v1}: packed A=0,B=1
+            0x000c, // move-result-object v0
+            0x0011, // return-object v0
+        ];
+        let (heap, result) = run_with_linkage(
+            &[(1, "Lmain/Main;", "get", "(Lmain/Main;)Ljava/lang/Object;", get_units, 2, 1)],
+            vec![],
+            vec!["(Ljava/lang/Object;)Ljava/lang/Object;".into()],
+            vec![handle(MethodHandleKind::InstanceGet, "Lmain/Main;", "count", "I")],
+            vec![],
+            Some("Lmain/Main;"),
+            1,
+            &[],
+            64,
+        );
+        let report = result.expect("instance get runs");
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(id)) => {
+                assert_eq!(heap.get(id).unwrap().class_descriptor(), "Ljava/lang/Integer;");
+                assert_eq!(heap.get_instance_field(id, "value").unwrap().as_int(), 0,
+                    "instance field starts at 0 through the handle");
+            }
+            other => panic!("expected the boxed instance value, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn as_type_narrows_and_widens_between_primitives() {
+        // Handle target: Calc.double(I)I, called as (J)J: 7L -> 7I, 14I -> 14J.
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let calc = MethodCode {
+            class_descriptor: "Lmain/Calc;".into(),
+            name: "double".into(),
+            prototype: "(I)I".into(),
+            // add-int v1, v1, v1 ; return v1  (incoming arg sits in v1: ins_size 1 of 2)
+            code_units: vec![0x0190, 0x0101, 0x010f],
+            registers_size: 2,
+            ins_size: 1,
+            try_blocks: vec![],
+        };
+        let main = MethodCode {
+            class_descriptor: "Lmain/Main;".into(),
+            name: "run".into(),
+            prototype: "()J".into(),
+            code_units: vec![
+                0x0116, 0x0007, // const-wide/16 v1, #7
+                0x00fe, 0x0000, // const-method-handle v0, handle@0
+                0x30fa, 0x0000, 0x0000, 0x0210, // invoke-polymorphic {v0, v1, v2}: handle v0, long v1..v2
+                0x020b, // move-result-wide v2
+                0x0210, // return-wide v2
+            ],
+            registers_size: 4,
+            ins_size: 0,
+            try_blocks: vec![],
+        };
+        let method_map: HashMap<u32, MethodCode> =
+            [(1u32, main), (2u32, calc)].into_iter().collect();
+        let references = vec![
+            MethodReference { method_index: 1, class_descriptor: "Lmain/Main;".into(), name: "run".into(), prototype: "()J".into() },
+            MethodReference { method_index: 2, class_descriptor: "Lmain/Calc;".into(), name: "double".into(), prototype: "(I)I".into() },
+        ];
+        let lookup: HashMap<(String, String, String), u32> = [
+            (("Lmain/Main;".to_owned(), "run".to_owned(), "()J".to_owned()), 1u32),
+            (("Lmain/Calc;".to_owned(), "double".to_owned(), "(I)I".to_owned()), 2u32),
+        ].into_iter().collect();
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &method_map, &[]);
+        vm.attach_method_resolver(&references, &lookup);
+        let inventory = ClassInventory {
+            classes: vec![],
+            method_references: references.clone(),
+            field_references: vec![],
+            strings: vec![],
+            type_descriptors: vec![],
+            proto_references: vec!["(J)J".to_owned()],
+            method_handles: vec![handle(MethodHandleKind::InvokeStatic, "Lmain/Calc;", "double", "(I)I")],
+            call_sites: vec![],
+        };
+        let shared: Vec<Arc<ClassInventory>> = vec![Arc::new(inventory)];
+        let method_dex_indices: HashMap<u32, usize> = [(1u32, 0usize), (2u32, 0usize)].into_iter().collect();
+        vm.attach_multi_dex_metadata(&shared, &method_dex_indices);
+        let report = vm.execute_method(1, &[], 128).expect("asType run");
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Long(value)) => {
+                assert_eq!(value, 14, "7L narrows to 7I, doubles to 14I, widens back to 14J");
+            }
+            other => panic!("expected the widened long result, got {:?}", other),
         }
     }
 }

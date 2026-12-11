@@ -119,6 +119,24 @@ pub fn build(base: u64) -> DataRegion {
         let at = place(&mut bytes, name, 8);
         bytes[at..at + 8].copy_from_slice(&id_address.to_le_bytes());
     }
+    // AMediaFormat key constants are exported data objects (`const char*` in
+    // the NDK); each resolves to the address of its key string.
+    for (symbol, key) in [
+        ("AMEDIAFORMAT_KEY_CHANNEL_COUNT", "channel-count"),
+        ("AMEDIAFORMAT_KEY_COLOR_FORMAT", "color-format"),
+        ("AMEDIAFORMAT_KEY_DURATION", "duration-us"),
+        ("AMEDIAFORMAT_KEY_FRAME_RATE", "frame-rate"),
+        ("AMEDIAFORMAT_KEY_HEIGHT", "height"),
+        ("AMEDIAFORMAT_KEY_LANGUAGE", "language"),
+        ("AMEDIAFORMAT_KEY_MIME", "mime"),
+        ("AMEDIAFORMAT_KEY_SAMPLE_RATE", "sample-rate"),
+        ("AMEDIAFORMAT_KEY_STRIDE", "stride"),
+        ("AMEDIAFORMAT_KEY_WIDTH", "width"),
+    ] {
+        let value = string_address(&mut bytes, key);
+        let at = place(&mut bytes, symbol, 8);
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
     while bytes.len() % 16 != 0 { bytes.push(0); }
     DataRegion { bytes, symbols }
 }

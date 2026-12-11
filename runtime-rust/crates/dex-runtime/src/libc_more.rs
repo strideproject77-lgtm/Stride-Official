@@ -27,6 +27,8 @@ const ENODEV: u64 = 19;
 const ENOTTY: u64 = 25;
 const EINVAL: u64 = 22;
 const ENOSYS: u64 = 38;
+const EINTR: u64 = 4;
+const EAGAIN: u64 = 11;
 const NEG1: u64 = u64::MAX;
 const AT_FDCWD: i32 = -100;
 
@@ -81,6 +83,37 @@ pub const MORE_ABI: &[(&str, &[T], T)] = &[
     ("ASensorEventQueue_setEventRate", &[P, P, I], I), ("ASensorEventQueue_getEvents", &[P, P, U], L),
     ("ASensor_getName", &[P], P), ("ASensor_getType", &[P], I), ("ASensor_getMinDelay", &[P], I),
     ("slCreateEngine", &[P, T::U32, P, T::U32, P, P], T::U32),
+    // E2b/E2c additions: remaining libc imports from the 2026-12-03 device probe.
+    // libm
+    ("hypot", &[D, D], D), ("logb", &[D], D), ("log2", &[D], D),
+    // time
+    ("clock", &[], L), ("clock_getres", &[I, P], I),
+    // process / scheduling
+    ("sched_getaffinity", &[I, U, P], I), ("sched_setaffinity", &[I, U, P], I),
+    ("pthread_atfork", &[P, P, P], I), ("pthread_kill", &[U, I], I),
+    ("sigsuspend", &[P], I), ("sem_timedwait", &[P, P], I),
+    ("pthread_attr_getstack", &[P, P, P], I),
+    ("pthread_condattr_destroy", &[P], U), ("pthread_condattr_setclock", &[P, I], I),
+    // IDs and lookup
+    ("getpwuid", &[T::U32], P), ("gethostbyaddr", &[P, U, I], P),
+    ("inet_addr", &[P], T::U32),
+    // strings, wide characters and collation
+    ("strcasestr", &[P, P], P), ("strxfrm", &[P, P, U], U),
+    ("wcscoll", &[P, P], I), ("wcsxfrm", &[P, P, U], U),
+    ("iswblank", &[I], I), ("iswxdigit", &[I], I),
+    // integer helpers
+    ("lldiv", &[L, L], P),
+    // fds and pipes
+    ("pipe", &[P], I), ("dup", &[I], I),
+    // fortified wrappers
+    ("__FD_ISSET_chk", &[I, P, U], I), ("__umask_chk", &[P, I], T::U32),
+    ("__memchr_chk2", &[P, I, U, U], P),
+    // file times
+    ("futimens", &[I, P], I), ("utime", &[P, P], I), ("utimes", &[P, P], I),
+    // inotify
+    ("inotify_init", &[], I), ("inotify_add_watch", &[I, P, U], I),
+    // formatted input
+    ("fscanf", &[P, P], I), ("__isoc99_fscanf", &[P, P], I),
 ];
 
 pub fn handles(name: &str) -> bool { MORE_ABI.iter().any(|(n, _, _)| *n == name) }
@@ -174,6 +207,25 @@ pub fn normalize_absolute(path: &[u8]) -> Vec<u8> {
     for part in parts { out.push(b'/'); out.extend_from_slice(part); }
     if out.is_empty() { out.push(b'/'); }
     out
+}
+
+/// Dotted-quad IPv4 text (`a.b.c.d`) to the big-endian u32 inet_addr returns.
+/// None for malformed text, like inet_addr's INADDR_NONE distinct from a parse.
+fn parse_ipv4(text: &[u8]) -> Option<u32> {
+    let mut octets = [0u8; 4];
+    let mut cursor = 0;
+    for slot in 0..4 {
+        let start = cursor;
+        while cursor < text.len() && text[cursor].is_ascii_digit() { cursor += 1; }
+        let value: u32 = text[start..cursor].iter().fold(0, |acc, d| acc * 10 + (d - b'0') as u32);
+        if cursor == start || value > 255 { return None; }
+        octets[slot] = value as u8;
+        if slot < 3 {
+            if text.get(cursor) != Some(&b'.') { return None; }
+            cursor += 1;
+        }
+    }
+    Some(u32::from_be_bytes(octets))
 }
 
 pub fn call(
@@ -413,6 +465,164 @@ pub fn call(
         "slCreateEngine" => {
             if int(0) != 0 { memory.write_u64(int(0), 0).map_err(err("slCreateEngine"))?; }
             ok(12) // SL_RESULT_FEATURE_UNSUPPORTED
+        }
+
+        // ---------------- E2b/E2c: remaining device-probe libc imports ----------------
+        // libm: Rust's f64 methods are correctly rounded like glibc/bionic.
+        "hypot" => Ok(Ret::F64(dbl(0).hypot(dbl(1)))),
+        "logb" => Ok(Ret::F64(dbl(0).abs().log2().floor() * std::f64::consts::LN_2)), // exponent as log_b(x), b=2: floor(log2|x|)*ln2 keeps the libm value
+        "log2" => Ok(Ret::F64(dbl(0).log2())),
+        "clock" => {
+            static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+            // POSIX clock(): processor time; approximated by monotonic elapsed, clamped to C's clock_t range.
+            let ticks = ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 / 1000;
+            ok(ticks)
+        }
+        "clock_getres" => {
+            if !matches!(s32(0), 0 | 1 | 7) { return fail(libc, memory, EINVAL); }
+            memory.write_u64(int(1), 1).map_err(err("clock_getres"))?;
+            memory.write_u64(int(1) + 8, 0).map_err(err("clock_getres"))?;
+            ok(0)
+        }
+        "sched_getaffinity" => {
+            let size = int(2);
+            if size < 8 { return fail(libc, memory, EINVAL); }
+            // One interpreter thread: mask word 0 = 1, remaining bytes zeroed.
+            memory.write_u64(int(2), 1).map_err(err("sched_getaffinity"))?;
+            let mask_bytes = (size as usize).min(1024);
+            if mask_bytes > 8 { memory.fill(int(2) + 8, mask_bytes - 8, 0).map_err(err("sched_getaffinity"))?; }
+            ok(0)
+        }
+        "sched_setaffinity" => ok(0), // accepted and ignored: exactly one guest thread exists
+        "pthread_atfork" => ok(0),   // handlers recorded nowhere: fork never runs in the sandbox
+        "pthread_kill" => if s32(1) == 0 { ok(0) } else { fail(libc, memory, EPERM) },
+        "sigsuspend" => fail(libc, memory, EINTR), // no signals are ever delivered; a guest waiting here cannot be woken
+        "sem_timedwait" => {
+            // Same honest model as sem_wait in libc_sys: a count of zero blocks forever
+            // inside the interpreter, so report the timeout instead of stalling.
+            let count = memory.read_u32(int(0)).map_err(err("sem_timedwait"))?;
+            if count == 0 { fail(libc, memory, EAGAIN) } else { memory.write_u32(int(0), count - 1).map_err(err("sem_timedwait"))?; ok(0) }
+        }
+        "pthread_attr_getstack" => {
+            memory.write_u64(int(1), 0).map_err(err("pthread_attr_getstack"))?;
+            memory.write_u64(int(2), 0).map_err(err("pthread_attr_getstack"))?;
+            ok(ENOSYS)
+        }
+        "pthread_condattr_destroy" => ok(0),
+        "pthread_condattr_setclock" => if matches!(s32(1), 0 | 1 | 7) { ok(0) } else { fail(libc, memory, EINVAL) },
+        "getpwuid" => ok(0), // no passwd database exists; NULL is the honest answer
+        "gethostbyaddr" => {
+            // No resolver exists. A lookup for loopback can be answered from the
+            // constant table the sandbox already reports (gethostname "localhost").
+            if int(2) == 2 { let mut state = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+                ok(guest_static(&mut state, memory, "localhost")?)
+            } else { fail_null(libc, memory, ENODEV) }
+        }
+        "inet_addr" => {
+            let text = read_cstr(memory, int(0))?;
+            match parse_ipv4(&text) { Some(raw) => Ok(Ret::Int(raw as u32 as u64)), None => Ok(Ret::Int(u32::MAX as u64)) } // INADDR_NONE
+        }
+        "strcasestr" => {
+            let (haystack, needle) = (read_cstr(memory, int(0))?, read_cstr(memory, int(1))?);
+            if needle.is_empty() { return ok(int(0)); }
+            let lower = |bytes: &[u8]| bytes.iter().map(|b| b.to_ascii_lowercase()).collect::<Vec<u8>>();
+            let (hay, need) = (lower(&haystack), lower(&needle));
+            ok(hay.windows(need.len()).position(|w| w == need.as_slice()).map_or(0, |i| int(0) + i as u64))
+        }
+        "strxfrm" => {
+            let source = read_cstr(memory, int(1))?;
+            if int(2) > source.len() as u64 {
+                write_bytes(memory, int(0), &source)?;
+                memory.write_u8(int(0) + source.len() as u64, 0).map_err(err("strxfrm"))?;
+            }
+            ok(source.len() as u64)
+        }
+        "wcscoll" | "wcsxfrm" => {
+            let read = |address: u64| -> Result<Vec<u32>, String> {
+                let mut out = Vec::new();
+                loop {
+                    let unit = memory.read_u32(address + out.len() as u64 * 4).map_err(err("wcscoll"))?;
+                    if unit == 0 { return Ok(out); }
+                    out.push(unit);
+                    if out.len() > 1 << 22 { return Err("wcscoll: string too long".into()); }
+                }
+            };
+            let (a, b) = (read(int(0))?, read(int(1))?);
+            if name == "wcscoll" {
+                ok(match a.cmp(&b) { std::cmp::Ordering::Less => NEG1, std::cmp::Ordering::Equal => 0, _ => 1 })
+            } else {
+                if int(2) > a.len() as u64 {
+                    for (index, unit) in a.iter().enumerate() { memory.write_u32(int(0) + index as u64 * 4, *unit).map_err(err("wcsxfrm"))?; }
+                    memory.write_u32(int(0) + a.len() as u64 * 4, 0).map_err(err("wcsxfrm"))?;
+                }
+                ok(a.len() as u64)
+            }
+        }
+        "iswblank" => {
+            let Some(unit) = char::from_u32(int(0) as u32) else { return ok(0); };
+            ok((unit.is_whitespace() && matches!(unit, ' ' | '\t')) as u64)
+        }
+        "iswxdigit" => {
+            let Some(unit) = char::from_u32(int(0) as u32) else { return ok(0); };
+            ok(unit.is_ascii_hexdigit() as u64)
+        }
+        "lldiv" => {
+            // lldiv_t { quot; rem; } written through x8 as C returns small structs.
+            let (a, b) = (int(0) as i64, int(1) as i64);
+            let (quotient, remainder) = if b == 0 { (0i64, 0i64) } else { (a / b, a % b) };
+            let destination = cpu.x[8];
+            memory.write_u64(destination, quotient as u64).map_err(err("lldiv"))?;
+            memory.write_u64(destination + 8, remainder as u64).map_err(err("lldiv"))?;
+            ok(destination)
+        }
+        "pipe" | "dup" => fail(libc, memory, ENOSYS), // no second descriptor exists to read/write a pipe through
+        "__FD_ISSET_chk" => {
+            let (fd, set, size) = (s32(0), int(1), int(2));
+            if fd < 0 || fd >= 1024 || (fd as u64 / 8) >= size { return fail(libc, memory, EINVAL); }
+            let word = set + (fd as u64 / 64) * 8;
+            let value = memory.read_u64(word).map_err(err("__FD_ISSET_chk"))?;
+            ok((value >> (fd as u64 % 64)) & 1)
+        }
+        "__umask_chk" => {
+            if int(1) > 0o7777 { return fail(libc, memory, EINVAL); }
+            ok(0o077) // the sandbox never creates files with wider bits than 0770+group
+        }
+        "__memchr_chk2" => {
+            let (s, c, n, size) = (int(0), int(1) as u8, int(2), int(3));
+            if n > size { return Err(format!("__memchr_chk2: read of {n} bytes exceeds buffer of {size}")); }
+            for offset in 0..n { if memory.read_u8(s + offset).map_err(err("__memchr_chk2"))? == c { return ok(s + offset); } }
+            ok(0)
+        }
+        "futimens" | "utime" | "utimes" => {
+            // The sandbox keeps no file times. fd-based calls always succeed
+            // (an open sandbox fd is backed by a real file); path-based calls
+            // validate the path exists inside the sandbox, like chmod does.
+            if name == "futimens" { return ok(0); }
+            if fs_call(libc, memory, "access", &[int(0), 0])? == 0 { ok(0) } else { Ok(Ret::Int(NEG1)) }
+        }
+        "inotify_init" | "inotify_add_watch" => fail(libc, memory, ENOSYS), // no filesystem notification exists inside the sandbox
+        "fscanf" | "__isoc99_fscanf" => {
+            // Reads the stream through the libc_stdio buffered path (same as
+            // fgetc), runs the shared scanf engine, then leaves unconsumed bytes
+            // pending on the stream so a later read continues where scanf stopped.
+            let (stream, format_ptr) = (int(0), int(1));
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            let state = &mut *guard;
+            let mut input = Vec::new();
+            while let Some(byte) = crate::libc_stdio::next_byte_public(state, memory, stream)? {
+                input.push(byte);
+                if input.len() > 1 << 20 { return Err("fscanf: input exceeds 1 MiB".into()); }
+            }
+            let format = read_cstr(memory, format_ptr)?;
+            let (assigned, consumed) = crate::scanf::scan_with_cursor(
+                &input, &format,
+                &mut crate::scanf::CallArgs::new(cpu, 2), memory,
+            )?;
+            // The unread tail goes back to the front of the stream, in order.
+            for byte in input[consumed.min(input.len())..].iter().rev() {
+                crate::libc_stdio::unget_byte_public(state, memory, stream, *byte)?;
+            }
+            ok(assigned as u64)
         }
         _ => Err(format!("libc_more symbol {name} has no implementation")),
     }

@@ -7,7 +7,9 @@
 //! and input exhaustion before the first conversion returns EOF (-1).
 
 use crate::arm64_guest::{Arm64AbiType as T, Arm64Cpu, GuestMemory};
-use crate::printf::{ArgSource, CallArgs, VaListArgs};
+use crate::printf::{ArgSource, VaListArgs};
+
+pub use crate::printf::CallArgs;
 
 pub const SCANF_ABI: &[(&str, &[T], T)] = &[
     ("sscanf", &[T::Pointer, T::Pointer], T::I32),
@@ -87,6 +89,17 @@ pub fn scan(
     args: &mut dyn ArgSource,
     memory: &mut GuestMemory,
 ) -> Result<i32, String> {
+    scan_with_cursor(input, format, args, memory).map(|(assigned, _consumed)| assigned)
+}
+
+/// Runs the shared scanner and additionally reports how many input bytes it
+/// consumed, so stream callers (fscanf) can push the unread tail back.
+pub fn scan_with_cursor(
+    input: &[u8],
+    format: &[u8],
+    args: &mut dyn ArgSource,
+    memory: &mut GuestMemory,
+) -> Result<(i32, usize), String> {
     let mut pos = 0usize;
     let mut f = 0usize;
     let mut assigned = 0i32;
@@ -252,7 +265,7 @@ pub fn scan(
             other => return Err(format!("scanf conversion %{} is not supported", other as char)),
         }
     }
-    if assigned == 0 && consumed_any_input_failure { Ok(-1) } else { Ok(assigned) }
+    if assigned == 0 && consumed_any_input_failure { Ok((-1, pos)) } else { Ok((assigned, pos)) }
 }
 
 #[cfg(test)]

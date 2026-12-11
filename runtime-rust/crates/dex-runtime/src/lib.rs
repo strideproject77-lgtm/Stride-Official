@@ -73,6 +73,8 @@ pub mod libc_data;
 pub mod libc_stdio;
 pub mod libc_posix;
 pub mod gles_api;
+pub mod egl_api;
+pub mod ndk_media;
 pub mod libc_fs;
 pub mod view;
 pub mod layout;

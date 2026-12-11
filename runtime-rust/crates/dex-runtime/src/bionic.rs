@@ -511,6 +511,39 @@ impl BionicEnvironment {
                 .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
         }
 
+        if crate::libc_more::handles(name) {
+            let result = crate::libc_more::call(name, cpu, &raw_arguments, guest_memory, &self.libc)?;
+            let value = match result {
+                crate::libc_extra::Ret::Int(v) => Arm64AbiValue::Integer(v),
+                crate::libc_extra::Ret::F32(v) => Arm64AbiValue::Float32(v),
+                crate::libc_extra::Ret::F64(v) => Arm64AbiValue::Float64(v),
+            };
+            return write_aapcs64_return(cpu, *return_type, value)
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
+        if crate::egl_api::handles(name) {
+            let result = crate::egl_api::call(name, &raw_arguments, guest_memory, &self.libc)?;
+            let value = match result {
+                crate::libc_extra::Ret::Int(v) => Arm64AbiValue::Integer(v),
+                crate::libc_extra::Ret::F32(v) => Arm64AbiValue::Float32(v),
+                crate::libc_extra::Ret::F64(v) => Arm64AbiValue::Float64(v),
+            };
+            return write_aapcs64_return(cpu, *return_type, value)
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
+        if crate::ndk_media::handles(name) {
+            let result = crate::ndk_media::call(name, &raw_arguments, guest_memory, &self.libc)?;
+            let value = match result {
+                crate::libc_extra::Ret::Int(v) => Arm64AbiValue::Integer(v),
+                crate::libc_extra::Ret::F32(v) => Arm64AbiValue::Float32(v),
+                crate::libc_extra::Ret::F64(v) => Arm64AbiValue::Float64(v),
+            };
+            return write_aapcs64_return(cpu, *return_type, value)
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
         if name == "__cxa_atexit" {
             let integer = |index: usize| -> Result<u64, String> {
                 match raw_arguments.get(index) {
@@ -1561,6 +1594,15 @@ impl BionicEnvironment {
 
         for (name, arguments, returns) in crate::zlib::ZLIB_ABI {
             self.register_guest_memory_abi(name, arguments, *returns).expect("static zlib ABI table fits");
+        }
+        for (name, arguments, returns) in crate::libc_more::MORE_ABI {
+            self.register_guest_memory_abi(name, arguments, *returns).expect("static libc more ABI table fits");
+        }
+        for (name, arguments, returns) in crate::egl_api::EGL_ABI {
+            self.register_guest_memory_abi(name, arguments, *returns).expect("static EGL ABI table fits");
+        }
+        for (name, arguments, returns) in crate::ndk_media::NDK_MEDIA_ABI {
+            self.register_guest_memory_abi(name, arguments, *returns).expect("static NDK media ABI table fits");
         }
 
         self.register_guest_memory_abi("__cxa_atexit",
