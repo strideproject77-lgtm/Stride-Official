@@ -19,12 +19,14 @@
 use crate::arm64_guest::{Arm64AbiType as T, Arm64AbiValue, GuestMemory};
 use crate::libc_extra::Ret;
 use crate::libc_shim::{LibcState, SharedLibcState};
+use std::io::{Read, Seek, Write};
 use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 
 const Z_OK: i32 = 0;
 const Z_STREAM_END: i32 = 1;
 const Z_NEED_DICT: i32 = 2;
+const Z_ERRNO: i32 = -1;
 const Z_STREAM_ERROR: i32 = -2;
 const Z_DATA_ERROR: i32 = -3;
 const Z_MEM_ERROR: i32 = -4;
@@ -57,6 +59,11 @@ pub const ZLIB_ABI: &[(&str, &[T], T)] = &[
     ("deflate", &[P, I], I), ("deflateEnd", &[P], I), ("deflateReset", &[P], I),
     ("inflateInit_", &[P, P, I], I), ("inflateInit2_", &[P, I, P, I], I),
     ("inflate", &[P, I], I), ("inflateEnd", &[P], I), ("inflateReset", &[P], I),
+    ("inflateReset2", &[P, I], I), ("deflateParams", &[P, I, I], I),
+    ("gzopen", &[P, P], P), ("gzclose", &[P], I),
+    ("gzread", &[P, P, U], I), ("gzwrite", &[P, P, U], I),
+    ("gzeof", &[P], I), ("gzrewind", &[P], I),
+    ("gzgets", &[P, P, I], P), ("gzputs", &[P, P], I), ("gzflush", &[P, I], I),
 ];
 
 pub fn handles(name: &str) -> bool { ZLIB_ABI.iter().any(|(n, _, _)| *n == name) }
@@ -67,6 +74,118 @@ pub fn handles(name: &str) -> bool { ZLIB_ABI.iter().any(|(n, _, _)| *n == name)
 #[derive(Debug, Default)]
 pub struct ZlibState {
     streams: HashMap<u64, ZStream>,
+    /// gz* file handles handed to the guest, keyed by the opaque gzFile value.
+    gz_files: HashMap<u64, GzFile>,
+    next_gz_handle: u64,
+}
+
+/// One `gzFile`: a host file plus transparent gzip framing in either direction.
+#[derive(Debug)]
+pub struct GzFile {
+    file: std::fs::File,
+    writing: bool,
+    /// Reading path: inflator state (gzip header detected) and passthrough mode.
+    decoder: Option<Inflater>,
+    raw: bool,
+    read_buffer: Vec<u8>,
+    eof: bool,
+    /// Writing path: gzip header/trailer bookkeeping over stored deflate blocks.
+    wrote_header: bool,
+    crc: u32,
+    total: u32,
+    pending_stored: Vec<u8>,
+}
+
+impl GzFile {
+    fn new_reading(file: std::fs::File) -> Self {
+        Self {
+            file, writing: false, decoder: Some(Inflater::new(Framing::Auto)),
+            raw: false, read_buffer: Vec::new(), eof: false,
+            wrote_header: false, crc: 0, total: 0, pending_stored: Vec::new(),
+        }
+    }
+
+    fn new_writing(file: std::fs::File) -> Self {
+        Self {
+            file, writing: true, decoder: None,
+            raw: false, read_buffer: Vec::new(), eof: false,
+            wrote_header: false, crc: 0, total: 0, pending_stored: Vec::new(),
+        }
+    }
+
+    /// Emits stored deflate blocks for everything buffered; `finish` sets BFINAL.
+    fn flush_stored(&mut self, finish: bool) -> Result<(), String> {
+        if !self.wrote_header {
+            const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03];
+            self.file.write_all(&GZIP_HEADER).map_err(|e| format!("gz write header: {e}"))?;
+            self.wrote_header = true;
+        }
+        while !self.pending_stored.is_empty() || finish {
+            let take = self.pending_stored.len().min(65535);
+            let last = finish && take == self.pending_stored.len();
+            let length = take as u16;
+            self.file.write_all(&[if last { 1 } else { 0 }]).map_err(|e| format!("gz block header: {e}"))?;
+            self.file.write_all(&length.to_le_bytes()).map_err(|e| format!("gz block length: {e}"))?;
+            self.file.write_all(&(!length).to_le_bytes()).map_err(|e| format!("gz block length: {e}"))?;
+            let block: Vec<u8> = self.pending_stored.drain(..take).collect();
+            self.file.write_all(&block).map_err(|e| format!("gz block data: {e}"))?;
+            if last { break; }
+        }
+        Ok(())
+    }
+
+    fn track(&mut self, data: &[u8]) {
+        self.crc = crc32_update(self.crc, data);
+        self.total = self.total.wrapping_add(data.len() as u32);
+    }
+
+    /// Fills `read_buffer` from the file, decoding gzip content transparently.
+    fn fill_read_buffer(&mut self) -> Result<(), String> {
+        const CHUNK: usize = 32 * 1024;
+        if self.eof || self.read_buffer.len() >= 16 * 1024 { return Ok(()); }
+        if self.raw {
+            let mut chunk = vec![0u8; CHUNK];
+            let read = self.file.read(&mut chunk).map_err(|e| format!("gz read: {e}"))?;
+            chunk.truncate(read);
+            self.read_buffer.extend_from_slice(&chunk);
+            if read == 0 { self.eof = true; }
+            return Ok(());
+        }
+        let Some(decoder) = self.decoder.as_mut() else { return Ok(()); };
+        loop {
+            let mut chunk = vec![0u8; CHUNK];
+            let read = self.file.read(&mut chunk).map_err(|e| format!("gz read: {e}"))?;
+            chunk.truncate(read);
+            if read == 0 {
+                if decoder.pending_len() == 0 { self.eof = true; }
+                break;
+            }
+            if !self.raw && self.read_buffer.is_empty() && decoder.pending_len() == 0
+                && decoder.status() == StreamState::Open && chunk.len() >= 2 && !chunk.starts_with(&[0x1f, 0x8b]) {
+                // First bytes decide gzip vs plain passthrough, like zlib's gzread.
+                self.raw = true;
+                self.read_buffer.extend_from_slice(&chunk);
+                self.decoder = None;
+                return Ok(());
+            }
+            let mut input: &[u8] = &chunk;
+            loop {
+                match decoder.step(&mut input) {
+                    Ok(Step::NeedInput) => break,
+                    Ok(Step::OutputFull) | Ok(Step::Done) => break,
+                    Err(_) => { self.eof = true; return Ok(()); }
+                }
+            }
+            decoder.copy_out(&mut self.read_buffer, 64 * 1024);
+            if decoder.status() == StreamState::Finished {
+                decoder.copy_out(&mut self.read_buffer, usize::MAX);
+                self.eof = true;
+                break;
+            }
+            if self.read_buffer.len() >= 16 * 1024 { break; }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -1492,6 +1611,176 @@ pub fn call(name: &str, args: &[Arm64AbiValue], memory: &mut GuestMemory, libc: 
                 Err(code) => return ret(code),
             };
             put_stream(libc, strm, replacement)?;
+            ret(Z_OK)
+        }
+        "inflateReset2" => {
+            let (strm, bits) = (int(0), s32(1));
+            let Some((framing, window_bits)) = inflate_framing(bits) else { return ret(Z_STREAM_ERROR); };
+            let taken = take_stream(libc, strm);
+            match taken {
+                Ok(ZStream::Inflate(_)) => {
+                    write_init(memory, strm, match framing { Framing::Gzip => Some(0), Framing::Raw => None, _ => Some(1) }, None)?;
+                    put_stream(libc, strm, ZStream::Inflate(Box::new(Inflater::new(framing).with_window_bits(window_bits))))?;
+                    ret(Z_OK)
+                }
+                Ok(other) => { put_stream(libc, strm, other)?; ret(Z_STREAM_ERROR) }
+                Err(code) => ret(code),
+            }
+        }
+        "deflateParams" => {
+            // Validated and accepted without changing the already-chosen framing:
+            // the streaming writer never re-configures mid-flight.
+            let (strm, level, strategy) = (int(0), s32(1), s32(2));
+            let params_ok = (-1..=9).contains(&level) && (0..=4).contains(&strategy);
+            let taken = take_stream(libc, strm);
+            match taken {
+                Ok(stream) if params_ok => { put_stream(libc, strm, stream)?; ret(Z_OK) }
+                Ok(other) => { put_stream(libc, strm, other)?; ret(Z_STREAM_ERROR) }
+                Err(code) => ret(code),
+            }
+        }
+        // ---------------- gz* : gzip FILE layer over the sandbox filesystem ----------------
+        "gzopen" => {
+            let (path_pointer, mode_pointer) = (int(0), int(1));
+            let path = crate::libc_fs::guest_string(memory, path_pointer)
+                .map_err(|e| format!("gzopen path: {e}"))?;
+            let mode = crate::libc_fs::guest_string(memory, mode_pointer)
+                .unwrap_or_else(|_| "rb".to_owned());
+            let mut state = lock(libc)?;
+            let Some(host) = crate::libc_fs::to_host(&state.fs, &path) else { return Ok(Ret::Int(0)); };
+            let writing = mode.contains('w');
+            let appending = mode.contains('a');
+            let file = std::fs::OpenOptions::new()
+                .read(!writing && !appending || mode.contains('+'))
+                .write(writing || appending)
+                .create(writing || appending)
+                .truncate(writing)
+                .append(appending)
+                .open(&host)
+                .map_err(|e| format!("gzopen {}: {e}", host.display()))?;
+            state.zlib.next_gz_handle += 1;
+            let handle = 0x5000_0000_0000u64 + state.zlib.next_gz_handle;
+            let gz = if writing || appending {
+                let mut gz = GzFile::new_writing(file);
+                if appending {
+                    // Resuming a gzip stream mid-file is not reconstructible here;
+                    // start a fresh member at the end like zlib's gzopen("ab").
+                    let _ = gz.file.seek(std::io::SeekFrom::End(0));
+                }
+                gz
+            } else {
+                GzFile::new_reading(file)
+            };
+            state.zlib.gz_files.insert(handle, gz);
+            Ok(Ret::Int(handle))
+        }
+        "gzclose" => {
+            let handle = int(0);
+            let mut state = lock(libc)?;
+            let Some(mut gz) = state.zlib.gz_files.remove(&handle) else { return ret(Z_ERRNO) };
+            if gz.writing {
+                gz.flush_stored(true)?;
+                gz.file.write_all(&gz.crc.to_le_bytes()).map_err(|e| format!("gz trailer: {e}"))?;
+                gz.file.write_all(&gz.total.to_le_bytes()).map_err(|e| format!("gz trailer: {e}"))?;
+                gz.file.flush().map_err(|e| format!("gz flush: {e}"))?;
+            }
+            ret(Z_OK)
+        }
+        "gzread" => {
+            let (handle, buffer, wanted) = (int(0), int(1), int(2) as usize);
+            let mut state = lock(libc)?;
+            let Some(gz) = state.zlib.gz_files.get_mut(&handle) else { return ret(Z_ERRNO) };
+            if gz.writing { return ret(Z_ERRNO) };
+            let mut delivered = 0usize;
+            while delivered < wanted {
+                if gz.read_buffer.is_empty() && !gz.eof {
+                    gz.fill_read_buffer()?;
+                }
+                if gz.read_buffer.is_empty() { break; }
+                let take = (wanted - delivered).min(gz.read_buffer.len());
+                let chunk: Vec<u8> = gz.read_buffer.drain(..take).collect();
+                memory.write_bytes(buffer + delivered as u64, &chunk)
+                    .map_err(|e| format!("gzread buffer: {e:?}"))?;
+                delivered += chunk.len();
+            }
+            Ok(Ret::Int(delivered as i64 as u64))
+        }
+        "gzwrite" => {
+            let (handle, buffer, count) = (int(0), int(1), int(2) as usize);
+            let data = memory.read_bytes(buffer, count.min(64 * 1024 * 1024))
+                .map_err(|e| format!("gzwrite buffer: {e:?}"))?;
+            let mut state = lock(libc)?;
+            let Some(gz) = state.zlib.gz_files.get_mut(&handle) else { return ret(Z_ERRNO) };
+            if !gz.writing { return ret(Z_ERRNO) };
+            gz.track(&data);
+            gz.pending_stored.extend_from_slice(&data);
+            if gz.pending_stored.len() >= 32 * 1024 { gz.flush_stored(false)?; }
+            Ok(Ret::Int(count as i64 as u64))
+        }
+        "gzputs" => {
+            let (handle, text_pointer) = (int(0), int(1));
+            let data = crate::libc_fs::guest_string(memory, text_pointer)
+                .map_err(|e| format!("gzputs text: {e}"))?;
+            let mut state = lock(libc)?;
+            let Some(gz) = state.zlib.gz_files.get_mut(&handle) else { return ret(-1) };
+            if !gz.writing { return ret(Z_ERRNO) };
+            gz.track(data.as_bytes());
+            gz.pending_stored.extend_from_slice(data.as_bytes());
+            gz.pending_stored.push(b'\n');
+            if gz.pending_stored.len() >= 32 * 1024 { gz.flush_stored(false)?; }
+            Ok(Ret::Int(data.len() as i64 as u64))
+        }
+        "gzgets" => {
+            // Reads like fgets: stops at a newline, always NUL-terminates.
+            let (handle, buffer, size) = (int(0), int(1), int(2) as usize);
+            if buffer == 0 || size == 0 { return Ok(Ret::Int(0)); }
+            let mut state = lock(libc)?;
+            let Some(gz) = state.zlib.gz_files.get_mut(&handle) else { return Ok(Ret::Int(0)); };
+            if gz.writing { return Ok(Ret::Int(0)); }
+            let mut line: Vec<u8> = Vec::new();
+            while line.len() + 1 < size {
+                if gz.read_buffer.is_empty() && !gz.eof {
+                    gz.fill_read_buffer()?;
+                }
+                let Some(byte) = gz.read_buffer.first().copied() else { break };
+                gz.read_buffer.drain(..1);
+                line.push(byte);
+                if byte == b'\n' { break; }
+            }
+            if line.is_empty() { return Ok(Ret::Int(0)); }
+            line.push(0);
+            memory.write_bytes(buffer, &line).map_err(|e| format!("gzgets buffer: {e:?}"))?;
+            Ok(Ret::Int(buffer))
+        }
+        "gzeof" => {
+            let handle = int(0);
+            let mut state = lock(libc)?;
+            let Some(gz) = state.zlib.gz_files.get_mut(&handle) else { return ret(Z_ERRNO) };
+            if !gz.writing && gz.read_buffer.is_empty() && gz.eof {
+                gz.fill_read_buffer()?;
+            }
+            Ok(Ret::Int(i64::from(gz.read_buffer.is_empty() && gz.eof) as u64))
+        }
+        "gzrewind" => {
+            let handle = int(0);
+            let mut state = lock(libc)?;
+            let Some(gz) = state.zlib.gz_files.get_mut(&handle) else { return ret(Z_ERRNO) };
+            if gz.writing { return ret(Z_ERRNO) };
+            gz.file.seek(std::io::SeekFrom::Start(0)).map_err(|e| format!("gzrewind: {e}"))?;
+            gz.decoder = Some(Inflater::new(Framing::Auto));
+            gz.raw = false;
+            gz.read_buffer.clear();
+            gz.eof = false;
+            ret(Z_OK)
+        }
+        "gzflush" => {
+            let handle = int(0);
+            let mut state = lock(libc)?;
+            let Some(gz) = state.zlib.gz_files.get_mut(&handle) else { return ret(Z_ERRNO) };
+            if gz.writing {
+                gz.flush_stored(false)?;
+                gz.file.flush().map_err(|e| format!("gzflush: {e}"))?;
+            }
             ret(Z_OK)
         }
         _ => Err(format!("zlib symbol {name} has no implementation")),

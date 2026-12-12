@@ -168,9 +168,17 @@ final class APKRuntimeSession: @unchecked Sendable {
         var width:UInt32=0;var height:UInt32=0
         guard stride_runtime_copy_framebuffer(runtime,&width,&height,nil,0)==3,width>0,height>0 else{return nil}
         let count=Int(width)*Int(height);guard count>0,count<=16_777_216 else{return nil}
-        let pixels=UnsafeMutablePointer<UInt32>.allocate(capacity:count);defer{pixels.deallocate()}
-        guard stride_runtime_copy_framebuffer(runtime,&width,&height,pixels,count)==0 else{return nil}
-        return(Data(bytes:pixels,count:count*MemoryLayout<UInt32>.size),Int(width),Int(height))
+        let pixels=UnsafeMutablePointer<UInt32>.allocate(capacity:count)
+        guard stride_runtime_copy_framebuffer(runtime,&width,&height,pixels,count)==0 else{
+            pixels.deallocate()
+            return nil
+        }
+        // bytesNoCopy hands the buffer to Data directly: one copy per presented
+        // guest frame instead of two (surface -> buffer -> Data). The custom
+        // deallocator releases with the same allocator that created the buffer.
+        return(Data(bytesNoCopy:pixels,count:count*MemoryLayout<UInt32>.size,deallocator:.custom{pointer,_ in
+            pointer.deallocate()
+        }),Int(width),Int(height))
     }
     func recordFrame(durationMilliseconds: Float) -> Float {
         lock.lock()
@@ -221,8 +229,10 @@ final class GuestFrameScheduler {
     }
 
     @objc private func tick(_ link: CADisplayLink) {
+        // A ProMotion display can report 120 Hz ticks; never run the guest pump
+        // faster than the 60 Hz target the runtime budgets for (16.7 ms).
         if let previousTimestamp,
-           link.timestamp - previousTimestamp < minimumFrameInterval {
+           link.timestamp - previousTimestamp < 1.0 / 60.0 - 0.0005 {
             return
         }
         let duration: CFTimeInterval
@@ -235,8 +245,9 @@ final class GuestFrameScheduler {
         let callbackStarted = CACurrentMediaTime()
         onFrame(Float(duration * 1_000))
         let callbackCost = CACurrentMediaTime() - callbackStarted
-        // Aim for the device's 60 Hz display cadence. If synchronous host-side
-        // scheduling work exceeds one 60 Hz budget, temporarily back off to 30 Hz.
+        // Aim for the device's 60 Hz display cadence. Only the synchronous slice of
+        // onFrame counts: the guest pump itself runs on the serial worker queue,
+        // so an in-flight pump must never force a 30 Hz backoff.
         minimumFrameInterval = callbackCost > (1.0 / 60.0) ? (1.0 / 30.0) : (1.0 / 60.0)
     }
 }

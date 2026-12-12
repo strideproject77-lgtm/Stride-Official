@@ -909,6 +909,7 @@ impl JniNativeRegistry {
         let mut reg = Self::default();
         reg.register_builtins();
         crate::framework_core::register_framework_core(&mut reg);
+        crate::database_sqlite::register_database_bridges(&mut reg);
         reg
     }
 

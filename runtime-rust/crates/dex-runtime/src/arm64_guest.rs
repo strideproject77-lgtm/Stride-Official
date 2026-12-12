@@ -1446,10 +1446,23 @@ where
             continue;
         }
 
-        if arm64_ext::execute_extended(instruction, current_pc, cpu, memory)? {
-            continue;
+        // Bare memory faults carry no context; remember the faulting PC and the
+        // first argument registers so device logs can pinpoint them.
+        let handled = match arm64_ext::execute_extended(instruction, current_pc, cpu, memory) {
+            Ok(handled) => handled,
+            Err(Arm64Error::MemoryOutOfBounds) => {
+                memory.record_fault(format!(
+                    "guest memory access fault at PC {current_pc:#x} (x0={:#x} x1={:#x} x2={:#x})",
+                    cpu.x[0], cpu.x[1], cpu.x[2]
+                ));
+                return Err(Arm64Error::MemoryOutOfBounds);
+            }
+            Err(other) => return Err(other),
+        };
+        if !handled {
+            return Err(Arm64Error::UnsupportedInstruction(instruction));
         }
-        return Err(Arm64Error::UnsupportedInstruction(instruction));
+        continue;
     }
 
     Ok(Arm64RunReport {

@@ -122,6 +122,8 @@ pub fn build(base: u64) -> DataRegion {
     // AMediaFormat key constants are exported data objects (`const char*` in
     // the NDK); each resolves to the address of its key string.
     for (symbol, key) in [
+        ("AMEDIAFORMAT_KEY_BIT_RATE", "bit-rate"),
+        ("AMEDIAFORMAT_KEY_I_FRAME_INTERVAL", "i-frame-interval"),
         ("AMEDIAFORMAT_KEY_CHANNEL_COUNT", "channel-count"),
         ("AMEDIAFORMAT_KEY_COLOR_FORMAT", "color-format"),
         ("AMEDIAFORMAT_KEY_DURATION", "duration-us"),

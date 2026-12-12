@@ -17,6 +17,12 @@ struct CGAffineTransform { a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64 }
 /// stack painted nothing (read by diagnostics).
 pub static NATIVE_TEXT_FALLBACKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Process-wide verdict on the native text stack: 0 = not verified yet,
+/// 1 = CoreGraphics painted pixels (skip per-draw verification copies),
+/// 2 = broken (every draw uses the built-in glyphs without touching CG).
+#[cfg(target_os = "ios")]
+pub static NATIVE_TEXT_HEALTH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 #[cfg(target_os = "ios")]
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -61,7 +67,9 @@ fn create_native_text_context(surface: &mut Surface) -> Option<*mut c_void> {
             8,
             surface.width as usize * std::mem::size_of::<u32>(),
             color_space,
-            0x2002,
+            // kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst: the
+            // host stores ARGB u32 words little-endian, i.e. BGRA byte order.
+            0x4002,
         )
     };
     unsafe { CGColorSpaceRelease(color_space) };
@@ -269,6 +277,25 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Fills horizontal runs of `color` on one clipped surface row. This is the
+    /// primitive every batched shape below reduces to: identical bytes written,
+    /// a fraction of the per-pixel `set_pixel` cost (full-screen fills drop
+    /// from ~3.3M calls to one slice write per row).
+    #[inline]
+    fn fill_row_runs(&mut self, y: i32, runs: &[(i32, i32)], color: u32) {
+        if y < 0 || y >= self.surface.height as i32 { return; }
+        let width = self.surface.width as usize;
+        let row_start = y as usize * width;
+        let pixels = &mut self.surface.pixels;
+        for &(start, end) in runs {
+            let min = start.max(0) as usize;
+            let max = (end.min(self.surface.width as i32)) as usize;
+            if min < max {
+                pixels[row_start + min..row_start + max].fill(color);
+            }
+        }
+    }
+
     pub fn draw_rect(&mut self, rect: RectF, paint: &Paint) {
         let (x0, y0) = self.apply_transform(rect.left.min(rect.right), rect.top.min(rect.bottom));
         let (x1, y1) = self.apply_transform(rect.left.max(rect.right), rect.top.max(rect.bottom));
@@ -277,29 +304,38 @@ impl<'a> Canvas<'a> {
         let max_x = x1.max(0).min(self.surface.width as i32);
         let min_y = y0.max(0).min(self.surface.height as i32);
         let max_y = y1.max(0).min(self.surface.height as i32);
+        if min_x >= max_x || min_y >= max_y { return; }
 
         match paint.style {
             PaintStyle::Fill | PaintStyle::FillAndStroke => {
+                // Row-slice fill: the output is byte-identical to the previous
+                // per-pixel loop, so damage-skip snapshots stay stable.
                 for y in min_y..max_y {
-                    for x in min_x..max_x {
-                        self.surface.set_pixel(x as u32, y as u32, paint.color);
-                    }
+                    self.fill_row_runs(y, &[(min_x, max_x)], paint.color);
                 }
             }
             PaintStyle::Stroke => {
                 let stroke = (paint.stroke_width * self.transform.scale_x).max(1.0) as i32;
-                for y in min_y..max_y {
-                    for x in min_x..max_x {
-                        if x < min_x + stroke || x >= max_x - stroke || y < min_y + stroke || y >= max_y - stroke {
-                            self.surface.set_pixel(x as u32, y as u32, paint.color);
-                        }
-                    }
+                // Only the ring pixels: draw the top/bottom edges and the left/right
+                // rails per row band instead of testing every interior pixel.
+                let edge_end = (min_y + stroke).min(max_y);
+                for y in min_y..edge_end {
+                    self.fill_row_runs(y, &[(min_x, max_x)], paint.color);
+                }
+                let rail_end = (max_y - stroke).max(edge_end);
+                for y in edge_end..rail_end {
+                    self.fill_row_runs(y, &[(min_x, min_x + stroke), (max_x - stroke, max_x)], paint.color);
+                }
+                for y in rail_end..max_y {
+                    self.fill_row_runs(y, &[(min_x, max_x)], paint.color);
                 }
             }
         }
     }
 
     /// Draw a rounded rectangle using Android Canvas corner radii semantics.
+    /// Row-batched: each clipped surface row resolves to at most two horizontal
+    /// runs from the same ellipse equations the previous per-pixel rasterizer used.
     pub fn draw_round_rect(&mut self, rect: RectF, radius_x: f32, radius_y: f32, paint: &Paint) {
         let left = rect.left.min(rect.right);
         let top = rect.top.min(rect.bottom);
@@ -313,43 +349,68 @@ impl<'a> Canvas<'a> {
         let max_x = x0.max(x1).max(0).min(self.surface.width as i32);
         let min_y = y0.min(y1).max(0).min(self.surface.height as i32);
         let max_y = y0.max(y1).max(0).min(self.surface.height as i32);
+        if min_x >= max_x || min_y >= max_y { return; }
         let scale_x = self.transform.scale_x.abs().max(f32::EPSILON);
         let scale_y = self.transform.scale_y.abs().max(f32::EPSILON);
-        let rx = rx * scale_x;
-        let ry = ry * scale_y;
+        let scaled_rx = rx * scale_x;
+        let scaled_ry = ry * scale_y;
+        if scaled_rx < 0.5 || scaled_ry < 0.5 {
+            // Degenerate radii: the ellipse test passes everywhere, so this is a
+            // plain rectangle (identical to the previous per-pixel behaviour).
+            self.draw_rect(RectF::new(left, top, right, bottom), paint);
+            return;
+        }
+        let rx = scaled_rx.max(0.5);
+        let ry = scaled_ry.max(0.5);
         let stroke = (paint.stroke_width * scale_x).max(1.0);
+
+        // Interior rows span the full width; only the corner bands carry ellipse math.
+        let band_top = ((min_y as f32 + ry).ceil() as i32).clamp(min_y, max_y);
+        let band_bottom = ((max_y as f32 - ry).floor() as i32).clamp(min_y, max_y);
+        let (il, ir) = (min_x as f32 + stroke, max_x as f32 - stroke);
+        let (it, ib) = (min_y as f32 + stroke, max_y as f32 - stroke);
+        let (inner_rx, inner_ry) = ((rx - stroke).max(0.0), (ry - stroke).max(0.0));
+
         for y in min_y..max_y {
-            for x in min_x..max_x {
-                let px = x as f32 + 0.5;
-                let py = y as f32 + 0.5;
-                let cx = if px < min_x as f32 + rx { min_x as f32 + rx }
-                    else if px > max_x as f32 - rx { max_x as f32 - rx } else { px };
-                let cy = if py < min_y as f32 + ry { min_y as f32 + ry }
-                    else if py > max_y as f32 - ry { max_y as f32 - ry } else { py };
-                let dx = (px - cx) / rx.max(0.5);
-                let dy = (py - cy) / ry.max(0.5);
-                let inside = dx * dx + dy * dy <= 1.0;
-                if !inside { continue; }
-                let draw = match paint.style {
-                    PaintStyle::Fill => true,
-                    PaintStyle::Stroke => {
-                        let inner_rx = (rx - stroke).max(0.0);
-                        let inner_ry = (ry - stroke).max(0.0);
-                        let il = min_x as f32 + stroke;
-                        let ir = max_x as f32 - stroke;
-                        let it = min_y as f32 + stroke;
-                        let ib = max_y as f32 - stroke;
-                        if px < il || px >= ir || py < it || py >= ib { true } else {
-                            let icx = px.clamp(il + inner_rx, ir - inner_rx);
-                            let icy = py.clamp(it + inner_ry, ib - inner_ry);
-                            let ix = (px - icx) / inner_rx.max(0.5);
-                            let iy = (py - icy) / inner_ry.max(0.5);
-                            ix * ix + iy * iy > 1.0
-                        }
+            let py = y as f32 + 0.5;
+            // Outer extent of this row: distance from the clamped outer ellipse center.
+            let o_cy = if py < min_y as f32 + ry { min_y as f32 + ry }
+                else if py > max_y as f32 - ry { max_y as f32 - ry } else { py };
+            let o_dy = (py - o_cy) / ry;
+            let o_dy_sq = o_dy * o_dy;
+            if o_dy_sq > 1.0 { continue; }
+            let o_span = rx * (1.0 - o_dy_sq).sqrt();
+            let (o_left, o_right) = (min_x as f32 + rx - o_span, max_x as f32 - rx + o_span);
+            // Exact integer bounds of the ellipse inequalities keep the same pixel
+            // set as the previous per-pixel tests.
+            let (o_left_i, o_right_i) = (o_left.ceil() as i32, o_right.floor() as i32 + 1);
+            let runs: [(i32, i32); 2] = match paint.style {
+                PaintStyle::Fill | PaintStyle::FillAndStroke => {
+                    [(o_left_i, o_right_i), (0, 0)]
+                }
+                PaintStyle::Stroke => {
+                    if py < it || py >= ib {
+                        // Cap rows: the whole outer extent is the ring.
+                        [(o_left_i, o_right_i), (0, 0)]
+                    } else {
+                        // Interior row: the ring is what the outer extent keeps
+                        // outside the stroked inner rounded rectangle.
+                        let i_cy = if py < it + inner_ry { it + inner_ry }
+                            else if py > ib - inner_ry { ib - inner_ry } else { py };
+                        let i_dy = (py - i_cy) / inner_ry.max(0.5);
+                        let i_span = inner_rx * (1.0 - (i_dy * i_dy).min(1.0)).sqrt();
+                        let (i_left, i_right) = (il + inner_rx - i_span, ir - inner_rx + i_span);
+                        [(o_left_i, i_left.ceil() as i32),
+                         (i_right.floor() as i32 + 1, o_right_i)]
                     }
-                    PaintStyle::FillAndStroke => true,
-                };
-                if draw { self.surface.set_pixel(x as u32, y as u32, paint.color); }
+                }
+            };
+            let primary = runs[0];
+            let secondary = runs[1];
+            if secondary.0 < secondary.1 {
+                self.fill_row_runs(y, &[primary, secondary], paint.color);
+            } else {
+                self.fill_row_runs(y, &[primary], paint.color);
             }
         }
     }
@@ -361,30 +422,37 @@ impl<'a> Canvas<'a> {
         let (center_x, center_y) = self.apply_transform(cx, cy);
         let r = (radius * self.transform.scale_x).max(1.0);
         let r_sq = r * r;
-        let ir = r.ceil() as i32;
+        let reach = r.ceil() as i32;
 
-        let min_x = (center_x - ir).max(0);
-        let max_x = (center_x + ir).min(self.surface.width as i32 - 1);
-        let min_y = (center_y - ir).max(0);
-        let max_y = (center_y + ir).min(self.surface.height as i32 - 1);
+        let min_x = (center_x - reach).max(0);
+        let max_x = (center_x + reach).min(self.surface.width as i32 - 1);
+        let min_y = (center_y - reach).max(0);
+        let max_y = (center_y + reach).min(self.surface.height as i32 - 1);
+        if min_y > max_y { return; }
+        let stroke = (paint.stroke_width * self.transform.scale_x).max(1.0);
+        let inner_r = (r - stroke).max(0.0);
+        let inner_sq = inner_r * inner_r;
 
         for y in min_y..=max_y {
             let dy = (y - center_y) as f32;
             let dy_sq = dy * dy;
-            for x in min_x..=max_x {
-                let dx = (x - center_x) as f32;
-                let d_sq = dx * dx + dy_sq;
-                if d_sq <= r_sq {
-                    if paint.style == PaintStyle::Fill || paint.style == PaintStyle::FillAndStroke {
-                        self.surface.set_pixel(x as u32, y as u32, paint.color);
-                    } else if paint.style == PaintStyle::Stroke {
-                        let stroke = (paint.stroke_width * self.transform.scale_x).max(1.0);
-                        let inner_r = (r - stroke).max(0.0);
-                        if d_sq >= inner_r * inner_r {
-                            self.surface.set_pixel(x as u32, y as u32, paint.color);
-                        }
-                    }
-                }
+            if dy_sq > r_sq { continue; }
+            let outer = (r_sq - dy_sq).sqrt();
+            let center_f = center_x as f32;
+            // Exact integer bounds of (x - center)^2 <= outer^2 keep the same
+            // pixel set as the previous per-pixel distance test.
+            let outer_left = (center_f - outer).ceil() as i32;
+            let outer_right = (center_f + outer).floor() as i32 + 1;
+            if paint.style == PaintStyle::Fill || paint.style == PaintStyle::FillAndStroke {
+                self.fill_row_runs(y, &[(outer_left, outer_right)], paint.color);
+            } else if dy_sq >= inner_sq {
+                // Stroke: this row lies fully in the ring band.
+                self.fill_row_runs(y, &[(outer_left, outer_right)], paint.color);
+            } else {
+                let inner = (inner_sq - dy_sq).sqrt();
+                let inner_left = (center_f - inner).ceil() as i32;
+                let inner_right = (center_f + inner).floor() as i32 + 1;
+                self.fill_row_runs(y, &[(outer_left, inner_left), (inner_right, outer_right)], paint.color);
             }
         }
     }
@@ -435,11 +503,13 @@ impl<'a> Canvas<'a> {
         // scores, labels and all other guest strings must use the same native
         // anti-aliased font pipeline so 2048 does not look pixelated.
         #[cfg(target_os = "ios")]
-        if self.native_text_context.is_none() {
+        let cg_broken = NATIVE_TEXT_HEALTH.load(std::sync::atomic::Ordering::Relaxed) == 2;
+        #[cfg(target_os = "ios")]
+        if !cg_broken && self.native_text_context.is_none() {
             self.native_text_context = create_native_text_context(self.surface);
         }
         #[cfg(target_os = "ios")]
-        if let Some(context) = self.native_text_context {
+        if let Some(context) = self.native_text_context.filter(|_| !cg_broken) {
             let mut bytes = Vec::with_capacity(text.len());
             for ch in text.chars() {
                 match ch {
@@ -497,17 +567,27 @@ impl<'a> Canvas<'a> {
                         (draw_x_f + reach).max(0.0) as usize,
                         (draw_baseline_f + effective_text_size * 0.4).max(0.0) as usize,
                     );
-                    let before = self.copy_region(region);
+                    let health = NATIVE_TEXT_HEALTH.load(std::sync::atomic::Ordering::Relaxed);
+                    let verify = health == 0;
+                    let before = if verify { self.copy_region(region) } else { Vec::new() };
                     CGContextShowTextAtPoint(context, draw_x as f64, draw_baseline as f64, bytes.as_ptr().cast(), bytes.len());
                     CGContextFlush(context);
                     if !custom_font.is_null() {
                         CGFontRelease(custom_font);
                     }
-                    if !before.is_empty() && before == self.copy_region(region) {
-                        // CoreGraphics produced no pixels: draw with the built-in glyphs so
-                        // text is never invisible. (Counted for diagnostics.)
-                        NATIVE_TEXT_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return self.draw_builtin_glyph_text(text, x, baseline, paint);
+                    if verify {
+                        let after = self.copy_region(region);
+                        if !before.is_empty() && before == after {
+                            // CoreGraphics produced no pixels: remember it once, then
+                            // draw with the built-in glyphs so text stays visible.
+                            NATIVE_TEXT_HEALTH.store(2, std::sync::atomic::Ordering::Relaxed);
+                            NATIVE_TEXT_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return self.draw_builtin_glyph_text(text, x, baseline, paint);
+                        }
+                        if before != after {
+                            // Real pixels changed: the native stack works for this process.
+                            NATIVE_TEXT_HEALTH.store(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                 }
             }

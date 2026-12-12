@@ -36,11 +36,18 @@ const AMEDIA_ERROR_UNSUPPORTED: i64 = 1008;
 #[derive(Debug, Default)]
 pub struct MediaState {
     pub format_int32: HashMap<(u64, Vec<u8>), i32>,
+    pub format_float: HashMap<(u64, Vec<u8>), f32>,
+    pub format_strings: HashMap<(u64, Vec<u8>), Vec<u8>>,
+    pub next_format_handle: u64,
 }
 
 pub const NDK_MEDIA_ABI: &[(&str, &[T], T)] = &[
     // AMediaFormat: the one part with a real model.
     ("AMediaFormat_delete", &[P], L),
+    ("AMediaFormat_new", &[], P),
+    ("AMediaFormat_setFloat", &[P, P, F], T::U64),
+    ("AMediaFormat_setString", &[P, P, P], T::U64),
+    ("AMediaFormat_toString", &[P], P),
     ("AMediaFormat_getFloat", &[P, P, P], I),
     ("AMediaFormat_getInt32", &[P, P, P], I),
     ("AMediaFormat_getInt64", &[P, P, P], I),
@@ -49,6 +56,7 @@ pub const NDK_MEDIA_ABI: &[(&str, &[T], T)] = &[
     // AMediaCodec: no codec backend exists.
     ("AMediaCodec_configure", &[P, P, P, P, I], L),
     ("AMediaCodec_createDecoderByType", &[P], P),
+    ("AMediaCodec_createEncoderByType", &[P], P),
     ("AMediaCodec_delete", &[P], L),
     ("AMediaCodec_dequeueInputBuffer", &[P, I], L),
     ("AMediaCodec_dequeueOutputBuffer", &[P, I], L),
@@ -61,6 +69,13 @@ pub const NDK_MEDIA_ABI: &[(&str, &[T], T)] = &[
     ("AMediaCodec_start", &[P], L),
     ("AMediaCodec_stop", &[P], L),
     // AMediaExtractor: no container parser exists.
+    ("AMediaMuxer_new", &[P, I, I], P),
+    ("AMediaMuxer_delete", &[P], L),
+    ("AMediaMuxer_start", &[P], L),
+    ("AMediaMuxer_stop", &[P], L),
+    ("AMediaMuxer_setOrientationHint", &[P, I], L),
+    ("AMediaMuxer_addTrack", &[P, P], I),
+    ("AMediaMuxer_writeSampleData", &[P, I, P, P], L),
     ("AMediaExtractor_advance", &[P], L),
     ("AMediaExtractor_delete", &[P], L),
     ("AMediaExtractor_getSampleTime", &[P], L),
@@ -82,6 +97,11 @@ pub const NDK_MEDIA_ABI: &[(&str, &[T], T)] = &[
     ("ASensorManager_getDefaultSensor", &[P, I], P),
     ("ASensor_getResolution", &[P], F),
     ("ASensor_getVendor", &[P], P),
+    // libjnigraphics surface: no Java heap bitmap backend exists, so every call
+    // reports ANDROID_BITMAP_RESULT_BAD_PARAMETER instead of guessing buffers.
+    ("AndroidBitmap_getInfo", &[P, P, P], I),
+    ("AndroidBitmap_lockPixels", &[P, P, P], I),
+    ("AndroidBitmap_unlockPixels", &[P, P], I),
 ];
 
 pub fn handles(name: &str) -> bool {
@@ -124,17 +144,61 @@ pub fn call(
             ok(found.is_some() as u64) // bool: the NDK getters report presence
         }
         "AMediaFormat_getFloat" => {
-            // No set-float entry point is resolved by the linker surface, so no
-            // float is ever stored: report "not found" with 0.0 written out.
+            let format = int(0);
+            let key = read_cstr(memory, int(1))?;
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            let found = guard.media.format_float.get(&(format, key)).copied();
             let out = int(2);
-            if out != 0 { memory.write_u32(out, 0.0f32.to_bits()).map_err(err("AMediaFormat_getFloat"))?; }
-            ok(0)
+            if out != 0 {
+                memory.write_u32(out, found.unwrap_or(0.0).to_bits()).map_err(err("AMediaFormat_getFloat"))?;
+            }
+            ok(found.is_some() as u64)
         }
         "AMediaFormat_getString" => {
-            // No string values are ever stored; the NDK reports NULL.
+            let format = int(0);
+            let key = read_cstr(memory, int(1))?;
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            let stored = guard.media.format_strings.get(&(format, key)).cloned();
             let out = int(2);
-            if out != 0 { memory.write_u64(out, 0).map_err(err("AMediaFormat_getString"))?; }
+            match stored {
+                Some(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    let pointer = crate::libc_shim::guest_static(&mut guard, memory, &text)?;
+                    drop(guard);
+                    if out != 0 { memory.write_u64(out, pointer).map_err(err("AMediaFormat_getString"))?; }
+                    ok(1)
+                }
+                None => {
+                    drop(guard);
+                    if out != 0 { memory.write_u64(out, 0).map_err(err("AMediaFormat_getString"))?; }
+                    ok(0)
+                }
+            }
+        }
+        "AMediaFormat_new" => {
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            guard.media.next_format_handle += 1;
+            ok(guard.media.next_format_handle)
+        }
+        "AMediaFormat_setFloat" => {
+            let format = int(0);
+            let key = read_cstr(memory, int(1))?;
+            let value = match args.get(2) { Some(Arm64AbiValue::Float32(v)) => *v, _ => 0.0 };
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            guard.media.format_float.insert((format, key), value);
             ok(0)
+        }
+        "AMediaFormat_setString" => {
+            let format = int(0);
+            let key = read_cstr(memory, int(1))?;
+            let value = read_cstr(memory, int(2))?;
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            guard.media.format_strings.insert((format, key), value);
+            ok(0)
+        }
+        "AMediaFormat_toString" => {
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            Ok(Ret::Int(crate::libc_shim::guest_static(&mut guard, memory, "AMediaFormat")?))
         }
         "AMediaFormat_delete" => {
             let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
@@ -144,6 +208,7 @@ pub fn call(
 
         // ---- AMediaCodec: every stateful call fails closed ----
         "AMediaCodec_createDecoderByType" => ok(0), // NULL codec, like ANativeWindow_fromSurface
+        "AMediaCodec_createEncoderByType" => ok(0), // NULL codec: no encoder backend exists
         "AMediaCodec_delete" | "AMediaCodec_start" | "AMediaCodec_stop" | "AMediaCodec_flush"
         | "AMediaCodec_configure" | "AMediaCodec_queueInputBuffer" | "AMediaCodec_releaseOutputBuffer"
         | "AMediaCodec_getOutputFormat" | "AMediaCodec_getInputBuffer" | "AMediaCodec_getOutputBuffer"
@@ -155,6 +220,23 @@ pub fn call(
         | "AMediaExtractor_getTrackCount" | "AMediaExtractor_getTrackFormat"
         | "AMediaExtractor_readSampleData" | "AMediaExtractor_seekTo" | "AMediaExtractor_selectTrack"
         | "AMediaExtractor_setDataSource" | "AMediaExtractor_setDataSourceFd" => unsupported(),
+
+        // ---- AMediaMuxer: no container writer backend exists ----
+        "AMediaMuxer_new" => ok(0), // NULL muxer, like the codec and extractor singletons
+        "AMediaMuxer_delete" | "AMediaMuxer_start" | "AMediaMuxer_stop"
+        | "AMediaMuxer_setOrientationHint" | "AMediaMuxer_writeSampleData" => unsupported(),
+        "AMediaMuxer_addTrack" => Err("AMediaMuxer_addTrack without a muxer backend".to_owned()),
+
+        // ---- libjnigraphics: no Java heap bitmap backend ----
+        "AndroidBitmap_getInfo" | "AndroidBitmap_lockPixels" => {
+            // ANDROID_BITMAP_RESULT_BAD_PARAMETER: the guest has no Java Bitmap objects.
+            if name == "AndroidBitmap_lockPixels" {
+                let out = int(2);
+                if out != 0 { memory.write_u64(out, 0).map_err(err("AndroidBitmap_lockPixels"))?; }
+            }
+            ok((-2i64) as u64)
+        }
+        "AndroidBitmap_unlockPixels" => ok((-2i64) as u64),
 
         // ---- Window / looper / sensor ----
         "ANativeWindow_acquire" | "ALooper_release" => ok(0), // refcount pairs of the singleton model

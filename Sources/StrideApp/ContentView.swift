@@ -1381,12 +1381,12 @@ private struct APKDetailSheet: View {
                     if let res = executionResult {
                         VStack(alignment: .leading, spacing: 7) {
                             HStack {
-                                Image(systemName: res.statusCode == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                    .foregroundStyle(res.statusCode == 0 ? accent : .red)
-                                Text(res.statusCode == 0 ? "Runtime report" : "Startup blocked")
+                                Image(systemName: (res.statusCode == 0 || res.statusCode == 5) ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                    .foregroundStyle((res.statusCode == 0 || res.statusCode == 5) ? accent : .red)
+                                Text((res.statusCode == 0 || res.statusCode == 5) ? "Runtime report" : "Startup blocked")
                                     .font(.system(size: 13, weight: .bold))
                             }
-                            Text("Launch result: \(res.statusCode == 0 ? "Lifecycle reached" : "Lifecycle incomplete") · State: \(res.lifecycleState)")
+                            Text("Launch result: \((res.statusCode == 0 || res.statusCode == 5) ? "Lifecycle reached" : "Lifecycle incomplete") · State: \(res.lifecycleState)")
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(muted)
                             Text("Classes: \(res.totalClassesLoaded) · Instructions: \(res.instructionsExecuted) · Missing APIs: \(res.missingApisCount)")
@@ -1395,7 +1395,7 @@ private struct APKDetailSheet: View {
                             if res.instructionsExecuted == 0 {
                                 Text("No guest bytecode executed. Open Session Logs to inspect the first unresolved framework call.")
                                     .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(res.statusCode == 0 ? muted : .red.opacity(0.9))
+                                    .foregroundStyle((res.statusCode == 0 || res.statusCode == 5) ? muted : .red.opacity(0.9))
                             }
                             if let blocker = sessionLogLines.first(where: { $0.contains("[MISSING_API]") }) {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -1434,7 +1434,7 @@ private struct APKDetailSheet: View {
                         }
                         .padding(14)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background((res.statusCode == 0 ? accent : Color.red).opacity(0.09), in: RoundedRectangle(cornerRadius: 14))
+                        .background(((res.statusCode == 0 || res.statusCode == 5) ? accent : Color.red).opacity(0.09), in: RoundedRectangle(cornerRadius: 14))
                     } else if let err = executionError {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {

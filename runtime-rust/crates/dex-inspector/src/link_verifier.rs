@@ -179,9 +179,17 @@ fn verify_invoke(
             });
         }
         if matches!(opcode, 0x6e | 0x74) && interface {
-            return Err(LinkVerifyError::InvalidInvokeKind {
-                pc, target, reason: "invoke-virtual targets an interface".into(),
-            });
+            // javac/d8 emit invoke-virtual for interface default methods (Java 8+).
+            // Only reject when the linked declaration is abstract, i.e. no default
+            // body exists; real Android accepts the default-method call form.
+            let abstract_declaration = method_target(
+                inventory, &reference.class_descriptor, &reference.name, &reference.prototype,
+            ).map(|method| method.access_flags & 0x0400 != 0).unwrap_or(false);
+            if abstract_declaration {
+                return Err(LinkVerifyError::InvalidInvokeKind {
+                    pc, target, reason: "invoke-virtual targets an abstract interface method".into(),
+                });
+            }
         }
     }
     Ok(())

@@ -1078,7 +1078,10 @@ impl NativeGuestImage {
             Ok(pair) => pair,
             Err(error) => {
                 self.stage = NativeLibraryStage::Failed;
-                self.failure_reason = Some(format!("JNI_OnLoad execution failed: {:?}", error));
+                let fault = self.memory.take_fault()
+                    .map(|context| format!(" | {context}"))
+                    .unwrap_or_default();
+                self.failure_reason = Some(format!("JNI_OnLoad execution failed: {:?}{}", error, fault));
                 return Err(error);
             }
         };
@@ -1242,7 +1245,10 @@ impl NativeGuestImage {
                 Ok(report) => reports.push(report),
                 Err(error) => {
                     self.stage = NativeLibraryStage::Failed;
-                    self.failure_reason = Some(format!("Initializer at {:#x} failed: {:?}", target, error));
+                    let fault = self.memory.take_fault()
+                        .map(|context| format!(" | {context}"))
+                        .unwrap_or_default();
+                    self.failure_reason = Some(format!("Initializer at {:#x} failed: {:?}{}", target, error, fault));
                     return Err(error);
                 }
             }

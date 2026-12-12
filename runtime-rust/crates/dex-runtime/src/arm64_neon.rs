@@ -280,6 +280,78 @@ fn three_same(instruction: u32, cpu: &mut Arm64Cpu) -> R<bool> {
         return Ok(true);
     }
 
+    // Shift-by-register family, distinguished by bit10: the per-lane amount is the
+    // signed low byte of each Vm element. Positive shifts left, negative right.
+    //   0b01000:1 -> SSHL (U=0) / USHL (U=1)
+    //   0b01001:1 -> SQSHL / UQSHL   (saturating left shifts)
+    //   0b01010:1 -> SRSHL / URSHL   (rounding right shifts)
+    //   0b01011:1 -> SQRSHL / UQRSHL (rounding + saturating)
+    if (0b01000..=0b01011).contains(&opcode) && bits(instruction, 10, 10) == 1 {
+        let group = opcode - 0b01000;
+        let esize = 8u32 << (size & 3);
+        if size == 3 && !q {
+            return Ok(false);
+        }
+        let lanes = width / esize;
+        let mask = ones(esize) as u64;
+        let mut result = 0u128;
+        for i in 0..lanes {
+            let x = lane(rn, esize, i);
+            let y = lane(rm, esize, i);
+            let amount = y as u8 as i8 as i32;
+            let signed = u == 0;
+            let saturating = group == 1 || group == 3;
+            let rounding = group >= 2;
+            let value: u64 = if amount >= 0 {
+                if amount as u32 >= esize {
+                    // Everything shifted out: saturating variants clamp, plain
+                    // SSHL/USHL shifts to zero.
+                    if saturating {
+                        if signed {
+                            if sx(x, esize) < 0 { 1u64 << (esize - 1) }
+                            else if x != 0 { ones(esize - 1) as u64 }
+                            else { 0 }
+                        } else {
+                            if x != 0 { mask } else { 0 }
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    let shift = amount as u32;
+                    if saturating {
+                        if signed {
+                            saturate_signed((sx(x, esize) as i128) << shift, esize)
+                        } else {
+                            ((x as u128) << shift).min(ones(esize)) as u64
+                        }
+                    } else {
+                        (x << shift) & mask
+                    }
+                }
+            } else {
+                let magnitude = (-(amount as i64)) as u32;
+                if magnitude >= esize {
+                    // Fully shifted right: sign fill for signed shifts, zero otherwise.
+                    if signed && sx(x, esize) < 0 { mask } else { 0 }
+                } else {
+                    let rounding_bit = if rounding && magnitude > 0 {
+                        1u64 << (magnitude - 1)
+                    } else { 0 };
+                    if signed {
+                        let rounded = sx(x, esize).wrapping_add(rounding_bit as i64);
+                        ((rounded >> magnitude) as u64) & mask
+                    } else {
+                        (x.wrapping_add(rounding_bit) >> magnitude) & mask
+                    }
+                }
+            };
+            set_lane(&mut result, esize, i, value & mask);
+        }
+        cpu.v[rd_index] = result;
+        return Ok(true);
+    }
+
     // Integer three-same.
     let esize = 8u32 << size;
     if size == 3 && !q {
@@ -892,6 +964,56 @@ mod tests {
 
     fn cpu() -> Arm64Cpu {
         Arm64Cpu::default()
+    }
+
+    #[test]
+    fn executes_ushl_and_sshl_shift_by_register() {
+        // 0x6EE14461 = ushl v1.2d, v3.2d, v1.2d — the exact word that crashed the
+        // rust-chess shared constructor on device.
+        let mut c = cpu();
+        let mut m = machine(&[]);
+        c.v[1] = (1u128 << 64) | 1;                       // Vm lanes: amount 1
+        c.v[3] = ((0x0000_0000_8000_0000u128) << 64) | 0x4000_0000_0000_0000u128;
+        run(&mut c, &mut m, &[0x6EE1_4461]);
+        let lane0 = lane(c.v[1], 64, 0);
+        let lane1 = lane(c.v[1], 64, 1);
+        assert_eq!(lane0, 0x8000_0000_0000_0000); // 0x4000.. << 1 shifted out -> 0x8000..
+        assert_eq!(lane1, 0x0000_0001_0000_0000);
+
+        // 0x4E214421 = sshl v1.16b, v1.16b, v1.16b (decode-verified signed variant).
+        let mut c = cpu();
+        let mut m = machine(&[]);
+        c.v[1] = 0x88F0_80F0; // Vn=Vm=v1: lanes 0xF0,0x80,0xF0,0x88 (all negative)
+        run(&mut c, &mut m, &[0x4E21_4421]);
+        assert_eq!(lane(c.v[1], 8, 0), 0xFF); // -128 shifted by amount -128 => sign fill
+        assert_eq!(lane(c.v[1], 8, 1), 0xFF); // -16 shifted by amount -16 => sign fill
+        assert_eq!(lane(c.v[1], 8, 2), 0xFF);
+        assert_eq!(lane(c.v[1], 8, 3), 0xFF);
+
+        // ushl with a negative lane amount performs a logical right shift.
+        let mut c = cpu();
+        let mut m = machine(&[]);
+        c.v[1] = (0xFEu128 << 64) | 0xFF;           // Vm: lane amounts -1, -2
+        c.v[3] = (0x1234_5678u128 << 64) | 0x1234_5678; // Vn: both lanes carry the value
+        run(&mut c, &mut m, &[0x6EE1_4461]);
+        assert_eq!(lane(c.v[1], 64, 0), 0x091A_2B3C); // 0x12345678 >> 1
+        assert_eq!(lane(c.v[1], 64, 1), 0x048D_159E); // 0x12345678 >> 2
+    }
+
+    #[test]
+    fn executes_sqshl_saturating_shift_by_register() {
+        // 0x4E614C40 = sqshl v0.8h, v2.8h, v1.8h (size=01, Q=1, decode-verified)
+        let mut c = cpu();
+        let mut m = machine(&[]);
+        c.v[2] = 0x7F00_7F00_0100_0100; // 16-bit lanes: 0x0100 x2, 0x7F00 x2
+        c.v[1] = 0x0001_0001_0001_0001; // amounts = +1
+        run(&mut c, &mut m, &[0x4E61_4C40]);
+        // 0x0100 << 1 = 0x0200 fits; 0x7F00 << 1 saturates to 0x7FFF.
+        let lanes = [
+            lane(c.v[0], 16, 0), lane(c.v[0], 16, 1),
+            lane(c.v[0], 16, 2), lane(c.v[0], 16, 3),
+        ];
+        assert_eq!(lanes, [0x0200, 0x0200, 0x7FFF, 0x7FFF]);
     }
 
     fn v4s(a: u32, b: u32, c: u32, d: u32) -> u128 {

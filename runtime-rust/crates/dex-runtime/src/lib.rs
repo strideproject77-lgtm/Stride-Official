@@ -35,6 +35,7 @@ mod collections;
 mod deque;
 mod java_lang;
 mod java_util;
+mod database_sqlite;
 pub mod regex;
 mod java_regex;
 mod display_jni;

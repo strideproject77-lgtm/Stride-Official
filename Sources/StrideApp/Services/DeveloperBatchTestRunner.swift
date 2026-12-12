@@ -346,7 +346,10 @@ final class DeveloperBatchTestRunner: ObservableObject {
                 packageHasNativeCode: !package.inspection.nativeABIs.isEmpty
             )
 
-            if sawFatalSignal || result.statusCode != 0 || result.instructionsExecuted == 0 {
+            let launchCompletedCleanly = result.statusCode == 0
+                || result.statusCode == 1
+                || result.statusCode == 5
+            if sawFatalSignal || !launchCompletedCleanly || result.instructionsExecuted == 0 {
                 finalState = .blocked
                 runtimeSummary = "Runtime stopped at a measured blocker; inspect this app's section in the combined report."
             } else if finalProgress == 100 {
@@ -423,7 +426,10 @@ final class DeveloperBatchTestRunner: ObservableObject {
         snapshot: String,
         packageHasNativeCode: Bool
     ) -> Int {
-        guard result.statusCode == 0 else { return 0 }
+        // Status 2/3/4 throw before scoring; 0 = guest loop active, 1 = finished
+        // normally, 5 = LifecycleReady with the loop driven by the host pump.
+        // 1 and 5 are successful terminal/benign states and must score normally.
+        guard result.statusCode == 0 || result.statusCode == 1 || result.statusCode == 5 else { return 0 }
         var score = 20 // Runtime returned a structured launch result.
         if result.totalClassesLoaded > 0 { score += 10 }
         let lifecycle = result.lifecycleState.lowercased()

@@ -69,6 +69,17 @@ pub const EXTRA_ABI: &[(&str, &[T], T)] = &[
     // --- libm ---
     ("exp2", &[D], D), ("expm1", &[D], D), ("log1p", &[D], D), ("trunc", &[D], D),
     ("cosh", &[D], D), ("tanh", &[D], D), ("nearbyint", &[D], D),
+    ("acosh", &[D], D), ("asinh", &[D], D), ("atanh", &[D], D), ("sinh", &[D], D),
+    ("erf", &[D], D), ("erfc", &[D], D),
+    ("acoshf", &[F], F), ("asinhf", &[F], F), ("atanhf", &[F], F),
+    ("coshf", &[F], F), ("sinhf", &[F], F), ("tanhf", &[F], F),
+    ("expm1f", &[F], F), ("log1pf", &[F], F),
+    ("erff", &[F], F), ("erfcf", &[F], F),
+    ("nextafter", &[D, D], D), ("nextafterf", &[F, F], F),
+    ("nanf", &[P], F),
+    ("fegetround", &[], I), ("fesetround", &[I], I),
+    ("fegetenv", &[P], I), ("fesetenv", &[P], I), ("feholdexcept", &[P], I), ("feupdateenv", &[P], I),
+    ("feclearexcept", &[I], I), ("fetestexcept", &[I], I),
     ("copysign", &[D, D], D), ("fmin", &[D, D], D), ("fmax", &[D, D], D),
     ("lround", &[D], L), ("lrint", &[D], L),
     ("log2f", &[F], F), ("ceilf", &[F], F), ("floorf", &[F], F), ("truncf", &[F], F), ("cbrtf", &[F], F),
@@ -100,6 +111,28 @@ pub fn handles(name: &str) -> bool {
 
 pub(crate) fn err<E: std::fmt::Debug>(what: &'static str) -> impl FnOnce(E) -> String {
     move |e| format!("{what} failed: {e:?}")
+}
+
+/// Abramowitz & Stegun 7.1.26 rational approximation of erf (|error| <= 1.5e-7).
+fn erf64(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let x = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-x * x).exp();
+    sign * y
+}
+
+/// IEEE-754 next representable value from `x` toward `y`.
+fn next_after_f64(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() || x == y { return y; }
+    if x == 0.0 { return y.signum() * f64::from_bits(1); }
+    let bits = x.to_bits();
+    let magnitude = bits & !(1u64 << 63);
+    let positive = x > 0.0;
+    let step = if (positive && y > x) || (!positive && y < x) { 1u64 } else { u64::MAX };
+    let next = magnitude.wrapping_add(step);
+    let sign = if next == 0 { 0u64 } else { bits & (1u64 << 63) };
+    f64::from_bits(sign | next)
 }
 
 pub(crate) fn read_cstr(memory: &GuestMemory, address: u64) -> Result<Vec<u8>, String> {
@@ -643,6 +676,30 @@ pub fn call(
             Ok(Ret::F64(state as f64 / (1u64 << 48) as f64))
         }
         // ---------------- libm ----------------
+        "acosh" => Ok(Ret::F64(dbl(0).acosh())),
+        "asinh" => Ok(Ret::F64(dbl(0).asinh())),
+        "atanh" => Ok(Ret::F64(dbl(0).atanh())),
+        "sinh" => Ok(Ret::F64(dbl(0).sinh())),
+        "acoshf" => Ok(Ret::F32((flt(0) as f64).acosh() as f32)),
+        "asinhf" => Ok(Ret::F32((flt(0) as f64).asinh() as f32)),
+        "atanhf" => Ok(Ret::F32((flt(0) as f64).atanh() as f32)),
+        "coshf" => Ok(Ret::F32((flt(0) as f64).cosh() as f32)),
+        "sinhf" => Ok(Ret::F32((flt(0) as f64).sinh() as f32)),
+        "tanhf" => Ok(Ret::F32((flt(0) as f64).tanh() as f32)),
+        "expm1f" => Ok(Ret::F32((flt(0) as f64).exp_m1() as f32)),
+        "log1pf" => Ok(Ret::F32((flt(0) as f64).ln_1p() as f32)),
+        "erf" => Ok(Ret::F64(erf64(dbl(0)))),
+        "erfc" => Ok(Ret::F64(1.0 - erf64(dbl(0)))),
+        "erff" => Ok(Ret::F32(erf64(flt(0) as f64) as f32)),
+        "erfcf" => Ok(Ret::F32((1.0 - erf64(flt(0) as f64)) as f32)),
+        "nextafter" => Ok(Ret::F64(next_after_f64(dbl(0), dbl(1)))),
+        "nextafterf" => Ok(Ret::F32(next_after_f64(flt(0) as f64, flt(1) as f64) as f32)),
+        "nanf" => Ok(Ret::F32(f32::NAN)),
+        "fegetround" => ok(0),           // FE_TONEAREST, the only mode this runtime uses
+        "fesetround" => ok((i32_arg(0) >= 0 && i32_arg(0) <= 4) as u64),
+        "fegetenv" | "fesetenv" | "feholdexcept" | "feupdateenv"
+        | "feclearexcept" => ok(0),      // the guest FP environment never traps
+        "fetestexcept" => ok(0),
         "exp2" => Ok(Ret::F64(dbl(0).exp2())),
         "expm1" => Ok(Ret::F64(dbl(0).exp_m1())),
         "log1p" => Ok(Ret::F64(dbl(0).ln_1p())),

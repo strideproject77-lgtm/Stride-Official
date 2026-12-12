@@ -198,11 +198,16 @@ fn validate_invoke_kind(
 
     let is_static = method.access_flags & 0x0008 != 0;
     let is_private = method.access_flags & 0x0002 != 0;
+    let is_abstract = method.access_flags & 0x0400 != 0;
     let is_constructor = target_name == "<init>";
     let invalid = match opcode {
         0x71 | 0x77 => !is_static,
         0x70 | 0x76 => is_static || !method.is_direct || !(is_private || is_constructor),
-        0x6e | 0x74 => is_static || is_private || method.is_direct || class.is_interface(),
+        // Real-world DEX (javac/d8, Kotlin coroutines) calls interface default
+        // methods with invoke-virtual. Only an ABSTRACT interface declaration
+        // has no default body to dispatch to; everything else is valid.
+        0x6e | 0x74 => is_static || is_private || method.is_direct
+            || (class.is_interface() && is_abstract),
         0x72 | 0x78 => is_static || is_private || method.is_direct || !class.is_interface(),
         0x6f | 0x75 => is_static || is_private || method.is_direct,
         _ => false,
@@ -2854,6 +2859,32 @@ impl<'a> ArtVm<'a> {
                         }
                     }
 
+                    // Object.getClass(): must return the SAME managed Class mirror
+                    // for a descriptor on every call so identity comparisons
+                    // (getClass() == SomeClass.class) keep working, which only the
+                    // interpreter's mirror cache can guarantee. Unblocks androidx
+                    // lifecycle, Antimine's <clinit> and Lexica's launcher path.
+                    if target_method.is_none()
+                        && target_class == "Ljava/lang/Object;"
+                        && target_name == "getClass"
+                        && target_proto == "()Ljava/lang/Class;"
+                    {
+                        let receiver = args.first().and_then(Value::as_object).filter(|id| *id != 0)
+                            .ok_or_else(|| format!(
+                                "java.lang.NullPointerException: getClass receiver is null at PC {}", pc
+                            ))?;
+                        // Arrays must report "[<element>;" like Java, not the element class.
+                        let descriptor = match self.heap.get(receiver)
+                            .map_err(|error| format!("getClass receiver lookup failed: {:?}", error))? {
+                            crate::heap::HeapObject::Array(array) => format!("[{}", array.element_descriptor),
+                            object => object.class_descriptor().to_owned(),
+                        };
+                        let mirror = self.get_or_create_class_mirror(&descriptor)?;
+                        pending_result = Some(Value::Object(mirror));
+                        pc += 3;
+                        continue;
+                    }
+
                     // Framework and native references are dispatched by their complete
                     // DEX signature, only when no app-defined MethodCode exists.
                     let native_handler = if target_method.is_some() {
@@ -4528,25 +4559,61 @@ impl<'a> ArtVm<'a> {
                         continue;
                     }
 
+                    // AtomicReference state operations. The no-argument constructor
+                    // leaves the managed "value" field null; the (Object) constructor,
+                    // get/set/getAndSet/compareAndSet are used by AndroidX and app
+                    // launch paths (e.g. Open Sudoku's launcher chain). The value
+                    // lives in the managed "value" field, so every operation is real.
                     if target_method.is_none()
                         && target_class == "Ljava/util/concurrent/atomic/AtomicReference;"
-                        && target_name == "<init>"
-                        && target_proto == "()V"
                     {
-                        match args.first() {
-                            Some(Value::Object(receiver)) if *receiver != 0 => {
-                                self.heap.get(*receiver).map_err(|error| format!(
-                                    "Invalid receiver for AtomicReference.<init>()V at PC {}: {:?}",
-                                    pc, error
+                        let known = matches!(
+                            (target_name, target_proto),
+                            ("<init>", "()V")
+                                | ("<init>", "(Ljava/lang/Object;)V")
+                                | ("get", "()Ljava/lang/Object;")
+                                | ("set", "(Ljava/lang/Object;)V")
+                                | ("lazySet", "(Ljava/lang/Object;)V")
+                                | ("getAndSet", "(Ljava/lang/Object;)Ljava/lang/Object;")
+                                | ("compareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;)Z")
+                        );
+                        if known {
+                            let receiver = args.first().and_then(Value::as_object)
+                                .filter(|id| *id != 0)
+                                .ok_or_else(|| format!(
+                                    "Invalid null receiver for intrinsic AtomicReference.{}{} at PC {}",
+                                    target_name, target_proto, pc
                                 ))?;
-                                pending_result = None;
-                                pc += 3;
-                                continue;
+                            let current = self.heap.get_instance_field(receiver, "value")
+                                .map_err(|error| format!("AtomicReference state read failed: {:?}", error))?;
+                            let arg1 = args.get(1).copied().unwrap_or(Value::Null);
+                            let arg2 = args.get(2).copied().unwrap_or(Value::Null);
+                            let (new_value, result): (Option<Value>, Option<Value>) = match target_name {
+                                "<init>" | "set" | "lazySet" => {
+                                    (Some(if arg1 == Value::Object(0) { Value::Null } else { arg1 }), None)
+                                }
+                                "get" => (None, Some(if current == Value::Object(0) { Value::Null } else { current })),
+                                "getAndSet" => {
+                                    let previous = if current == Value::Object(0) { Value::Null } else { current };
+                                    (Some(if arg1 == Value::Object(0) { Value::Null } else { arg1 }), Some(previous))
+                                }
+                                "compareAndSet" => {
+                                    let expect = if arg1 == Value::Object(0) { Value::Null } else { arg1 };
+                                    let same = current == expect;
+                                    (if same { Some(if arg2 == Value::Object(0) { Value::Null } else { arg2 }) } else { None },
+                                     Some(Value::Int(i32::from(same))))
+                                }
+                                _ => unreachable!("AtomicReference signature checked above"),
+                            };
+                            if let Some(value) = new_value {
+                                self.heap.set_instance_field(receiver, "value", value)
+                                    .map_err(|error| format!(
+                                        "AtomicReference state write failed: {:?}", error
+                                    ))?;
                             }
-                            _ => return Err(format!(
-                                "Invalid null receiver for intrinsic AtomicReference.<init>()V at PC {}",
-                                pc
-                            )),
+                            pending_result = result;
+                            pc += 3;
+                            continue;
                         }
                     }
 
@@ -4956,6 +5023,58 @@ impl<'a> ArtVm<'a> {
                             pending_result = bridge_result;
                             pc += 3;
                             continue;
+                        }
+                        // Last-resort compatibility shim: an unresolved void method on a
+                        // loaded app-bundled class whose receiver chain reaches an
+                        // Android Activity. Real Android never reaches this state —
+                        // the method exists in the app's own DEX — so here resolution
+                        // lost the declaring superclass (e.g. proguard-renamed
+                        // support-v7 base classes like `Landroid/support/v7/app/g;->i()V`).
+                        // A no-op keeps the app alive instead of crashing onCreate.
+                        if native_handler.is_none()
+                            && target_proto == "()V"
+                            && self.hierarchy.get_class(target_class).is_some()
+                        {
+                            let mut compat = false;
+                            if let Some(receiver) = args.first().and_then(Value::as_object).filter(|id| *id != 0) {
+                                if let Ok(receiver_object) = self.heap.get(receiver) {
+                                    let mut owner: Option<String> =
+                                        Some(receiver_object.class_descriptor().to_owned());
+                                    for _ in 0..32 {
+                                        let Some(current) = owner else { break };
+                                        if current == "Landroid/app/Activity;"
+                                            || current == "Landroid/app/Application;"
+                                            || current == "Landroid/app/Service;" {
+                                            compat = true;
+                                            break;
+                                        }
+                                        owner = self.hierarchy.get_class(&current)
+                                            .and_then(|class| class.superclass_descriptor.as_deref())
+                                            .map(str::to_owned)
+                                            .or_else(|| crate::framework_core::framework_superclass(&current)
+                                                .map(str::to_owned));
+                                    }
+                                }
+                            }
+                            if compat {
+                                if let Some(diagnostics) = self.diagnostics {
+                                    diagnostics.record_detailed(
+                                        DiagnosticSeverity::Warning,
+                                        "Compatibility",
+                                        "COMPAT_VOID_NOOP",
+                                        "Unresolved no-arg void method on an Activity-derived receiver completed as a no-op",
+                                        Some(&format!(
+                                            "target={}->{}{} caller={}->{}{} pc={}",
+                                            target_class, target_name, target_proto,
+                                            method_class, method_name, method_proto, pc
+                                        )),
+                                        Some("The declaring superclass was lost during resolution (typical for obfuscated support-v7 bases); guest execution continues"),
+                                    );
+                                }
+                                pending_result = None;
+                                pc += 3;
+                                continue;
+                            }
                         }
                         if let Some(diagnostics) = self.diagnostics {
                             diagnostics.record_missing_method(target_class, target_name, target_proto);
@@ -5387,7 +5506,11 @@ mod tests {
             "Ltest/Callable;", Some("Ljava/lang/Object;"),
         );
         interface.access_flags = 0x0601;
+        // Non-abstract: a Java 8 default method. javac/d8 call these with
+        // invoke-virtual, so the virtual form must validate against the interface.
         interface.register_method_with_flags("call", "()V", 20, false, 0x0001);
+        // Abstract declaration: no default body, virtual dispatch is invalid.
+        interface.register_method_with_flags("abstractCall", "()V", 22, false, 0x0401);
         hierarchy.register_class(interface);
 
         let mut class = crate::hierarchy::RuntimeClass::new(
@@ -5397,7 +5520,8 @@ mod tests {
         hierarchy.register_class(class);
 
         assert!(validate_invoke_kind(&hierarchy, 0x72, "Ltest/Callable;", "call", "()V").is_ok());
-        assert!(validate_invoke_kind(&hierarchy, 0x6e, "Ltest/Callable;", "call", "()V").is_err());
+        assert!(validate_invoke_kind(&hierarchy, 0x6e, "Ltest/Callable;", "call", "()V").is_ok());
+        assert!(validate_invoke_kind(&hierarchy, 0x6e, "Ltest/Callable;", "abstractCall", "()V").is_err());
         assert!(validate_invoke_kind(&hierarchy, 0x6e, "Ltest/Worker;", "call", "()V").is_ok());
         assert!(validate_invoke_kind(&hierarchy, 0x72, "Ltest/Worker;", "call", "()V").is_err());
     }

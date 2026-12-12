@@ -69,6 +69,8 @@ pub const LIBC_FS_ABI: &[(&str, &[T], T)] = &[
     ("opendir", &[T::Pointer], T::Pointer),
     ("readdir", &[T::Pointer], T::Pointer),
     ("closedir", &[T::Pointer], T::I32),
+    ("mkstemp", &[T::Pointer], T::I32),
+    ("mkstemps", &[T::Pointer, T::I32], T::I32),
 ];
 
 pub fn handles(name: &str) -> bool {
@@ -125,12 +127,12 @@ fn fail(state: &mut LibcState, memory: &mut GuestMemory, errno: u64) -> Result<u
     Ok(u64::MAX)
 }
 
-fn guest_string(memory: &GuestMemory, address: u64) -> Result<String, String> {
+pub(crate) fn guest_string(memory: &GuestMemory, address: u64) -> Result<String, String> {
     let bytes = memory.read_c_string(address, 4096).map_err(|e| format!("path read failed: {e:?}"))?;
     String::from_utf8(bytes).map_err(|_| "path is not valid UTF-8".to_string())
 }
 
-fn to_host(fs: &FsState, guest: &str) -> Option<PathBuf> {
+pub(crate) fn to_host(fs: &FsState, guest: &str) -> Option<PathBuf> {
     let sandbox = fs.sandbox.as_ref()?;
     let absolute = if guest.starts_with('/') {
         guest.to_string()
@@ -202,6 +204,61 @@ pub fn call(name: &str, args: &[u64], memory: &mut GuestMemory, state: &mut Libc
                     Ok(fd as u64)
                 }
                 Err(error) => { let code = io_errno(&error); fail(state, memory, code) }
+            }
+        }
+        "mkstemp" | "mkstemps" => {
+            // Replace the trailing run of 'X' with random digits, create the file
+            // exclusively and open it read/write like POSIX mkstemp does.
+            let suffix_len = if name == "mkstemps" { arg(1) as usize } else { 0 };
+            let mut template = guest_string(memory, arg(0))?;
+            if arg(0) == 0 || template.len() <= suffix_len {
+                return fail(state, memory, EINVAL);
+            }
+            let x_start = template.len() - suffix_len;
+            let mut x_count = 0usize;
+            while x_count < x_start && template.as_bytes()[x_start - x_count - 1] == b'X' {
+                x_count += 1;
+            }
+            if x_count == 0 { return fail(state, memory, EINVAL); }
+            let prefix: String = template[..x_start - x_count].to_owned();
+            let suffix: String = template[x_start..].to_owned();
+            let mut opened_fd: Option<i32> = None;
+            for _attempt in 0..100u32 {
+                let digits: String = (0..x_count).map(|_| {
+                    b"0123456789"[rand_digit() as usize] as char
+                }).collect();
+                let candidate = format!("{}{}{}", prefix, digits, suffix);
+                let Some(host) = to_host(&state.fs, &candidate) else {
+                    return fail(state, memory, ENOENT);
+                };
+                match std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&host) {
+                    Ok(file) => {
+                        let fs = &mut state.fs;
+                        if fs.next_fd < 3 { fs.next_fd = 3; }
+                        let fd = fs.next_fd;
+                        fs.next_fd += 1;
+                        fs.files.insert(fd, GuestFile {
+                            file,
+                            readable: true,
+                            writable: true,
+                            is_dir: false,
+                        });
+                        // Write the final path back so the caller sees the created name.
+                        let bytes = candidate.as_bytes();
+                        let mut patched = Vec::with_capacity(bytes.len() + 1);
+                        patched.extend_from_slice(bytes);
+                        patched.push(0);
+                        let _ = memory.write_bytes(arg(0), &patched);
+                        opened_fd = Some(fd);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => { let code = io_errno(&error); return fail(state, memory, code); }
+                }
+            }
+            match opened_fd {
+                Some(fd) => Ok(fd as u64),
+                None => fail(state, memory, EEXIST),
             }
         }
         "close" => {
@@ -421,6 +478,21 @@ pub fn call(name: &str, args: &[u64], memory: &mut GuestMemory, state: &mut Libc
 
 #[allow(dead_code)]
 const _UNUSED: u64 = EPERM;
+
+fn rand_digit() -> u8 {
+    // Simple xorshift off the clock; mkstemp only needs unpredictable names.
+    static STATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut value = STATE.load(std::sync::atomic::Ordering::Relaxed);
+    if value == 0 {
+        value = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64).unwrap_or(0x9E3779B97F4A7C15) | 1;
+    }
+    value ^= value << 13;
+    value ^= value >> 7;
+    value ^= value << 17;
+    STATE.store(value, std::sync::atomic::Ordering::Relaxed);
+    (value % 10) as u8
+}
 
 #[cfg(test)]
 mod tests {

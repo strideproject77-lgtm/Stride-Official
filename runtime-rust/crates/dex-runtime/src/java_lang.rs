@@ -490,6 +490,33 @@ fn register_object_basics(jni: &mut JniNativeRegistry) {
         }
         Ok(Some(Value::Int(id as i32)))
     });
+    // Object.toString default: "binary.name.ClassName@hex(identityHashCode)".
+    // Strings and boxed types keep their own registered toString; this handler is
+    // the last-resort inherited form for arbitrary app objects.
+    define!(jni, O, "toString", "()Ljava/lang/String;", |env, args| {
+        let id = args.first().and_then(Value::as_object).filter(|id| *id != 0)
+            .ok_or_else(|| "java.lang.NullPointerException: Object.toString receiver".to_owned())?;
+        if let Ok(text) = env.get_string_utf(id).map(str::to_owned) {
+            return string(env, &text);
+        }
+        let descriptor = env.heap.get(id)
+            .map_err(|error| format!("Object.toString receiver lookup failed: {error:?}"))?
+            .class_descriptor().to_owned();
+        let binary = descriptor
+            .trim_start_matches('[')
+            .trim_start_matches('L')
+            .trim_end_matches(';')
+            .replace('/', ".");
+        let name = if descriptor.starts_with('[') {
+            format!("[{binary}")
+        } else {
+            binary
+        };
+        string(env, &format!("{}@{:x}", name, id))
+    });
+    // Object.getClass is an interpreter intrinsic (mirror identity); Object.wait
+    // and the notification family would need real monitor integration, so they
+    // are deliberately not stubbed here.
 }
 
 fn register_enum(jni: &mut JniNativeRegistry) {
