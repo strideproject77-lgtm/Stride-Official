@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "aggregate_bytes": 470547,
+  "aggregate_lines": 5082,
+  "aggregate_sha256": "2aed402d715b2fa9271c781ec18cd7caf7aefd1110e7399cc39794a18834845b",
+  "max_part_bytes": 5242880,
+  "part_count": 1,
+  "log_parts": [
+    {
+      "path": "latest",
+      "bytes": 470547,
+      "sha256": "2aed402d715b2fa9271c781ec18cd7caf7aefd1110e7399cc39794a18834845b"
+    }
+  ]
+}
