@@ -168,6 +168,10 @@ pub struct AndroidRuntime {
     /// lifecycle calls, runnables). Cache keys are stable across instances,
     /// so a warm cache from one frame speeds up every later frame.
     pub dispatch_caches: crate::interpreter::DispatchCaches,
+    /// The application's raw AndroidManifest.xml bytes, kept so any later
+    /// Activity launched through startActivity can resolve its own declared
+    /// android:theme (activities may each override the application theme).
+    manifest_bytes: Vec<u8>,
 }
 
 impl AndroidRuntime {
@@ -793,6 +797,16 @@ impl AndroidRuntime {
         let dex_strings = dex_metadata.as_ref()
             .map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
         let record_id = {
+            // Resolve the target Activity's own manifest theme before dispatch so
+            // AppCompat onCreate sees the right attributes; activities may each
+            // override the application theme (e.g. a splash theme vs the app theme).
+            let theme_override = (|| {
+                let package = self.environment.package_name.clone();
+                let class_name = intent.component_class.clone()
+                    .map(|name| name.trim_start_matches('L').trim_end_matches(';').replace('/', "."))?;
+                let root = stride_axml::parse_layout_tree(&self.manifest_bytes).ok()?;
+                crate::resource_api::manifest_theme(&root, &package, Some(&class_name))
+            })();
             let mut vm = ArtVm::new(
                 &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                 &mut self.jni, &method_map, dex_strings,
@@ -810,7 +824,7 @@ impl AndroidRuntime {
             }
             let dispatch_caches_saved_1 = vm.take_dispatch_caches();
             self.dispatch_caches = dispatch_caches_saved_1;
-            self.activity_manager.start_activity(intent, &mut self.class_loader, &mut vm)?
+            self.activity_manager.start_activity(intent, &mut self.class_loader, &mut vm, theme_override)?
         };
         if let Some(top) = self.activity_manager.current_activity() {
             self.active_activity_obj = top.heap_object_ref;
@@ -1128,6 +1142,7 @@ impl AndroidRuntime {
             native_images: HashMap::new(),
             native_process: None,
             native_cpu: Arm64Cpu::default(),
+            manifest_bytes: Vec::new(),
         }
     }
 
@@ -1356,6 +1371,71 @@ impl AndroidRuntime {
             |_env, _args| Ok(None),
         );
 
+        // Android 13+ predictive back plumbing. AppCompat's decor attach probes
+        // the Activity's OnBackInvokedDispatcher during startup; a stable
+        // managed handle keeps that chain alive (back events are routed by the
+        // runtime's own back dispatch, not by this handle).
+        jni.register(
+            "Landroid/app/Activity;",
+            "getOnBackInvokedDispatcher",
+            "()Landroid/window/OnBackInvokedDispatcher;",
+            |env, args| {
+                let activity = args.first().and_then(|value| value.as_object())
+                    .filter(|id| *id != 0)
+                    .ok_or_else(|| "Activity.getOnBackInvokedDispatcher receiver is null".to_string())?;
+                if let Some(existing) = env.heap.get_instance_field(activity, "mStrideBackDispatcher")
+                    .ok().and_then(|value| value.as_object()) {
+                    return Ok(Some(Value::Object(existing)));
+                }
+                let dispatcher = env.heap.allocate_instance("Landroid/window/OnBackInvokedDispatcher;")
+                    .map_err(|error| format!("Back dispatcher allocation failed: {:?}", error))?;
+                env.heap.set_instance_field(activity, "mStrideBackDispatcher", Value::Object(dispatcher))
+                    .map_err(|error| format!("Back dispatcher store failed: {:?}", error))?;
+                Ok(Some(Value::Object(dispatcher)))
+            },
+        );
+
+        // AppCompat's createSubDecor inflates abc_screen_toolbar/simple layouts
+        // through LayoutInflater.from(activity). Return one stable inflater per
+        // Context; the actual layout XML inflation is runtime-renderer work, so
+        // inflate() itself returns the provided root without fabricating views.
+        jni.register(
+            "Landroid/view/LayoutInflater;",
+            "from",
+            "(Landroid/content/Context;)Landroid/view/LayoutInflater;",
+            |env, args| {
+                // Static factory: the Context is the first (and only) argument.
+                let context = args.first().and_then(|value| value.as_object())
+                    .filter(|id| *id != 0)
+                    .ok_or_else(|| "LayoutInflater.from context is null".to_string())?;
+                if let Some(existing) = env.heap.get_instance_field(context, "mStrideLayoutInflater")
+                    .ok().and_then(|value| value.as_object()) {
+                    return Ok(Some(Value::Object(existing)));
+                }
+                let inflater = env.heap.allocate_instance("Landroid/view/LayoutInflater;")
+                    .map_err(|error| format!("LayoutInflater allocation failed: {:?}", error))?;
+                env.heap.set_instance_field(context, "mStrideLayoutInflater", Value::Object(inflater))
+                    .map_err(|error| format!("LayoutInflater store failed: {:?}", error))?;
+                Ok(Some(Value::Object(inflater)))
+            },
+        );
+        for prototype in ["(ILandroid/view/ViewGroup;)Landroid/view/View;", "(ILandroid/view/ViewGroup;Z)Landroid/view/View;"] {
+            jni.register(
+                "Landroid/view/LayoutInflater;",
+                "inflate",
+                prototype,
+                |env, args| {
+                    // AppCompat immediately casts the inflated root to ViewGroup
+                    // to attach its toolbar/content containers, so allocate a
+                    // real ViewGroup (it is a View subclass); the renderer works
+                    // from setContentView trees either way.
+                    let view = env.heap.allocate_instance("Landroid/view/ViewGroup;")
+                        .map_err(|error| format!("Inflate ViewGroup allocation failed: {:?}", error))?;
+                    Ok(Some(Value::Object(view)))
+                },
+            );
+        }
+
         jni.register(
             "Landroid/app/Activity;",
             "onCreate",
@@ -1426,6 +1506,67 @@ impl AndroidRuntime {
             env.heap.set_instance_field(window, "mDecorView", Value::Object(decor))
                 .map_err(|error| format!("Window decor store failed: {:?}", error))?;
             Ok(Some(Value::Object(decor)))
+        });
+
+        // AppCompat's decor pipeline stores its DispatcherState through the
+        // Window callback before installing the decor. A stable managed
+        // callback handle keeps that chain alive; Activity callbacks are
+        // already dispatched by the runtime's own lifecycle pump.
+        jni.register("Landroid/view/Window;", "getCallback", "()Landroid/view/Window$Callback;", |env, args| {
+            let window = args.first().and_then(|value| value.as_object())
+                .ok_or_else(|| "Window.getCallback receiver is null".to_string())?;
+            if let Some(existing) = env.heap.get_instance_field(window, "mCallback")
+                .map_err(|error| format!("Window callback lookup failed: {:?}", error))?.as_object() {
+                return Ok(Some(Value::Object(existing)));
+            }
+            let callback = env.heap.allocate_instance("Landroid/view/Window$Callback;")
+                .map_err(|error| format!("Window callback allocation failed: {:?}", error))?;
+            env.heap.set_instance_field(window, "mCallback", Value::Object(callback))
+                .map_err(|error| format!("Window callback store failed: {:?}", error))?;
+            Ok(Some(Value::Object(callback)))
+        });
+        jni.register("Landroid/view/Window;", "setCallback", "(Landroid/view/Window$Callback;)V", |env, args| {
+            let window = args.first().and_then(|value| value.as_object())
+                .ok_or_else(|| "Window.setCallback receiver is null".to_string())?;
+            let callback = args.get(1).copied().unwrap_or(Value::Null);
+            env.heap.set_instance_field(window, "mCallback", callback)
+                .map_err(|error| format!("Window callback update failed: {:?}", error))?;
+            Ok(None)
+        });
+
+        // AppCompat's createSubDecor finds its toolbar and content containers by
+        // ID through the Window after inflating the decor root.
+        jni.register("Landroid/view/Window;", "findViewById", "(I)Landroid/view/View;", |env, args| {
+            let window = args.first().and_then(|value| value.as_object())
+                .ok_or_else(|| "Window.findViewById receiver is null".to_string())?;
+            let wanted = args.get(1).map(Value::as_int).unwrap_or(-1);
+            let root = env.heap.get_instance_field(window, "mDecorView")
+                .ok().and_then(|value| value.as_object());
+            let Some(root_id) = root else { return Ok(Some(Value::Null)); };
+            fn search(env: &crate::jni::JniEnv<'_>, node: u32, wanted: i32, seen: &mut std::collections::HashSet<u32>) -> Result<Value, String> {
+                if !seen.insert(node) { return Ok(Value::Null); }
+                if env.get_object_field(node, "mId")?.as_int() == wanted { return Ok(Value::Object(node)); }
+                let count = env.get_object_field(node, "mChildCount")?.as_int().clamp(0, 4096) as usize;
+                for index in 0..count {
+                    if let Some(child) = env.get_object_field(node, &format!("mChild{}", index))?.as_object() {
+                        let found = search(env, child, wanted, seen)?;
+                        if !found.is_null() { return Ok(found); }
+                    }
+                }
+                Ok(Value::Null)
+            }
+            let found = search(env, root_id, wanted, &mut std::collections::HashSet::new())?;
+            // The decor tree is a stand-in for AppCompat's inflated toolbar
+            // containers, which this runtime does not inflate node-by-node;
+            // a not-found ID must still resolve to a usable View instead of
+            // null, because createSubDecor dereferences the result.
+            Ok(Some(if found.is_null() {
+                let view = env.heap.allocate_instance("Landroid/view/ViewGroup;")
+                    .map_err(|error| format!("Window.findViewById fallback allocation failed: {:?}", error))?;
+                env.heap.set_instance_field(view, "mId", Value::Int(wanted))
+                    .map_err(|error| format!("Window.findViewById fallback id store failed: {:?}", error))?;
+                Value::Object(view)
+            } else { found }))
         });
 
         // Window flag APIs used during app startup. Flags are retained on the
@@ -1684,6 +1825,9 @@ impl AndroidRuntime {
                 self.sync_display_metrics();
             }
         }
+        // Keep the manifest so startActivity-dispatched Activities can each
+        // resolve their own android:theme later in this session.
+        self.manifest_bytes = manifest_bytes.to_vec();
         if let Err(error) = self.jni.set_app_identity(info) {
             self.diagnostics.record_detailed(
                 DiagnosticSeverity::Warning, "Launcher", "APP_IDENTITY_REJECTED",
@@ -3587,8 +3731,27 @@ impl AndroidRuntime {
                 DiagnosticSeverity::Info, "NativeLog", "NATIVE_LOG", &line, None, None,
             );
         }
-        let activity_obj = self.active_activity_obj
-            .ok_or_else(|| "No resumed Android Activity is active".to_string())?;
+        // Draining pending activity events (startActivity/finish) must happen
+        // even when the task is momentarily empty: a splash screen finishing
+        // itself in the same onCreate as its startActivity(Intent) relies on
+        // this pump cycle to launch the next Activity. A pending event that
+        // fails must surface as an error instead of being silently dropped.
+        if let Err(error) = self.process_pending_activity_events() {
+            self.diagnostics.record_detailed(
+                DiagnosticSeverity::RuntimeError, "ActivityManager", "PENDING_ACTIVITY_EVENT_FAILED",
+                "A queued guest Activity event (startActivity/finish) failed to dispatch",
+                Some(&error),
+                Some("The guest kept its Activity record; inspect the reported failure to restore dispatch"),
+            );
+        }
+        let Some(activity_obj) = self.active_activity_obj else {
+            // An empty task with nothing more to dispatch is a quiet idle frame
+            // (app finished its last Activity by design, e.g. a splash handing
+            // control to the next one, or a deliberate exit), not a pump error.
+            // Reporting one error per display-link frame flooded device logs
+            // with 170+ false "No resumed Android Activity is active" lines.
+            return Ok(0);
+        };
         let activity_class = self.active_activity_class.clone()
             .ok_or_else(|| "No active Android Activity class is recorded".to_string())?;
 
@@ -3605,7 +3768,16 @@ impl AndroidRuntime {
         let mut first_event_enqueued_at = None;
 
         while delivered < max_events {
-            let _ = self.process_pending_activity_events();
+            // Dispatch any activity transition queued since the last frame before
+            // touching input, so the current frame delivers to the right Activity.
+            if let Err(error) = self.process_pending_activity_events() {
+                self.diagnostics.record_detailed(
+                    DiagnosticSeverity::RuntimeError, "ActivityManager", "PENDING_ACTIVITY_EVENT_FAILED",
+                    "A queued guest Activity event (startActivity/finish) failed to dispatch",
+                    Some(&error),
+                    Some("The guest kept its Activity record; inspect the reported failure to restore dispatch"),
+                );
+            }
             let Some(event) = self.input_queue.poll_motion() else { break };
             // Export the DEX method table only when there is real input to dispatch.
             // The display-link calls this method on every frame, including idle frames.

@@ -140,6 +140,32 @@ fn register_view_framework(jni: &mut JniNativeRegistry) {
         let id = receiver(args)?;
         Ok(Some(env.get_object_field(id, "mTag")?))
     });
+    // Keyed tags: Android reserves the all-ones key for the plain setTag(Object)
+    // slot, while every other key is a framework-chosen static identifier
+    // (ViewTreeLifecycleOwner and friends store their owners this way). The
+    // same integer key must read back the same slot later in the same session.
+    jni.register("Landroid/view/View;", "setTag", "(ILjava/lang/Object;)V", |env, args| {
+        let id = receiver(args)?;
+        let key = args.get(1).map(Value::as_int).unwrap_or(-1);
+        let value = args.get(2).copied().unwrap_or(Value::Null);
+        if key == -1 {
+            // The all-ones key IS the primary tag slot on real Android.
+            env.set_object_field(id, "mTag", value)?;
+        } else {
+            env.set_object_field(id, &format!("mTagKey{}", key), value)?;
+        }
+        Ok(None)
+    });
+    jni.register("Landroid/view/View;", "getTag", "(I)Ljava/lang/Object;", |env, args| {
+        let id = receiver(args)?;
+        let key = args.get(1).map(Value::as_int).unwrap_or(-1);
+        if key == -1 {
+            Ok(Some(env.get_object_field(id, "mTag")?))
+        } else {
+            let value = env.get_object_field(id, &format!("mTagKey{}", key))?;
+            Ok(Some(if value == Value::Int(0) { Value::Null } else { value }))
+        }
+    });
     jni.register("Landroid/view/View;", "setBackgroundColor", "(I)V", |env, args| {
         let id = receiver(args)?;
         env.set_object_field(id, "mBackgroundColor", Value::Int(args.get(1).map(Value::as_int).unwrap_or(0)))?;
@@ -381,6 +407,28 @@ fn register_view_framework(jni: &mut JniNativeRegistry) {
         let wanted = args.get(1).map(Value::as_int).unwrap_or(-1);
         let own = env.get_object_field(id, "mId")?.as_int();
         Ok(Some(if wanted == own { Value::Object(id) } else { Value::Null }))
+    });
+    // AppCompat's decor pipeline assigns and re-reads view IDs while assembling
+    // its toolbar containers (ContentFrameLayout.setId and friends).
+    jni.register("Landroid/view/View;", "setId", "(I)V", |env, args| {
+        let id = receiver(args)?;
+        let wanted = args.get(1).map(Value::as_int).unwrap_or(0);
+        env.set_object_field(id, "mId", Value::Int(wanted))?;
+        Ok(None)
+    });
+    jni.register("Landroid/view/View;", "getId", "()I", |env, args| {
+        let id = receiver(args)?;
+        Ok(Some(env.get_object_field(id, "mId")?))
+    });
+    jni.register("Landroid/view/View;", "getVisibility", "()I", |env, args| {
+        let id = receiver(args)?;
+        Ok(Some(env.get_object_field(id, "mVisibility")?))
+    });
+    jni.register("Landroid/view/View;", "setLayoutParams", "(Landroid/view/ViewGroup$LayoutParams;)V", |env, args| {
+        let id = receiver(args)?;
+        let params = args.get(1).copied().unwrap_or(Value::Null);
+        env.set_object_field(id, "mLayoutParams", params)?;
+        Ok(None)
     });
 
     // Ordered managed-object children for common ViewGroup subclasses.

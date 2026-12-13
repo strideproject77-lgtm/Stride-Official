@@ -317,8 +317,18 @@ fn register_context_services(jni: &mut JniNativeRegistry) {
         let descriptor = env.get_object_field(class, "__stride_represented_class_descriptor")?
             .as_object().ok_or("Intent target is not a Class mirror")?;
         let name = env.get_string_utf(descriptor)?.trim_start_matches('L').trim_end_matches(';').replace('/', ".");
-        let name = env.new_string_utf(&name)?;
-        env.set_object_field(object, "mComponent", Value::Object(name))?;
+        // The component must be a ComponentName instance, not a bare String:
+        // extract_guest_intent reads mComponent.mClass/mPackage, and the plain
+        // String shape silently lost the target class so splash screens
+        // startActivity()ed an Intent the launcher could never dispatch.
+        let package = env.package_name().ok_or("Intent(Context, Class) requires the application package identity")?.to_owned();
+        let component = env.heap.allocate_instance("Landroid/content/ComponentName;")
+            .map_err(|error| format!("Intent ComponentName allocation failed: {error:?}"))?;
+        let class_string = env.new_string_utf(&name)?;
+        let package_string = env.new_string_utf(&package)?;
+        env.set_object_field(component, "mClass", Value::Object(class_string))?;
+        env.set_object_field(component, "mPackage", Value::Object(package_string))?;
+        env.set_object_field(object, "mComponent", Value::Object(component))?;
         env.set_object_field(object, "mFlags", Value::Int(0))?;
         Ok(None)
     });

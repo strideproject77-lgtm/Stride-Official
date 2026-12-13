@@ -117,6 +117,7 @@ impl ActivityManager {
         intent: Intent,
         class_loader: &mut AppClassLoader,
         vm: &mut ArtVm,
+        theme_override: Option<u32>,
     ) -> Result<u32, String> {
         let class_name = intent.component_class.clone()
             .filter(|name| !name.trim().is_empty())
@@ -185,7 +186,23 @@ impl ActivityManager {
         vm.heap.set_instance_field(obj_ref, "mIntent", Value::Object(guest_intent))
             .map_err(|error| format!("Activity launch Intent attachment failed: {:?}", error))?;
 
-        // 3. Dispatch onCreate -> onStart -> onResume.
+        // 3. Attach the Activity's own manifest theme before any lifecycle
+        // callback: AppCompat-derived onCreate implementations resolve theme
+        // attributes (e.g. windowActionBar) and throw when the theme is empty.
+        if let Some(theme) = theme_override {
+            let theme_obj = vm.heap.allocate_instance("Landroid/content/res/Resources$Theme;")
+                .map_err(|error| format!("Activity theme allocation failed: {:?}", error))?;
+            vm.heap.set_instance_field(theme_obj, "__stride_theme_count", Value::Int(1))
+                .map_err(|error| format!("Activity theme count failed: {:?}", error))?;
+            vm.heap.set_instance_field(theme_obj, "__stride_theme_style0", Value::Int(theme as i32))
+                .map_err(|error| format!("Activity theme style failed: {:?}", error))?;
+            vm.heap.set_instance_field(theme_obj, "__stride_theme_force0", Value::Int(1))
+                .map_err(|error| format!("Activity theme force failed: {:?}", error))?;
+            vm.heap.set_instance_field(obj_ref, "__stride_theme", Value::Object(theme_obj))
+                .map_err(|error| format!("Activity theme attach failed: {:?}", error))?;
+        }
+
+        // 4. Dispatch onCreate -> onStart -> onResume.
         // The constructor has already run before mIntent was attached above.
         // Running it again here resets framework fields and breaks Activity.getIntent().
         Self::dispatch_create(&class_name, obj_ref, class_loader, vm)?;
@@ -331,7 +348,7 @@ mod tests {
 
         let mut intent1 = Intent::new(Some(Intent::ACTION_MAIN));
         intent1 = intent1.with_component("com.example.test", "MainActivity");
-        let id1 = am.start_activity(intent1, &mut class_loader, &mut vm).unwrap();
+        let id1 = am.start_activity(intent1, &mut class_loader, &mut vm, None).unwrap();
         assert_eq!(id1, 1);
         assert_eq!(am.activity_count(), 1);
         assert_eq!(am.current_activity().unwrap().class_name, "MainActivity");
@@ -354,7 +371,7 @@ mod tests {
         // Push second activity (e.g. SettingsActivity)
         let mut intent2 = Intent::new(Some(Intent::ACTION_VIEW));
         intent2 = intent2.with_component("com.example.test", "SettingsActivity");
-        let id2 = am.start_activity(intent2, &mut class_loader, &mut vm).unwrap();
+        let id2 = am.start_activity(intent2, &mut class_loader, &mut vm, None).unwrap();
         assert_eq!(id2, 2);
         assert_eq!(am.activity_count(), 2);
         assert_eq!(am.current_activity().unwrap().class_name, "SettingsActivity");

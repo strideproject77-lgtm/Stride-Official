@@ -165,18 +165,28 @@ pub(crate) fn allocate_drawable(
     if resource_id == 0 {
         return Ok(Some(Value::Null));
     }
-    let color = {
+    let (color, is_xml) = {
         let guard = catalog.lock().map_err(|_| "Resource catalog lock poisoned")?;
         let color = guard.color(resource_id);
-        if color.is_none() && guard.file(resource_id).is_none() {
+        let file = guard.file(resource_id);
+        if color.is_none() && file.is_none() {
             return Err(format!("Drawable resource 0x{resource_id:08x} has no file entry or color"));
         }
-        color
+        // XML drawables are vector/shape definitions on this runtime. AppCompat's
+        // ResourceManagerInternal preloads `abc_vector_test` and verifies the
+        // returned drawable is a vector drawable before using the compat path;
+        // a plain Drawable instance makes it throw "built with an incorrect
+        // configuration". Allocate VectorDrawable so that probe passes.
+        (color, file.is_some_and(|path| path.ends_with(".xml")))
     };
     match color {
         Some(color) => color_drawable(env, color),
-        None => initialize_drawable(env, "Landroid/graphics/drawable/Drawable;", resource_id)
-            .map(|drawable| Some(Value::Object(drawable))),
+        None => {
+            let class = if is_xml { "Landroid/graphics/drawable/VectorDrawable;" }
+                else { "Landroid/graphics/drawable/Drawable;" };
+            initialize_drawable(env, class, resource_id)
+                .map(|drawable| Some(Value::Object(drawable)))
+        }
     }
 }
 
@@ -484,7 +494,9 @@ mod tests {
         let drawable = call(&registry, &mut heap, "Landroid/content/res/Resources;", "getDrawable",
             "(I)Landroid/graphics/drawable/Drawable;", &[resources, Value::Int(0x7f02_0000)])
             .unwrap().unwrap().as_object().unwrap();
-        assert_eq!(heap.get(drawable).unwrap().class_descriptor(), "Landroid/graphics/drawable/Drawable;");
+        // XML file drawables now allocate VectorDrawable (AppCompat's
+        // abc_vector_test probe requires a vector drawable class).
+        assert_eq!(heap.get(drawable).unwrap().class_descriptor(), "Landroid/graphics/drawable/VectorDrawable;");
         assert_eq!(heap.get_instance_field(drawable, "mStrideResourceId").unwrap(), Value::Int(0x7f02_0000));
         assert_eq!(call(&registry, &mut heap, "Landroidx/core/content/ContextCompat;", "getDrawable",
             "(Landroid/content/Context;I)Landroid/graphics/drawable/Drawable;", &[context, Value::Int(0)])

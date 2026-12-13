@@ -10,3 +10,6 @@ crate-type = ["rlib", "staticlib"]
 [dependencies]
 stride-dex-inspector = { path = "../dex-inspector" }
 stride-dex-runtime = { path = "../dex-runtime" }
+
+[dev-dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }

@@ -270,8 +270,26 @@ fn context_theme(
     if let Some(theme) = env.get_object_field(context, "__stride_theme")?.as_object().filter(|id| *id != 0) {
         return Ok(theme);
     }
+    // A manifest that declares no android:theme (or one the table could not
+    // resolve) leaves default_theme 0. AppCompatActivity-based activities
+    // then fail their "use a Theme.AppCompat theme" check on real attribute
+    // lookups. Fall back to the app's own "AppTheme" style first (the
+    // conventional name from the Android Studio template) and then the
+    // support library's own "Theme.AppCompat" style so the theme map contains
+    // the attributes AppCompat resolves instead of being empty.
+    let mut style = catalog.default_theme();
+    if style == 0 {
+        let package = env.package_name().unwrap_or("");
+        for candidate in ["AppTheme", "Theme.AppCompat.Light", "Theme.AppCompat"] {
+            let resolved = catalog.identifier(candidate, "style", package);
+            if resolved != 0 && catalog.style(resolved).is_some() {
+                style = resolved;
+                break;
+            }
+        }
+    }
     let theme = new_object(env, THEME)?;
-    apply_style(env, theme, catalog.default_theme(), true)?;
+    apply_style(env, theme, style, true)?;
     env.set_object_field(context, "__stride_theme", Value::Object(theme))?;
     Ok(theme)
 }
