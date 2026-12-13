@@ -120,6 +120,21 @@ fn entries(heap: &ManagedHeap, object: u32) -> Result<Vec<(Value, Value)>, Strin
     Ok(ordered.into_iter().map(|(_, key, value)| (key, value)).collect())
 }
 
+/// LinkedHashMap(accessOrder=true): move a just-read entry to the
+/// most-recently-used end of the iteration order.
+fn touch_access_order(heap: &mut ManagedHeap, object: u32, identity: &str) -> Result<(), String> {
+    let access_order = match read(heap, object, "__stride_hashmap_access_order")? {
+        Some(Value::Int(1)) => true,
+        _ => return Ok(()),
+    };
+    if !access_order { return Ok(()); }
+    let next = counter(heap, object, NEXT)?;
+    heap.set_instance_field(object, &format!("{ORDER}{identity}"), Value::Int(next))
+        .map_err(heap_error)?;
+    heap.set_instance_field(object, NEXT, Value::Int(next.saturating_add(1))).map_err(heap_error)?;
+    Ok(())
+}
+
 fn clear(heap: &mut ManagedHeap, object: u32) -> Result<(), String> {
     for field in heap.instance_field_names(object).map_err(heap_error)? {
         if [VALUE, KEY, ORDER].iter().any(|prefix| field.starts_with(prefix)) {
@@ -227,7 +242,16 @@ pub(crate) fn invoke(
     let absent = Value::Object(0);
     let result = match (kind, name, prototype) {
         // `HashMap.<init>()V` keeps its dedicated interpreter intrinsic.
-        (_, "<init>", "(I)V" | "(IF)V") => {
+        (_, "<init>", "(I)V" | "(IF)V" | "(IFZ)V") => {
+            // LinkedHashMap(int, float, boolean accessOrder) is the LruCache
+            // constructor (androidx.collection). The access-order flag is kept
+            // so `get` can move entries to the most-recently-used position,
+            // which LruCache eviction depends on.
+            if prototype == "(IFZ)V" {
+                let access_order = i32::from(argument(3)?.as_int() != 0);
+                heap.set_instance_field(receiver, "__stride_hashmap_access_order", Value::Int(access_order))
+                    .map_err(heap_error)?;
+            }
             heap.set_instance_field(receiver, SIZE, Value::Int(0)).map_err(heap_error)?;
             None
         }
@@ -259,11 +283,18 @@ pub(crate) fn invoke(
         }
         (Kind::Map, "get", "(Ljava/lang/Object;)Ljava/lang/Object;") => {
             let identity = equality_key(heap, argument(1)?)?;
-            Some(read(heap, receiver, &format!("{VALUE}{identity}"))?.unwrap_or(absent))
+            let found = read(heap, receiver, &format!("{VALUE}{identity}"))?;
+            if found.is_some() {
+                touch_access_order(heap, receiver, &identity)?;
+            }
+            Some(found.unwrap_or(absent))
         }
         (Kind::Map, "getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;") => {
             let identity = equality_key(heap, argument(1)?)?;
             let found = read(heap, receiver, &format!("{VALUE}{identity}"))?;
+            if found.is_some() {
+                touch_access_order(heap, receiver, &identity)?;
+            }
             Some(match found { Some(value) => value, None => argument(2)? })
         }
         (Kind::Map, "containsKey", "(Ljava/lang/Object;)Z") => {
@@ -409,4 +440,41 @@ mod tests {
         assert_eq!(heap.get_instance_field(iterator, "__stride_arraylist_iterator_size").unwrap(), Value::Int(2));
         assert_eq!(heap.get_instance_field(iterator, "__stride_arraylist_iterator_entry_0").unwrap(), words[0]);
     }
+    #[test]
+    fn linked_hash_map_access_order_moves_read_entries_to_the_end() {
+        let mut heap = ManagedHeap::default();
+        let hierarchy = ClassHierarchy::new();
+        let map = heap.allocate_instance("Ljava/util/LinkedHashMap;")
+            .map_err(|e| format!("{:?}", e)).unwrap();
+        // LinkedHashMap(16, 0.75f, true)
+        let ap = [Value::Object(map), Value::Int(16), Value::Float(0.75), Value::Int(1)];
+        assert!(super::invoke(&mut heap, &hierarchy, "Ljava/util/LinkedHashMap;",
+            "<init>", "(IFZ)V", &ap).unwrap().is_some());
+        let key = |heap: &mut ManagedHeap, text: &str| {
+            Value::Object(heap.allocate_string(text).unwrap())
+        };
+        let mut put = |heap: &mut ManagedHeap, k: &str| {
+            let arguments = [Value::Object(map), key(heap, k), Value::Int(1)];
+            super::invoke(heap, &hierarchy, "Ljava/util/LinkedHashMap;",
+                "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", &arguments).unwrap();
+        };
+        put(&mut heap, "a");
+        put(&mut heap, "b");
+        put(&mut heap, "c");
+        // get("a") must move "a" to the most-recently-used position.
+        let arguments = [Value::Object(map), key(&mut heap, "a")];
+        super::invoke(&mut heap, &hierarchy, "Ljava/util/LinkedHashMap;",
+            "get", "(Ljava/lang/Object;)Ljava/lang/Object;", &arguments).unwrap();
+        let identity = |text: &str| format!("s{text}");
+        for prefix in ["__stride_hashmap_order_"] {
+            let a_order = heap.get_instance_field(map, &format!("{prefix}{}", identity("a"))).unwrap();
+            let b_order = heap.get_instance_field(map, &format!("{prefix}{}", identity("b"))).unwrap();
+            let c_order = heap.get_instance_field(map, &format!("{prefix}{}", identity("c"))).unwrap();
+            let (Value::Int(a), Value::Int(b), Value::Int(c)) = (a_order, b_order, c_order) else {
+                panic!("access orders must be ints");
+            };
+            assert!(a > b && a > c, "read entry 'a' must be the most recently used (a={a} b={b} c={c})");
+        }
+    }
+
 }

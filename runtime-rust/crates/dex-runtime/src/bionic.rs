@@ -1747,6 +1747,7 @@ impl Default for NativeLinker {
 const SHIM_PROVIDED_LIBRARIES: &[&str] = &[
     "libc.so", "libm.so", "libdl.so", "liblog.so", "libz.so", "libstdc++.so", "libandroid.so",
     "libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so", "libEGL.so", "libOpenSLES.so", "libjnigraphics.so",
+    "libmediandk.so",
 ];
 
 fn is_system_library_provided_by_shim(soname: &str) -> bool {
@@ -2564,6 +2565,7 @@ fn is_known_android_system_soname(soname: &str) -> bool {
             | "liblog.so"
             | "libz.so"
             | "libandroid.so"
+            | "libmediandk.so"
             | "libGLESv1_CM.so"
             | "libGLESv2.so"
             | "libOpenSLES.so"

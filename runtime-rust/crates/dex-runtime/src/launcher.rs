@@ -482,9 +482,12 @@ impl AndroidRuntime {
                         ),
                         Err(error) => {
                             failed_or_blocked.insert(soname.clone());
+                            let fault = process.take_guest_fault();
                             self.diagnostics.record_detailed(
                                 DiagnosticSeverity::RuntimeError, "NativeExecution", "SHARED_INITIALIZER_FAILED",
-                                &format!("Shared constructor execution failed for {}: {:?}", soname, error),
+                                &format!("Shared constructor execution failed for {}: {:?}{}",
+                                    soname, error,
+                                    fault.map(|context| format!(" | {context}")).unwrap_or_default()),
                                 None, Some("Do not continue this module's JNI startup after a constructor failure"),
                             );
                             continue;
@@ -504,9 +507,12 @@ impl AndroidRuntime {
                             Ok(None) => {},
                             Err(error) => {
                                 failed_or_blocked.insert(soname.clone());
+                                let fault = process.take_guest_fault();
                                 self.diagnostics.record_detailed(
                                     DiagnosticSeverity::RuntimeError, "NativeExecution", "SHARED_JNI_ONLOAD_FAILED",
-                                    &format!("Shared JNI_OnLoad failed for {}: {:?}", soname, error),
+                                    &format!("Shared JNI_OnLoad failed for {}: {:?}{}",
+                                        soname, error,
+                                        fault.map(|context| format!(" | {context}")).unwrap_or_default()),
                                     None, Some("Verify JNI version return and the guest JNI interface calls used by this library"),
                                 );
                                 continue;
@@ -779,7 +785,7 @@ impl AndroidRuntime {
 
         self.class_loader.initialize_class(
             &descriptor, &mut self.heap, &mut self.hierarchy, &mut self.monitors,
-            &mut self.jni, &mut self.static_fields, &[],
+            &mut self.jni, &mut self.static_fields, &[], Some(&self.diagnostics),
         ).map_err(|error| format!("Activity class initialization failed for {}: {}", descriptor, error))?;
 
         let method_map = self.class_loader.export_method_codes();
@@ -1802,6 +1808,7 @@ impl AndroidRuntime {
             &mut self.jni,
             &mut self.static_fields,
             &[],
+            Some(&self.diagnostics),
         ) {
             self.diagnostics.record_detailed(
                 DiagnosticSeverity::RuntimeError, "ClassInitializer", "CLASS_INITIALIZATION_FAILED",
@@ -4168,6 +4175,7 @@ mod managed_view_input_tests {
                 ("instructions".into(), crate::types::Value::Int(0x7f0e001c)),
             ]),
             instance_field_names: Vec::new(),
+            field_definitions: Vec::new(),
             direct_methods: Vec::new(),
             virtual_methods: Vec::new(),
         });

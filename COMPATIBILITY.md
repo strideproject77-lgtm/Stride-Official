@@ -28,12 +28,12 @@ Tier-ladder targets (docs/APP_TIER_LADDER.md) — all `unverified` until a devic
 
 | App | Package | Tier | Mode | State | Last evidence | Known blockers |
 |---|---|---|---|---|---|---|
-| Open Sudoku | `org.moire.opensudoku` (F-Droid) | 1 | JIT-less | `unverified` | none (no device session) | Untested on device |
-| Antimine | `dev.lucanlm.antimine` (F-Droid) | 1 | JIT-less | `unverified` | none | Untested on device |
-| Simple Solitaire Collection | `de.tobiasbielefeld.solitaire` (F-Droid) | 1 | JIT-less | `unverified` | none | Untested on device |
-| Lexica | `com.serwylo.lexica` (F-Droid) | 1 | JIT-less | `unverified` | none | Untested on device |
+| Open Sudoku | `org.moire.opensudoku` (F-Droid) | 1 | JIT-less | `broken` | 2026-12-13 device session: crashed in MainActivity `<init>` | `sun.misc.Unsafe` (`theUnsafe` reflection + `getObjectVolatile`), `_state$volatile` field reflection (fixed 2026-12-13: DEX field declarations now link into the hierarchy), `libmediandk.so` DT_NEEDED (fixed), androidx.graphics.path `JNI_OnLoad` null JavaVM table (fixed with SVC trampolines); needs device re-run |
+| Antimine | `dev.lucanlm.antimine` (F-Droid) | 1 | JIT-less | `broken` | 2026-12-13 device session: `MainActivity.<clinit>` NPE | Kotlin `ReflectionFactory` bootstrap needs a catchable `ClassNotFoundException` from `Class.forName` (fixed 2026-12-13); needs device re-run |
+| Simple Solitaire Collection | `de.tobiasbielefeld.solitaire` (F-Droid) | 1 | JIT-less | `broken` | 2026-12-13 device session: `GameSelector` onCreate crash | R8 dangling `Landroid/support/v7/app/g;->i()V` reference with no declaration (fixed 2026-12-13 as a warned no-op); needs device re-run |
+| Lexica | `com.serwylo.lexica` (F-Droid) | 1 | JIT-less | `broken` | 2026-12-13 device session: `MainMenuActivity` onCreate crash | `LinkedHashMap(int,float,boolean)` ctor + `AsyncTask.execute(Runnable)` (both fixed 2026-12-13); needs device re-run |
 | 2048 (Privacy Friendly) | `org.secuso.privacyfriendly2048` (F-Droid) | 1 | JIT-less | `unverified` | none | Untested on device |
-| Chess (jwtc) | `jwtc.android.chess` (F-Droid) | 1 | JIT-less | `unverified` | none | Untested on device |
+| Chess (jwtc) | `jwtc.android.chess` (F-Droid) | 1 | JIT-less | `broken` | 2026-12-13 device session: `start` constructor crash | `Collections.synchronizedMap` (fixed 2026-12-13); native `librust-chess-jni.so` constructor memory fault now records PC/registers for the next run; needs device re-run |
 | Vector Pinball | `com.dozingcatsoftware.bouncy` (F-Droid) | 2 | JIT-less | `unverified` | none | Untested on device |
 | Simon Tatham's Puzzles | `name.boyle.chris.sgtpuzzles` (F-Droid) | 2 | JIT-less | `unverified` | none | Untested on device |
 | DroidFish | `org.petero.droidfish` (F-Droid) | 2 | JIT-less | `unverified` | none | Untested on device |

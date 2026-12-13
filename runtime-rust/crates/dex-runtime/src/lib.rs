@@ -12,6 +12,7 @@ pub mod linkage_access;
 pub mod sync;
 pub mod exceptions;
 pub mod jni;
+pub mod jni_guest;
 pub mod native_symbols;
 pub mod font_metrics;
 pub mod framework;

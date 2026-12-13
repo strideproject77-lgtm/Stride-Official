@@ -523,6 +523,16 @@ fn build_invoke_arguments(
     Ok(args)
 }
 
+/// Outcome of raising a catchable exception from a framework intrinsic.
+#[derive(Debug)]
+enum RaisedException {
+    /// A try block in the current frame covers the raising PC; jump to the
+    /// handler with the exception as the pending move-exception value.
+    Caught { handler_pc: usize, exception: u32 },
+    /// No handler: unwind like the `throw` opcode does.
+    Uncaught(ThrownException),
+}
+
 impl<'a> ArtVm<'a> {
     pub fn new(
         heap: &'a mut ManagedHeap,
@@ -735,6 +745,89 @@ impl<'a> ArtVm<'a> {
             .or_else(|| self.static_fields.get(key).copied())
             .or_else(|| crate::framework_core::framework_static(&key.0, &key.1))
             .unwrap_or(Value::Int(0))
+    }
+
+    /// `sun.misc.Unsafe.theUnsafe` is a lazily materialized framework singleton:
+    /// kotlinx.coroutines/atomicfu read it through reflection before any Unsafe
+    /// intrinsic can run. The instance is stored in the static map so identity
+    /// stays stable across interpreter invocations.
+    fn get_or_allocate_unsafe_singleton(&mut self) -> Result<u32, String> {
+        let key = ("Lsun/misc/Unsafe;".to_owned(), "theUnsafe".to_owned());
+        if let Some(Value::Object(id)) = self.shared_static_fields.as_ref()
+            .and_then(|fields| fields.get(&key).copied())
+            .or_else(|| self.static_fields.get(&key).copied())
+        {
+            if id != 0 && self.heap.get(id).is_ok() {
+                return Ok(id);
+            }
+        }
+        let id = self.heap.allocate_instance("Lsun/misc/Unsafe;")
+            .map_err(|error| format!("sun.misc.Unsafe singleton allocation failed: {:?}", error))?;
+        self.write_static_field(key, Value::Object(id));
+        Ok(id)
+    }
+
+    /// Stable offset encoding for sun.misc.Unsafe field handles. Instance-field
+    /// offsets hash the bare field name (an object cannot hold two same-named
+    /// fields); static-field offsets hash class and name together.
+    fn unsafe_instance_offset(field_name: &str) -> i64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in format!("__stride_field_{field_name}").bytes() {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x1000_0000_01b3);
+        }
+        hash as i64
+    }
+
+    fn unsafe_static_offset(class_descriptor: &str, field_name: &str) -> i64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in format!("__stride_static_{class_descriptor}->{field_name}").bytes() {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x1000_0000_01b3);
+        }
+        hash as i64
+    }
+
+    /// Raise a catchable guest exception from a framework intrinsic. Java
+    /// libraries routinely catch reflective lookups (`Class.forName`,
+    /// `getDeclaredMethod`, `getDeclaredField`) to pick API-level fallbacks;
+    /// Kotlin's `ReflectionFactory` bootstrap relies on a catchable
+    /// `ClassNotFoundException` from `Class.forName`. Routing the failure
+    /// through the normal try/catch machinery instead of a hard interpreter
+    /// error keeps those apps' control flow intact.
+    fn raise_guest_exception(
+        &mut self,
+        class_descriptor: &str,
+        message: &str,
+        try_blocks: &[TryBlock],
+        pc: usize,
+        trace: &mut RuntimeStackTrace,
+        raising_class: &str,
+        raising_name: &str,
+        raising_proto: &str,
+    ) -> Result<RaisedException, String> {
+        let exception = self.heap.allocate_instance(class_descriptor)
+            .map_err(|error| format!("{} allocation failed: {:?}", class_descriptor, error))?;
+        let message_id = self.heap.allocate_string(message)
+            .map_err(|error| format!("{} message allocation failed: {:?}", class_descriptor, error))?;
+        self.heap.set_instance_field(exception, "detailMessage", Value::Object(message_id))
+            .map_err(|error| format!("{} message write failed: {:?}", class_descriptor, error))?;
+        for block in try_blocks.iter() {
+            if block.covers(pc) {
+                if let Some(target) = block.find_handler(class_descriptor, |thrown, caught| {
+                    self.hierarchy.is_assignable_from(thrown, caught)
+                }) {
+                    return Ok(RaisedException::Caught { handler_pc: target, exception });
+                }
+            }
+        }
+        trace.push_frame(raising_class, raising_name, raising_proto, pc);
+        Ok(RaisedException::Uncaught(ThrownException {
+            exception_object: exception,
+            class_descriptor: class_descriptor.to_owned(),
+            message: Some(message.to_owned()),
+            stack_trace: trace.clone(),
+        }))
     }
 
     fn write_static_field(&mut self, key: (String, String), value: Value) {
@@ -1213,6 +1306,12 @@ impl<'a> ArtVm<'a> {
         let try_blocks = &m.try_blocks;
         let (method_class, method_name, method_proto) =
             (m.class_descriptor.as_str(), m.name.as_str(), m.prototype.as_str());
+        // Intrinsic arms shadow `method_name`/`method_class` with lookup targets
+        // (e.g. getDeclaredMethod's reflected name); exception raising needs the
+        // executing frame's own identity, kept under dedicated names.
+        let raising_frame_class = method_class;
+        let raising_frame_name = method_name;
+        let raising_frame_proto = method_proto;
 
         if code_units.is_empty() {
             return Ok(InterpreterReport {
@@ -1994,6 +2093,9 @@ impl<'a> ArtVm<'a> {
                     // `Integer.TYPE` and friends are the primitive Class mirrors.
                     let val = match crate::framework_core::primitive_type_descriptor(&key.0, &key.1) {
                         Some(primitive) => Value::Object(self.get_or_create_class_mirror(primitive)?),
+                        None if key.0 == "Lsun/misc/Unsafe;" && key.1 == "theUnsafe" => {
+                            Value::Object(self.get_or_allocate_unsafe_singleton()?)
+                        }
                         None => match self.read_static_field(&key) {
                             Value::Int(0) if op == 0x62 && Self::looks_like_framework_enum_constant(&key.0, &key.1) => {
                                 Value::Object(self.framework_enum_constant(&key)?)
@@ -2871,7 +2973,8 @@ impl<'a> ArtVm<'a> {
                     {
                         let receiver = args.first().and_then(Value::as_object).filter(|id| *id != 0)
                             .ok_or_else(|| format!(
-                                "java.lang.NullPointerException: getClass receiver is null at PC {}", pc
+                                "java.lang.NullPointerException: getClass receiver is null at PC {} in {}->{}{}",
+                                pc, method_class, method_name, method_proto
                             ))?;
                         // Arrays must report "[<element>;" like Java, not the element class.
                         let descriptor = match self.heap.get(receiver)
@@ -2881,6 +2984,307 @@ impl<'a> ArtVm<'a> {
                         };
                         let mirror = self.get_or_create_class_mirror(&descriptor)?;
                         pending_result = Some(Value::Object(mirror));
+                        pc += 3;
+                        continue;
+                    }
+
+                    // sun.misc.Unsafe: kotlinx.coroutines/atomicfu resolve `theUnsafe`
+                    // through reflection and then drive atomics through these entry
+                    // points. Field offsets are name-hash handles (see
+                    // unsafe_instance_offset); the receiver is the framework
+                    // singleton, the target object is args[1]. A null target with a
+                    // static offset addresses the static field map instead.
+                    if target_method.is_none()
+                        && target_class == "Lsun/misc/Unsafe;"
+                        && matches!(
+                            (target_name, target_proto),
+                            ("objectFieldOffset", "(Ljava/lang/reflect/Field;)J")
+                                | ("staticFieldOffset", "(Ljava/lang/reflect/Field;)J")
+                                | ("staticFieldBase", "(Ljava/lang/reflect/Field;)Ljava/lang/Object;")
+                                | ("getObject", "(Ljava/lang/Object;J)Ljava/lang/Object;")
+                                | ("getObjectVolatile", "(Ljava/lang/Object;J)Ljava/lang/Object;")
+                                | ("putObject", "(Ljava/lang/Object;JLjava/lang/Object;)V")
+                                | ("putObjectVolatile", "(Ljava/lang/Object;JLjava/lang/Object;)V")
+                                | ("putOrderedObject", "(Ljava/lang/Object;JLjava/lang/Object;)V")
+                                | ("compareAndSwapObject", "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z")
+                                | ("getAndSetObject", "(Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;")
+                                | ("getInt", "(Ljava/lang/Object;J)I")
+                                | ("getIntVolatile", "(Ljava/lang/Object;J)I")
+                                | ("putInt", "(Ljava/lang/Object;JI)V")
+                                | ("putIntVolatile", "(Ljava/lang/Object;JI)V")
+                                | ("compareAndSwapInt", "(Ljava/lang/Object;JII)Z")
+                                | ("getAndAddInt", "(Ljava/lang/Object;JI)I")
+                                | ("getAndSetInt", "(Ljava/lang/Object;JI)I")
+                                | ("getLong", "(Ljava/lang/Object;J)J")
+                                | ("getLongVolatile", "(Ljava/lang/Object;J)J")
+                                | ("putLong", "(Ljava/lang/Object;JJ)V")
+                                | ("putLongVolatile", "(Ljava/lang/Object;JJ)V")
+                                | ("compareAndSwapLong", "(Ljava/lang/Object;JJJ)Z")
+                                | ("getAndAddLong", "(Ljava/lang/Object;JJ)J")
+                                | ("getAndSetLong", "(Ljava/lang/Object;JJ)J")
+                                | ("arrayBaseOffset", "(Ljava/lang/Class;)I")
+                                | ("arrayIndexScale", "(Ljava/lang/Class;)I")
+                                | ("pageSize", "()J")
+                                | ("addressSize", "()I")
+                                | ("allocateInstance", "(Ljava/lang/Class;)Ljava/lang/Object;")
+                        )
+                    {
+                        // Helper: read the field name/class carried by a reflect Field.
+                        let reflect_field_info = |heap: &crate::heap::ManagedHeap, field_id: Option<u32>| -> Result<Option<(String, String)>, String> {
+                            let Some(id) = field_id.filter(|id| *id != 0) else { return Ok(None) };
+                            let declaring = heap.get_string(
+                                heap.get_instance_field(id, "__stride_target_class")
+                                    .map_err(|e| format!("Unsafe Field class lookup failed: {e:?}"))?
+                                    .as_object().filter(|v| *v != 0).ok_or("Unsafe Field class is null")?,
+                            ).map_err(|e| format!("Unsafe Field class is not a String: {e:?}"))?.to_owned();
+                            let name = heap.get_string(
+                                heap.get_instance_field(id, "__stride_target_name")
+                                    .map_err(|e| format!("Unsafe Field name lookup failed: {e:?}"))?
+                                    .as_object().filter(|v| *v != 0).ok_or("Unsafe Field name is null")?,
+                            ).map_err(|e| format!("Unsafe Field name is not a String: {e:?}"))?.to_owned();
+                            Ok(Some((declaring, name)))
+                        };
+                        // Resolve the current value behind an (object, offset) pair.
+                        let resolve_offset = |vm: &Self, target: Value, offset: i64| -> Result<Option<(String, Value)>, String> {
+                            match target.as_object().filter(|id| *id != 0) {
+                                Some(object) => {
+                                    let names = vm.heap.instance_field_names(object)
+                                        .map_err(|e| format!("Unsafe target field enumeration failed: {e:?}"))?;
+                                    for name in names {
+                                        if Self::unsafe_instance_offset(&name) == offset {
+                                            let value = vm.heap.get_instance_field(object, &name)
+                                                .map_err(|e| format!("Unsafe field {name} read failed: {e:?}"))?;
+                                            return Ok(Some((name, value)));
+                                        }
+                                    }
+                                    Ok(None)
+                                }
+                                None => {
+                                    let keys: Vec<(String, String)> = vm.static_fields.keys().cloned()
+                                        .chain(vm.shared_static_fields.iter().flat_map(|fields| fields.keys().cloned()))
+                                        .collect();
+                                    for key in keys {
+                                        if Self::unsafe_static_offset(&key.0, &key.1) == offset {
+                                            let value = vm.read_static_field(&key);
+                                            return Ok(Some((format!("{}->{}", key.0, key.1), value)));
+                                        }
+                                    }
+                                    Ok(None)
+                                }
+                            }
+                        };
+                        let write_offset = |vm: &mut Self, target: Value, offset: i64, value: Value| -> Result<bool, String> {
+                            match target.as_object().filter(|id| *id != 0) {
+                                Some(object) => {
+                                    let names = vm.heap.instance_field_names(object)
+                                        .map_err(|e| format!("Unsafe target field enumeration failed: {e:?}"))?;
+                                    for name in names {
+                                        if Self::unsafe_instance_offset(&name) == offset {
+                                            vm.heap.set_instance_field(object, &name, value)
+                                                .map_err(|e| format!("Unsafe field {name} write failed: {e:?}"))?;
+                                            return Ok(true);
+                                        }
+                                    }
+                                    Ok(false)
+                                }
+                                None => {
+                                    let keys: Vec<(String, String)> = vm.static_fields.keys().cloned()
+                                        .chain(vm.shared_static_fields.iter().flat_map(|fields| fields.keys().cloned()))
+                                        .collect();
+                                    for key in keys {
+                                        if Self::unsafe_static_offset(&key.0, &key.1) == offset {
+                                            vm.write_static_field(key, value);
+                                            return Ok(true);
+                                        }
+                                    }
+                                    Ok(false)
+                                }
+                            }
+                        };
+                        let long_argument = |index: usize| -> Result<i64, String> {
+                            args.get(index).map(|value| value.as_long())
+                                .ok_or_else(|| format!("Unsafe.{} missing argument {index}", target_name))
+                        };
+                        let same_reference = |left: Value, right: Value| -> bool {
+                            let normalize = |value: Value| match value {
+                                Value::Object(0) => Value::Null,
+                                other => other,
+                            };
+                            normalize(left) == normalize(right)
+                        };
+                        match target_name {
+                            "objectFieldOffset" | "staticFieldOffset" => {
+                                let Some((declaring, name)) = reflect_field_info(self.heap, args.get(1).and_then(Value::as_object))?
+                                    else { return Err(format!(
+                                        "sun.misc.Unsafe.{} received a null or non-reflect Field at PC {}", target_name, pc)); };
+                                let offset = if target_name == "staticFieldOffset" {
+                                    Self::unsafe_static_offset(&declaring, &name)
+                                } else {
+                                    Self::unsafe_instance_offset(&name)
+                                };
+                                pending_result = Some(Value::Long(offset));
+                            }
+                            "staticFieldBase" => {
+                                pending_result = Some(Value::Null);
+                            }
+                            "arrayBaseOffset" => pending_result = Some(Value::Int(0)),
+                            "arrayIndexScale" => pending_result = Some(Value::Int(1)),
+                            "pageSize" => pending_result = Some(Value::Long(4096)),
+                            "addressSize" => pending_result = Some(Value::Int(8)),
+                            "allocateInstance" => {
+                                let class_argument = args.get(1).and_then(Value::as_object).filter(|id| *id != 0)
+                                    .ok_or_else(|| format!("Unsafe.allocateInstance class is null at PC {}", pc))?;
+                                let descriptor = self.represented_class_descriptor(class_argument)?;
+                                let instance = self.heap.allocate_instance(&descriptor)
+                                    .map_err(|error| format!("Unsafe.allocateInstance allocation failed: {:?}", error))?;
+                                pending_result = Some(Value::Object(instance));
+                            }
+                            "getObject" | "getObjectVolatile" => {
+                                let offset = long_argument(2)?;
+                                match resolve_offset(self, *args.get(1).unwrap_or(&Value::Null), offset)? {
+                                    Some((_, value)) => pending_result = Some(value),
+                                    None => return Err(format!(
+                                        "sun.misc.Unsafe.{} could not resolve offset {:#x} at PC {}",
+                                        target_name, offset, pc)),
+                                }
+                            }
+                            "putObject" | "putObjectVolatile" | "putOrderedObject" => {
+                                let offset = long_argument(2)?;
+                                let value = *args.get(3).unwrap_or(&Value::Null);
+                                if !write_offset(self, *args.get(1).unwrap_or(&Value::Null), offset, value)? {
+                                    return Err(format!(
+                                        "sun.misc.Unsafe.{} could not resolve offset {:#x} at PC {}",
+                                        target_name, offset, pc));
+                                }
+                                pending_result = None;
+                            }
+                            "compareAndSwapObject" => {
+                                let offset = long_argument(2)?;
+                                let expect = *args.get(3).unwrap_or(&Value::Null);
+                                let update = *args.get(4).unwrap_or(&Value::Null);
+                                let swapped = match resolve_offset(self, *args.get(1).unwrap_or(&Value::Null), offset)? {
+                                    Some((_, current)) if same_reference(current, expect) => {
+                                        write_offset(self, *args.get(1).unwrap_or(&Value::Null), offset, update)?;
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                pending_result = Some(Value::Int(i32::from(swapped)));
+                            }
+                            "getAndSetObject" => {
+                                let offset = long_argument(2)?;
+                                let update = *args.get(3).unwrap_or(&Value::Null);
+                                match resolve_offset(self, *args.get(1).unwrap_or(&Value::Null), offset)? {
+                                    Some((_, current)) => {
+                                        write_offset(self, *args.get(1).unwrap_or(&Value::Null), offset, update)?;
+                                        pending_result = Some(current);
+                                    }
+                                    None => return Err(format!(
+                                        "sun.misc.Unsafe.getAndSetObject could not resolve offset {:#x} at PC {}", offset, pc)),
+                                }
+                            }
+                            "getInt" | "getIntVolatile" => {
+                                let offset = long_argument(2)?;
+                                match resolve_offset(self, *args.get(1).unwrap_or(&Value::Null), offset)? {
+                                    Some((_, value)) => pending_result = Some(Value::Int(value.as_int())),
+                                    None => return Err(format!(
+                                        "sun.misc.Unsafe.{} could not resolve offset {:#x} at PC {}",
+                                        target_name, offset, pc)),
+                                }
+                            }
+                            "putInt" | "putIntVolatile" => {
+                                let offset = long_argument(2)?;
+                                let value = args.get(3).map(Value::as_int).unwrap_or(0);
+                                if !write_offset(self, *args.get(1).unwrap_or(&Value::Null), offset, Value::Int(value))? {
+                                    return Err(format!(
+                                        "sun.misc.Unsafe.{} could not resolve offset {:#x} at PC {}",
+                                        target_name, offset, pc));
+                                }
+                                pending_result = None;
+                            }
+                            "compareAndSwapInt" => {
+                                let offset = long_argument(2)?;
+                                let expect = args.get(3).map(Value::as_int).unwrap_or(0);
+                                let update = args.get(4).map(Value::as_int).unwrap_or(0);
+                                let swapped = match resolve_offset(self, *args.get(1).unwrap_or(&Value::Null), offset)? {
+                                    Some((_, Value::Int(current))) if current == expect => {
+                                        write_offset(self, *args.get(1).unwrap_or(&Value::Null), offset, Value::Int(update))?;
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                pending_result = Some(Value::Int(i32::from(swapped)));
+                            }
+                            "getAndAddInt" | "getAndSetInt" => {
+                                let offset = long_argument(2)?;
+                                let operand = args.get(3).map(Value::as_int).unwrap_or(0);
+                                match resolve_offset(self, *args.get(1).unwrap_or(&Value::Null), offset)? {
+                                    Some((_, Value::Int(current))) => {
+                                        let next = if target_name == "getAndAddInt" {
+                                            current.wrapping_add(operand)
+                                        } else {
+                                            operand
+                                        };
+                                        write_offset(self, *args.get(1).unwrap_or(&Value::Null), offset, Value::Int(next))?;
+                                        pending_result = Some(Value::Int(current));
+                                    }
+                                    other => return Err(format!(
+                                        "sun.misc.Unsafe.{} could not resolve int offset {:#x} ({:?}) at PC {}",
+                                        target_name, offset, other.map(|(_, v)| v), pc)),
+                                }
+                            }
+                            "getLong" | "getLongVolatile" => {
+                                let offset = long_argument(2)?;
+                                match resolve_offset(self, *args.get(1).unwrap_or(&Value::Null), offset)? {
+                                    Some((_, value)) => pending_result = Some(Value::Long(value.as_long())),
+                                    None => return Err(format!(
+                                        "sun.misc.Unsafe.{} could not resolve offset {:#x} at PC {}",
+                                        target_name, offset, pc)),
+                                }
+                            }
+                            "putLong" | "putLongVolatile" => {
+                                let offset = long_argument(2)?;
+                                let value = args.get(3).map(Value::as_long).unwrap_or(0);
+                                if !write_offset(self, *args.get(1).unwrap_or(&Value::Null), offset, Value::Long(value))? {
+                                    return Err(format!(
+                                        "sun.misc.Unsafe.{} could not resolve offset {:#x} at PC {}",
+                                        target_name, offset, pc));
+                                }
+                                pending_result = None;
+                            }
+                            "compareAndSwapLong" => {
+                                let offset = long_argument(2)?;
+                                let expect = args.get(3).map(Value::as_long).unwrap_or(0);
+                                let update = args.get(4).map(Value::as_long).unwrap_or(0);
+                                let swapped = match resolve_offset(self, *args.get(1).unwrap_or(&Value::Null), offset)? {
+                                    Some((_, Value::Long(current))) if current == expect => {
+                                        write_offset(self, *args.get(1).unwrap_or(&Value::Null), offset, Value::Long(update))?;
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                pending_result = Some(Value::Int(i32::from(swapped)));
+                            }
+                            "getAndAddLong" | "getAndSetLong" => {
+                                let offset = long_argument(2)?;
+                                let operand = args.get(3).map(Value::as_long).unwrap_or(0);
+                                match resolve_offset(self, *args.get(1).unwrap_or(&Value::Null), offset)? {
+                                    Some((_, Value::Long(current))) => {
+                                        let next = if target_name == "getAndAddLong" {
+                                            current.wrapping_add(operand)
+                                        } else {
+                                            operand
+                                        };
+                                        write_offset(self, *args.get(1).unwrap_or(&Value::Null), offset, Value::Long(next))?;
+                                        pending_result = Some(Value::Long(current));
+                                    }
+                                    other => return Err(format!(
+                                        "sun.misc.Unsafe.{} could not resolve long offset {:#x} ({:?}) at PC {}",
+                                        target_name, offset, other.map(|(_, v)| v), pc)),
+                                }
+                            }
+                            _ => unreachable!("Unsafe signature checked above"),
+                        }
                         pc += 3;
                         continue;
                     }
@@ -3127,7 +3531,34 @@ impl<'a> ArtVm<'a> {
                         let binary_name = self.heap.get_string(name_id)
                             .map_err(|error| format!("{} name is not a String at PC {}: {:?}", target_name, pc, error))?
                             .to_owned();
-                        let mirror = self.resolve_class_mirror_from_name(&binary_name, pc)?;
+                        // Class.forName failures must be catchable ClassNotFoundExceptions:
+                        // Kotlin's ReflectionFactory bootstrap and every API-level
+                        // compat shim wraps forName in try/catch. A hard error here
+                        // would abort class initialization instead of taking the
+                        // library's fallback path.
+                        let mirror = match self.resolve_class_mirror_from_name(&binary_name, pc) {
+                            Ok(mirror) => mirror,
+                            Err(_) => {
+                                let message = format!("java.lang.ClassNotFoundException: {binary_name}");
+                                match self.raise_guest_exception(
+                                    "Ljava/lang/ClassNotFoundException;",
+                                    &message, try_blocks, pc, trace,
+                                    method_class, method_name, method_proto,
+                                )? {
+                                    RaisedException::Caught { handler_pc, exception } => {
+                                        pending_exception = Some(exception);
+                                        pc = handler_pc;
+                                        continue;
+                                    }
+                                    RaisedException::Uncaught(thrown) => {
+                                        return Ok(InterpreterReport {
+                                            stop_reason: ExecutionStopReason::UncaughtException(thrown),
+                                            steps_executed: steps,
+                                        });
+                                    }
+                                }
+                            }
+                        };
                         pending_result = Some(Value::Object(mirror));
                         pc += 3;
                         continue;
@@ -3352,11 +3783,29 @@ impl<'a> ArtVm<'a> {
                                     Some("Check the reflected class, method name and parameter types against the loaded DEX declarations"),
                                 );
                             }
-                            return Err(format!(
-                                "java.lang.NoSuchMethodException: {}.{}({}) at PC {}",
+                            // NoSuchMethodException is a normal, catchable lookup
+                            // failure: API-level compat shims catch it to pick
+                            // fallback implementations.
+                            let message = format!("java.lang.NoSuchMethodException: {}.{}({})",
                                 class_descriptor_to_java_name(&descriptor), method_name,
-                                parameter_descriptors.join(""), pc
-                            ));
+                                parameter_descriptors.join(""));
+                            match self.raise_guest_exception(
+                                "Ljava/lang/NoSuchMethodException;",
+                                &message, try_blocks, pc, trace,
+                                raising_frame_class, raising_frame_name, raising_frame_proto,
+                            )? {
+                                RaisedException::Caught { handler_pc, exception } => {
+                                    pending_exception = Some(exception);
+                                    pc = handler_pc;
+                                    continue;
+                                }
+                                RaisedException::Uncaught(thrown) => {
+                                    return Ok(InterpreterReport {
+                                        stop_reason: ExecutionStopReason::UncaughtException(thrown),
+                                        steps_executed: steps,
+                                    });
+                                }
+                            }
                         };
                         let method = self.allocate_reflect_method(&declaring, &method_name, &prototype, access_flags)?;
                         pending_result = Some(Value::Object(method));
@@ -3453,10 +3902,28 @@ impl<'a> ArtVm<'a> {
                                     Some("Check the reflected class and field name against the loaded DEX declarations"),
                                 );
                             }
-                            return Err(format!(
-                                "java.lang.NoSuchFieldException: {}.{} at PC {}",
-                                class_descriptor_to_java_name(&descriptor), field_name, pc
-                            ));
+                            // NoSuchFieldException is catchable: atomicfu's
+                            // fallback chains and serialization libraries catch
+                            // it before switching strategies.
+                            let message = format!("java.lang.NoSuchFieldException: {}.{}",
+                                class_descriptor_to_java_name(&descriptor), field_name);
+                            match self.raise_guest_exception(
+                                "Ljava/lang/NoSuchFieldException;",
+                                &message, try_blocks, pc, trace,
+                                raising_frame_class, raising_frame_name, raising_frame_proto,
+                            )? {
+                                RaisedException::Caught { handler_pc, exception } => {
+                                    pending_exception = Some(exception);
+                                    pc = handler_pc;
+                                    continue;
+                                }
+                                RaisedException::Uncaught(thrown) => {
+                                    return Ok(InterpreterReport {
+                                        stop_reason: ExecutionStopReason::UncaughtException(thrown),
+                                        steps_executed: steps,
+                                    });
+                                }
+                            }
                         };
                         let field = self.allocate_reflect_field(&declaring, &field_name, &field_type, access_flags, is_static)?;
                         pending_result = Some(Value::Object(field));
@@ -3776,7 +4243,11 @@ impl<'a> ArtVm<'a> {
                             .map_err(|error| format!("Field.get static lookup failed at PC {}: {:?}", pc, error))?
                             .as_int() != 0;
                         let raw = if is_static {
-                            self.read_static_field(&(declaring, field_name))
+                            if declaring == "Lsun/misc/Unsafe;" && field_name == "theUnsafe" {
+                                Value::Object(self.get_or_allocate_unsafe_singleton()?)
+                            } else {
+                                self.read_static_field(&(declaring, field_name))
+                            }
                         } else {
                             let object = args.get(1).and_then(Value::as_object)
                                 .filter(|id| *id != 0)
@@ -4826,6 +5297,38 @@ impl<'a> ArtVm<'a> {
                         continue;
                     }
 
+                    // java.util.Collections synchronized/unmodifiable wrapper family.
+                    // The runtime executes one managed thread, so the synchronized
+                    // views can be the backing collection itself; androidx
+                    // FragmentManagerViewModel (Collections.synchronizedMap(new
+                    // HashMap())) is the notable launcher-path caller.
+                    if target_method.is_none()
+                        && target_class == "Ljava/util/Collections;"
+                        && matches!(
+                            (target_name, target_proto),
+                            ("synchronizedMap", "(Ljava/util/Map;)Ljava/util/Map;")
+                                | ("synchronizedList", "(Ljava/util/List;)Ljava/util/List;")
+                                | ("synchronizedSet", "(Ljava/util/Set;)Ljava/util/Set;")
+                                | ("synchronizedCollection", "(Ljava/util/Collection;)Ljava/util/Collection;")
+                                | ("unmodifiableMap", "(Ljava/util/Map;)Ljava/util/Map;")
+                                | ("unmodifiableList", "(Ljava/util/List;)Ljava/util/List;")
+                                | ("unmodifiableSet", "(Ljava/util/Set;)Ljava/util/Set;")
+                                | ("unmodifiableCollection", "(Ljava/util/Collection;)Ljava/util/Collection;")
+                        )
+                    {
+                        let wrapped = *args.first().ok_or_else(|| format!(
+                            "Collections.{} received no argument at PC {}",
+                            target_name, pc
+                        ))?;
+                        pending_result = Some(if matches!(wrapped, Value::Null | Value::Object(0)) {
+                            Value::Null
+                        } else {
+                            wrapped
+                        });
+                        pc += 3;
+                        continue;
+                    }
+
                     // Managed ArrayList subset used by AndroidX lifecycle state
                     // stacks. Entries are indexed by position and shifted/compacted
                     // on insertion/removal; all signatures are exact and bounds-checked.
@@ -5024,18 +5527,22 @@ impl<'a> ArtVm<'a> {
                             pc += 3;
                             continue;
                         }
-                        // Last-resort compatibility shim: an unresolved void method on a
-                        // loaded app-bundled class whose receiver chain reaches an
-                        // Android Activity. Real Android never reaches this state —
-                        // the method exists in the app's own DEX — so here resolution
-                        // lost the declaring superclass (e.g. proguard-renamed
-                        // support-v7 base classes like `Landroid/support/v7/app/g;->i()V`).
-                        // A no-op keeps the app alive instead of crashing onCreate.
+                        // Last-resort compatibility shim: an unresolved void method whose
+                        // receiver inherits from an unresolvable class. Real Android never
+                        // reaches this state — the method exists in the app's own DEX — so
+                        // here resolution lost the declaring superclass. Two shapes exist:
+                        // (a) the receiver chain reaches an Android Activity/Application/
+                        // Service whose proguard-renamed support-v7 base lost a method, or
+                        // (b) the receiver's chain contains the unresolved target class
+                        // itself (a delegate whose base class was stripped, e.g. Simple
+                        // Solitaire's `b.b` extending the removed `android.support.v7.app.g`
+                        // and inheriting `g;->i()V` from it). A no-op keeps the app alive
+                        // instead of crashing onCreate.
                         if native_handler.is_none()
                             && target_proto == "()V"
-                            && self.hierarchy.get_class(target_class).is_some()
                         {
                             let mut compat = false;
+                            let mut superclass_gap = false;
                             if let Some(receiver) = args.first().and_then(Value::as_object).filter(|id| *id != 0) {
                                 if let Ok(receiver_object) = self.heap.get(receiver) {
                                     let mut owner: Option<String> =
@@ -5048,6 +5555,13 @@ impl<'a> ArtVm<'a> {
                                             compat = true;
                                             break;
                                         }
+                                        if current == target_class && self.hierarchy.get_class(&current).is_none() {
+                                            // The receiver's inheritance chain passes through
+                                            // the very class we failed to resolve: the method
+                                            // body was lost together with its declaring base.
+                                            superclass_gap = true;
+                                            break;
+                                        }
                                         owner = self.hierarchy.get_class(&current)
                                             .and_then(|class| class.superclass_descriptor.as_deref())
                                             .map(str::to_owned)
@@ -5056,19 +5570,50 @@ impl<'a> ArtVm<'a> {
                                     }
                                 }
                             }
-                            if compat {
+                            if compat || superclass_gap {
                                 if let Some(diagnostics) = self.diagnostics {
                                     diagnostics.record_detailed(
                                         DiagnosticSeverity::Warning,
                                         "Compatibility",
                                         "COMPAT_VOID_NOOP",
-                                        "Unresolved no-arg void method on an Activity-derived receiver completed as a no-op",
+                                        if superclass_gap {
+                                            "Unresolved no-arg void method inherited from a stripped superclass completed as a no-op"
+                                        } else {
+                                            "Unresolved no-arg void method on an Activity-derived receiver completed as a no-op"
+                                        },
                                         Some(&format!(
                                             "target={}->{}{} caller={}->{}{} pc={}",
                                             target_class, target_name, target_proto,
                                             method_class, method_name, method_proto, pc
                                         )),
                                         Some("The declaring superclass was lost during resolution (typical for obfuscated support-v7 bases); guest execution continues"),
+                                    );
+                                }
+                                pending_result = None;
+                                pc += 3;
+                                continue;
+                            }
+                            // Final compatibility fallback: an unresolved no-arg void
+                            // method with no matching declaration anywhere in the
+                            // receiver's chain. R8 keeps dangling `()V` references for
+                            // call sites it proved unreachable on real Android (Simple
+                            // Solitaire's `Landroid/support/v7/app/g;->i()V`); when the
+                            // emulated path reaches one, the only honest options are a
+                            // NoSuchMethodError crash or a warned no-op. Keep the app
+                            // alive and record the divergence.
+                            if args.first().and_then(Value::as_object).filter(|id| *id != 0).is_some() {
+                                if let Some(diagnostics) = self.diagnostics {
+                                    diagnostics.record_detailed(
+                                        DiagnosticSeverity::Warning,
+                                        "Compatibility",
+                                        "COMPAT_VOID_NOOP",
+                                        "Unresolved no-arg void method with no declaration in the receiver's chain completed as a no-op",
+                                        Some(&format!(
+                                            "target={}->{}{} caller={}->{}{} pc={}",
+                                            target_class, target_name, target_proto,
+                                            method_class, method_name, method_proto, pc
+                                        )),
+                                        Some("Typical for R8 dead-code references that real Android never executes; guest execution continues"),
                                     );
                                 }
                                 pending_result = None;
@@ -8128,12 +8673,21 @@ mod tests {
         let model_mirror = vm.get_or_create_class_mirror("Ltest/Model;").unwrap();
         let name = vm.heap.allocate_string("subtract").unwrap();
         let empty_params = vm.heap.allocate_array("[Ljava/lang/Class;", 0).unwrap();
-        let error = vm.execute_method(
+        // Missing reflective methods fail as catchable guest NoSuchMethodException
+        // reports (unwinding like a `throw`) so API-level compat shims can catch
+        // them and pick fallback implementations.
+        let report = vm.execute_method(
             1,
             &[Value::Object(model_mirror), Value::Object(name), Value::Object(empty_params)],
             32,
-        ).expect_err("missing reflected methods must fail closed");
-        assert!(error.contains("NoSuchMethodException"), "unexpected error: {}", error);
+        ).expect("missing reflected methods must complete as a guest exception");
+        match report.stop_reason {
+            ExecutionStopReason::UncaughtException(exception) => {
+                assert_eq!(exception.class_descriptor, "Ljava/lang/NoSuchMethodException;");
+                assert!(exception.message.unwrap().contains("NoSuchMethodException"));
+            }
+            other => panic!("missing reflected method must raise NoSuchMethodException, got {:?}", other),
+        }
     }
 
     #[test]
@@ -8233,6 +8787,273 @@ mod tests {
             "the carried invoke-site validation must survive the round trip"
         );
     }
+    #[test]
+    fn class_for_name_failure_is_catchable_class_not_found() {
+        // try { Class.forName("no.Such.Class") } catch (ClassNotFoundException) { return 1; } return 0;
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let body = MethodCode {
+            class_descriptor: "Ltest/Reflective;".into(),
+            name: "probe".into(),
+            prototype: "(Ljava/lang/String;)I".into(),
+            // pc0: invoke-static {v0}, Class.forName
+            // pc3: move-result-object v1
+            // pc4: const/4 v0, #0
+            // pc5: return v0
+            // pc6: const/4 v0, #1   <- catch handler
+            // pc7: return v0
+            code_units: vec![
+                0x1071, 0x0000, 0x0001,
+                0x010c,
+                0x0012,
+                0x000f,
+                0x1012,
+                0x000f,
+            ],
+            registers_size: 2,
+            ins_size: 1,
+            try_blocks: vec![TryBlock {
+                start_pc: 0,
+                end_pc: 3,
+                handlers: vec![crate::exceptions::CatchHandler {
+                    catch_type: Some("Ljava/lang/ClassNotFoundException;".into()),
+                    target_pc: 6,
+                }],
+            }],
+        };
+        let method_map: HashMap<u32, MethodCode> = [(1u32, body)].into_iter().collect();
+        let references = vec![reference("Ljava/lang/Class;", "forName", "(Ljava/lang/String;)Ljava/lang/Class;")];
+        let lookup: HashMap<(String, String, String), u32> = HashMap::new();
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &method_map, &[]);
+        vm.attach_method_resolver(&references, &lookup);
+        let name = vm.heap.allocate_string("no.Such.Class").unwrap();
+        let report = vm.execute_method(1, &[Value::Object(name)], 64).expect("forName probe");
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Int(1)) => {}
+            other => panic!("ClassNotFoundException should be caught by the handler, got {:?}", other),
+        }
+        // Without a covering handler the same failure unwinds as a guest
+        // ClassNotFoundException instead of a hard interpreter error.
+        let mut body_uncaught = MethodCode {
+            try_blocks: vec![],
+            ..method_map.get(&1).unwrap().clone()
+        };
+        body_uncaught.code_units = vec![0x1071, 0x0000, 0x0001, 0x010c, 0x000f];
+        body_uncaught.prototype = "(Ljava/lang/String;)Ljava/lang/Class;".into();
+        let method_map2: HashMap<u32, MethodCode> = [(2u32, body_uncaught)].into_iter().collect();
+        let references2 = vec![reference("Ljava/lang/Class;", "forName", "(Ljava/lang/String;)Ljava/lang/Class;")];
+        let mut vm2 = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &method_map2, &[]);
+        let empty_lookup: HashMap<(String, String, String), u32> = HashMap::new();
+        vm2.attach_method_resolver(&references2, &empty_lookup);
+        let name2 = vm2.heap.allocate_string("also.Missing").unwrap();
+        let report2 = vm2.execute_method(2, &[Value::Object(name2)], 64).expect("forName probe 2");
+        match report2.stop_reason {
+            ExecutionStopReason::UncaughtException(exception) => {
+                assert_eq!(exception.class_descriptor, "Ljava/lang/ClassNotFoundException;");
+            }
+            other => panic!("expected an uncaught ClassNotFoundException, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn collections_synchronized_family_returns_backing_collection() {
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let body = MethodCode {
+            class_descriptor: "Ltest/Collections;".into(),
+            name: "wrap".into(),
+            prototype: "(Ljava/util/Map;)Ljava/util/Map;".into(),
+            // invoke-static {v1}, Collections.synchronizedMap; move-result-object v0; return-object v0
+            code_units: vec![0x1071, 0x0000, 0x0001, 0x000c, 0x0011],
+            registers_size: 2,
+            ins_size: 1,
+            try_blocks: vec![],
+        };
+        let method_map: HashMap<u32, MethodCode> = [(1u32, body)].into_iter().collect();
+        let references = vec![reference(
+            "Ljava/util/Collections;",
+            "synchronizedMap",
+            "(Ljava/util/Map;)Ljava/util/Map;",
+        )];
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &method_map, &[]);
+        let empty_lookup: HashMap<(String, String, String), u32> = HashMap::new();
+        vm.attach_method_resolver(&references, &empty_lookup);
+        let map = vm.heap.allocate_instance("Ljava/util/LinkedHashMap;").unwrap();
+        let report = vm.execute_method(1, &[Value::Object(map)], 16).expect("synchronizedMap");
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(returned)) => {
+                assert_eq!(returned, map, "single-threaded runtime returns the backing map itself");
+            }
+            other => panic!("synchronizedMap should pass the map through, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn unsafe_singleton_reflection_and_compare_and_swap_round_trip() {
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        let mut atom = crate::hierarchy::RuntimeClass::new("Ltest/Atom;", Some("Ljava/lang/Object;"));
+        atom.fields.insert("_state$volatile".into(), stride_dex_inspector::classes::FieldDefinition {
+            field_index: 0,
+            name: "_state$volatile".into(),
+            field_type: "Ljava/lang/Object;".into(),
+            access_flags: 0x0002,
+            is_static: false,
+            initial_int_value: None,
+        });
+        hierarchy.register_class(atom);
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+
+        // Caller 1: theUnsafe through reflection:
+        //   Class.getDeclaredField("theUnsafe") -> Field.get(null) -> Unsafe instance.
+        let reflective = MethodCode {
+            class_descriptor: "Ltest/UnsafeUser;".into(),
+            name: "acquire".into(),
+            prototype: "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Object;".into(),
+            // Incoming args land in the highest registers: v2 = Class mirror,
+            // v3 = field-name string (registers_size 4, ins 2).
+            // pc0: invoke-virtual {v2, v3}, Class.getDeclaredField
+            // pc3: move-result-object v0
+            // pc4: invoke-virtual {v0, v1}, Field.get(null)
+            // pc7: move-result-object v0
+            // pc8: return-object v0
+            code_units: vec![
+                0x206e, 0x0000, 0x0032,
+                0x000c,
+                0x206e, 0x0001, 0x0010,
+                0x000c,
+                0x0011,
+            ],
+            registers_size: 4,
+            ins_size: 2,
+            try_blocks: vec![],
+        };
+        // Caller 2: compareAndSwapObject {unsafe, atom, offset, expect, update}.
+        let cas = MethodCode {
+            class_descriptor: "Ltest/UnsafeUser;".into(),
+            name: "cas".into(),
+            prototype: "(Lsun/misc/Unsafe;Ltest/Atom;JLjava/lang/Object;Ljava/lang/Object;)Z".into(),
+            // pc0: invoke-virtual/range {v0..v5}, Unsafe.compareAndSwapObject
+            // pc3: move-result v0
+            // pc4: return v0
+            code_units: vec![0x0674, 0x0002, 0x0000, 0x000a, 0x000f],
+            registers_size: 6,
+            ins_size: 6,
+            try_blocks: vec![],
+        };
+        let method_map: HashMap<u32, MethodCode> = [
+            (1u32, reflective),
+            (2u32, cas),
+        ].into_iter().collect();
+        let references = vec![
+            reference("Ljava/lang/Class;", "getDeclaredField", "(Ljava/lang/String;)Ljava/lang/reflect/Field;"),
+            reference("Ljava/lang/reflect/Field;", "get", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+            reference("Lsun/misc/Unsafe;", "compareAndSwapObject", "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z"),
+        ];
+        let lookup: HashMap<(String, String, String), u32> = HashMap::new();
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &method_map, &[]);
+        vm.attach_method_resolver(&references, &lookup);
+
+        // 1. Reflective theUnsafe read returns a stable Unsafe singleton.
+        let unsafe_mirror = vm.get_or_create_class_mirror("Lsun/misc/Unsafe;").unwrap();
+        let field_name = vm.heap.allocate_string("theUnsafe").unwrap();
+        let report = vm.execute_method(1, &[Value::Object(unsafe_mirror), Value::Object(field_name)], 64)
+            .expect("theUnsafe reflection");
+        let unsafe_id = match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(id)) => id,
+            other => panic!("theUnsafe reflection failed: {:?}", other),
+        };
+        assert_ne!(unsafe_id, 0);
+        assert_eq!(
+            vm.heap.get(unsafe_id).unwrap().class_descriptor(),
+            "Lsun/misc/Unsafe;",
+            "theUnsafe must be a sun.misc.Unsafe instance"
+        );
+        let report_again = vm.execute_method(1, &[Value::Object(unsafe_mirror), Value::Object(field_name)], 64)
+            .expect("theUnsafe reflection again");
+        match report_again.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Object(id)) => {
+                assert_eq!(id, unsafe_id, "theUnsafe identity must be stable");
+            }
+            other => panic!("theUnsafe reflection retry failed: {:?}", other),
+        }
+
+        // 2. CAS round trip over the atom's _state$volatile field.
+        let atom = vm.heap.allocate_instance("Ltest/Atom;").unwrap();
+        let initial = vm.heap.allocate_string("initial").unwrap();
+        vm.heap.set_instance_field(atom, "_state$volatile", Value::Object(initial)).unwrap();
+        let expect = Value::Object(initial);
+        let update = Value::Null;
+        let offset = Value::Long(ArtVm::unsafe_instance_offset("_state$volatile"));
+        let arguments = [Value::Object(unsafe_id), Value::Object(atom), offset, expect, update.clone()];
+        let report = vm.execute_method(2, &arguments, 64).expect("compareAndSwapObject");
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Int(1)) => {}
+            other => panic!("first CAS with the matching expect must succeed: {:?}", other),
+        }
+        assert!(matches!(
+            vm.heap.get_instance_field(atom, "_state$volatile").unwrap(),
+            Value::Null | Value::Object(0)
+        ), "CAS must store the update value");
+        // Second CAS with the stale expectation fails and leaves the field alone.
+        let stale = Value::Object(initial);
+        let arguments = [Value::Object(unsafe_id), Value::Object(atom), offset, stale, Value::Null];
+        let report = vm.execute_method(2, &arguments, 64).expect("compareAndSwapObject retry");
+        match report.stop_reason {
+            ExecutionStopReason::ReturnedValue(Value::Int(0)) => {}
+            other => panic!("stale CAS must fail: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn dangling_void_method_completes_as_warned_noop() {
+        // R8 leaves `()V` references that no class declares (dead-code calls).
+        // Receiver chains: (a) through a stripped superclass named by the target,
+        // (b) an unrelated delegate chain. Both must complete as no-ops.
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        hierarchy.register_class(crate::hierarchy::RuntimeClass::new(
+            "Ltest/GapSub;",
+            Some("Landroid/support/v7/app/g;"), // superclass stripped from the DEX
+        ));
+        hierarchy.register_class(crate::hierarchy::RuntimeClass::new(
+            "Ltest/Delegate;",
+            Some("Landroid/os/Handler;"),
+        ));
+        let mut monitors = MonitorTable::new();
+        let mut jni = JniNativeRegistry::new();
+        let body = MethodCode {
+            class_descriptor: "Ltest/Compat;".into(),
+            name: "call".into(),
+            prototype: "(Ljava/lang/Object;)V".into(),
+            // pc0: invoke-virtual {v0}, Landroid/support/v7/app/g;->i()V
+            // pc3: return-void
+            code_units: vec![0x106e, 0x0000, 0x0000, 0x000e],
+            registers_size: 1,
+            ins_size: 1,
+            try_blocks: vec![],
+        };
+        let method_map: HashMap<u32, MethodCode> = [(1u32, body)].into_iter().collect();
+        let references = vec![reference("Landroid/support/v7/app/g;", "i", "()V")];
+        let empty_lookup: HashMap<(String, String, String), u32> = HashMap::new();
+        let mut vm = ArtVm::new(&mut heap, &mut hierarchy, &mut monitors, &mut jni, &method_map, &[]);
+        vm.attach_method_resolver(&references, &empty_lookup);
+        for receiver_class in ["Ltest/GapSub;", "Ltest/Delegate;"] {
+            let receiver = vm.heap.allocate_instance(receiver_class).unwrap();
+            let report = vm.execute_method(1, &[Value::Object(receiver)], 64)
+                .unwrap_or_else(|error| panic!("{receiver_class} invoke must not fail: {error}"));
+            match report.stop_reason {
+                ExecutionStopReason::ReturnedVoid => {}
+                other => panic!("{receiver_class} dangling invoke should no-op, got {:?}", other),
+            }
+        }
+    }
+
 }
 
 

@@ -396,6 +396,30 @@ impl ClassHierarchy {
             is_initialized: true,
         });
 
+        // sun.misc.Unsafe is not shipped in app DEX files, but kotlinx
+        // (coroutines/atomicfu) reflects on it at class-initialization time:
+        // `Unsafe::class.java.getDeclaredField("theUnsafe")` must resolve, so
+        // the framework class carries that static field declaration. All method
+        // dispatch on Unsafe goes through the interpreter's intrinsics.
+        let mut unsafe_class = RuntimeClass {
+            descriptor: "Lsun/misc/Unsafe;".into(),
+            superclass_descriptor: Some("Ljava/lang/Object;".into()),
+            interface_descriptors: Vec::new(),
+            access_flags: 0x0001,
+            fields: HashMap::new(),
+            methods: HashMap::new(),
+            is_initialized: true,
+        };
+        unsafe_class.fields.insert("theUnsafe".into(), stride_dex_inspector::classes::FieldDefinition {
+            field_index: 0,
+            name: "theUnsafe".into(),
+            field_type: "Lsun/misc/Unsafe;".into(),
+            access_flags: 0x0008 | 0x0002, // private static
+            is_static: true,
+            initial_int_value: None,
+        });
+        self.register_class(unsafe_class);
+
         // Bootstrap the Java collection interface graph needed by framework
         // objects that are created by runtime intrinsics rather than DEX class loading.
         // CopyOnWriteArraySet is a concrete Set, which is also a Collection and Iterable.

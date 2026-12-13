@@ -49,6 +49,10 @@ pub struct LoadedClass {
     pub init_state: ClassInitState,
     pub static_fields: HashMap<String, Value>,
     pub instance_field_names: Vec<String>,
+    /// Complete field declarations (name, type, flags, staticness) kept for
+    /// reflection: `Class.getDeclaredField(s)` and `Field.get/set` walk the
+    /// runtime hierarchy, which previously saw methods only.
+    pub field_definitions: Vec<stride_dex_inspector::classes::FieldDefinition>,
     pub direct_methods: Vec<u32>,
     pub virtual_methods: Vec<u32>,
 }
@@ -340,6 +344,7 @@ impl AppClassLoader {
                 init_state: ClassInitState::NotInitialized,
                 static_fields,
                 instance_field_names,
+                field_definitions: class_def.fields.clone(),
                 direct_methods,
                 virtual_methods,
             };
@@ -374,6 +379,14 @@ impl AppClassLoader {
                 if let Some(m) = self.methods_by_id.get(&mid) {
                     rt_class.register_method_with_flags(&m.name, &m.prototype, mid, true, m.access_flags);
                 }
+            }
+            // Reflection (getDeclaredField/getField/getDeclaredFields, and via
+            // sun.misc.Unsafe bridges) resolves fields through the runtime
+            // hierarchy, so every DEX field declaration must be registered here.
+            // Field names with '$' (kotlinx.atomicfu's `_state$volatile`) are
+            // ordinary DEX identifiers and are linked verbatim.
+            for field in &class.field_definitions {
+                rt_class.fields.insert(field.name.clone(), field.clone());
             }
             hierarchy.register_class(rt_class);
         }
@@ -465,6 +478,7 @@ impl AppClassLoader {
         heap: &mut ManagedHeap, hierarchy: &mut ClassHierarchy,
         monitors: &mut MonitorTable, jni: &mut JniNativeRegistry,
         static_fields: &mut HashMap<(String, String), Value>, strings: &[String],
+        diagnostics: Option<&RuntimeDiagnostics>,
     ) -> Result<(), String> {
         for descriptor in interfaces {
             if !visited.insert(descriptor.clone()) { continue; }
@@ -473,10 +487,11 @@ impl AppClassLoader {
                 .unwrap_or_default();
             self.initialize_default_interfaces(
                 &parents, visited, heap, hierarchy, monitors, jni, static_fields, strings,
+                diagnostics,
             )?;
             if self.interface_declares_default_method(descriptor) {
                 self.initialize_class(
-                    descriptor, heap, hierarchy, monitors, jni, static_fields, strings,
+                    descriptor, heap, hierarchy, monitors, jni, static_fields, strings, diagnostics,
                 )?;
             }
         }
@@ -493,6 +508,7 @@ impl AppClassLoader {
         jni: &mut JniNativeRegistry,
         static_fields: &mut HashMap<(String, String), Value>,
         strings: &[String],
+        diagnostics: Option<&RuntimeDiagnostics>,
     ) -> Result<(), String> {
         // The interpreter may already have initialized this class on first use.
         if hierarchy.get_class(class_descriptor).is_some_and(|class| class.is_initialized) {
@@ -523,7 +539,7 @@ impl AppClassLoader {
         // Initialize superclass first
         let super_desc = self.classes.get(class_descriptor).and_then(|c| c.super_descriptor.clone());
         if let Some(ref superclass) = super_desc {
-            if let Err(error) = self.initialize_class(superclass, heap, hierarchy, monitors, jni, static_fields, strings) {
+            if let Err(error) = self.initialize_class(superclass, heap, hierarchy, monitors, jni, static_fields, strings, diagnostics) {
                 if let Some(class) = self.classes.get_mut(class_descriptor) {
                     class.init_state = ClassInitState::Error;
                 }
@@ -544,7 +560,7 @@ impl AppClassLoader {
             let mut visited_interfaces = HashSet::new();
             if let Err(error) = self.initialize_default_interfaces(
                 &interfaces, &mut visited_interfaces, heap, hierarchy, monitors, jni,
-                static_fields, strings,
+                static_fields, strings, diagnostics,
             ) {
                 if let Some(class) = self.classes.get_mut(class_descriptor) {
                     class.init_state = ClassInitState::Error;
@@ -590,6 +606,9 @@ impl AppClassLoader {
                 vm.attach_method_resolver(&inventory.method_references, &method_lookup);
             }
             vm.attach_static_fields(static_fields);
+            if let Some(diagnostics) = diagnostics {
+                vm.attach_diagnostics(diagnostics);
+            }
             let execution_result = vm.execute_method(runtime_method_id, &[], 50_000);
             drop(vm);
             let report = match execution_result {
@@ -648,6 +667,7 @@ mod diagnostics_tests {
                 ("game_over".into(), Value::Int(0x7f0e001d)),
             ]),
             instance_field_names: Vec::new(),
+            field_definitions: Vec::new(),
             direct_methods: Vec::new(),
             virtual_methods: Vec::new(),
         });
@@ -659,7 +679,7 @@ mod diagnostics_tests {
         let mut static_fields = HashMap::new();
         loader.initialize_class(
             descriptor, &mut heap, &mut hierarchy, &mut monitors,
-            &mut jni, &mut static_fields, &[],
+            &mut jni, &mut static_fields, &[], None,
         ).expect("resource class initialization should succeed");
 
         assert_eq!(
@@ -687,6 +707,7 @@ mod diagnostics_tests {
             init_state: ClassInitState::NotInitialized,
             static_fields: HashMap::new(),
             instance_field_names: Vec::new(),
+            field_definitions: Vec::new(),
             direct_methods: Vec::new(),
             virtual_methods: Vec::new(),
         });
@@ -698,6 +719,7 @@ mod diagnostics_tests {
             init_state: ClassInitState::NotInitialized,
             static_fields: HashMap::new(),
             instance_field_names: Vec::new(),
+            field_definitions: Vec::new(),
             direct_methods: Vec::new(),
             virtual_methods: Vec::new(),
         });
@@ -734,6 +756,7 @@ mod diagnostics_tests {
             init_state: ClassInitState::NotInitialized,
             static_fields: HashMap::new(),
             instance_field_names: Vec::new(),
+            field_definitions: Vec::new(),
             direct_methods: vec![12, 13],
             virtual_methods: vec![10],
         });
@@ -745,6 +768,7 @@ mod diagnostics_tests {
             init_state: ClassInitState::NotInitialized,
             static_fields: HashMap::new(),
             instance_field_names: Vec::new(),
+            field_definitions: Vec::new(),
             direct_methods: Vec::new(),
             virtual_methods: vec![11],
         });
@@ -789,7 +813,8 @@ mod diagnostics_tests {
             descriptor: interface.into(), super_descriptor: None,
             interface_descriptors: Vec::new(), access_flags: 0x0601,
             init_state: ClassInitState::NotInitialized, static_fields: HashMap::new(),
-            instance_field_names: Vec::new(), direct_methods: Vec::new(),
+            instance_field_names: Vec::new(),
+            field_definitions: Vec::new(), direct_methods: Vec::new(),
             virtual_methods: vec![1, 2, 3, 4],
         });
         for (method_id, name, flags) in [
@@ -818,7 +843,8 @@ mod diagnostics_tests {
             descriptor: descriptor.into(), super_descriptor: None,
             interface_descriptors: parents, access_flags: 0x0601,
             init_state: ClassInitState::NotInitialized, static_fields: HashMap::new(),
-            instance_field_names: Vec::new(), direct_methods: Vec::new(), virtual_methods: methods,
+            instance_field_names: Vec::new(), field_definitions: Vec::new(),
+            direct_methods: Vec::new(), virtual_methods: methods,
         };
         loader.classes.insert(parent.into(), make_interface(parent, vec![], vec![10]));
         loader.classes.insert(child.into(), make_interface(child, vec![parent.into()], vec![11]));
@@ -827,7 +853,8 @@ mod diagnostics_tests {
             descriptor: concrete.into(), super_descriptor: None,
             interface_descriptors: vec![child.into(), abstract_only.into()], access_flags: 0x0001,
             init_state: ClassInitState::NotInitialized, static_fields: HashMap::new(),
-            instance_field_names: Vec::new(), direct_methods: Vec::new(), virtual_methods: Vec::new(),
+            instance_field_names: Vec::new(),
+            field_definitions: Vec::new(), direct_methods: Vec::new(), virtual_methods: Vec::new(),
         });
         for (method_id, owner, name, flags) in [
             (10, parent, "parentDefault", 0x0001),
@@ -846,7 +873,7 @@ mod diagnostics_tests {
         let mut static_fields = HashMap::new();
         let strings = Vec::new();
         loader.initialize_class(concrete, &mut heap, &mut hierarchy, &mut monitors,
-            &mut jni, &mut static_fields, &strings).expect("initialization should succeed");
+            &mut jni, &mut static_fields, &strings, None).expect("initialization should succeed");
         assert_eq!(loader.classes[parent].init_state, ClassInitState::Initialized);
         assert_eq!(loader.classes[child].init_state, ClassInitState::Initialized);
         assert_eq!(loader.classes[abstract_only].init_state, ClassInitState::NotInitialized);
@@ -865,7 +892,8 @@ mod diagnostics_tests {
                 descriptor: descriptor.into(), super_descriptor: None,
                 interface_descriptors: parents, access_flags: 0x0601,
                 init_state: ClassInitState::NotInitialized, static_fields: HashMap::new(),
-                instance_field_names: Vec::new(), direct_methods: Vec::new(),
+                instance_field_names: Vec::new(),
+            field_definitions: Vec::new(), direct_methods: Vec::new(),
                 virtual_methods: vec![method_id],
             });
             loader.methods_by_id.insert(method_id, LoadedMethod {
@@ -880,7 +908,7 @@ mod diagnostics_tests {
         let mut static_fields = HashMap::new();
         let strings = Vec::new();
         loader.initialize_class(child, &mut heap, &mut hierarchy, &mut monitors,
-            &mut jni, &mut static_fields, &strings).expect("interface init should succeed");
+            &mut jni, &mut static_fields, &strings, None).expect("interface init should succeed");
         assert_eq!(loader.classes[child].init_state, ClassInitState::Initialized);
         assert_eq!(loader.classes[parent].init_state, ClassInitState::NotInitialized);
     }
@@ -934,6 +962,7 @@ mod diagnostics_tests {
             init_state: ClassInitState::NotInitialized,
             static_fields: HashMap::new(),
             instance_field_names: Vec::new(),
+            field_definitions: Vec::new(),
             direct_methods: vec![1],
             virtual_methods: Vec::new(),
         });
@@ -968,14 +997,14 @@ mod diagnostics_tests {
 
         let first_error = loader.initialize_class(
             descriptor, &mut heap, &mut hierarchy, &mut monitors, &mut jni,
-            &mut static_fields, &strings,
+            &mut static_fields, &strings, None,
         ).expect_err("invalid class initializer must fail");
         assert!(first_error.contains("Class initializer execution failed"));
         assert_eq!(loader.classes[descriptor].init_state, ClassInitState::Error);
 
         let retry_error = loader.initialize_class(
             descriptor, &mut heap, &mut hierarchy, &mut monitors, &mut jni,
-            &mut static_fields, &strings,
+            &mut static_fields, &strings, None,
         ).expect_err("a failed initializer must not be silently treated as initialized");
         assert!(retry_error.contains("previously failed"));
         assert_eq!(loader.classes[descriptor].init_state, ClassInitState::Error);
@@ -997,5 +1026,40 @@ mod diagnostics_tests {
     }
 
 
+
+    #[test]
+    fn link_hierarchy_registers_field_declarations_for_reflection() {
+        // Reflection (getDeclaredField, sun.misc.Unsafe bridges) resolves fields
+        // through the runtime hierarchy; every DEX field declaration must be
+        // linked, including '$'-containing atomicfu names like _state$volatile.
+        let descriptor = "Ltest/Atom;";
+        let mut loader = AppClassLoader::new();
+        loader.classes.insert(descriptor.into(), LoadedClass {
+            descriptor: descriptor.into(),
+            super_descriptor: Some("Ljava/lang/Object;".into()),
+            interface_descriptors: Vec::new(),
+            access_flags: 0x0001,
+            init_state: ClassInitState::NotInitialized,
+            static_fields: HashMap::new(),
+            instance_field_names: vec!["_state$volatile".into()],
+            field_definitions: vec![stride_dex_inspector::classes::FieldDefinition {
+                field_index: 0,
+                name: "_state$volatile".into(),
+                field_type: "Ljava/lang/Object;".into(),
+                access_flags: 0x0002,
+                is_static: false,
+                initial_int_value: None,
+            }],
+            direct_methods: Vec::new(),
+            virtual_methods: Vec::new(),
+        });
+        let mut hierarchy = ClassHierarchy::new();
+        loader.link_hierarchy(&mut hierarchy);
+        let linked = hierarchy.get_class(descriptor).expect("class must be linked");
+        let field = linked.fields.get("_state$volatile")
+            .expect("reflection must find the _state$volatile declaration");
+        assert_eq!(field.field_type, "Ljava/lang/Object;");
+        assert!(!field.is_static);
+    }
 
 }

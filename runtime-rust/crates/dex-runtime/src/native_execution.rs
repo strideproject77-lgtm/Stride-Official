@@ -95,6 +95,8 @@ pub struct NativeGuestImage {
     pub report: NativeImageReport,
     pub exports: HashMap<String, u64>,
     pub registered_natives: HashMap<(String, String, String), u64>,
+    /// Guest JNI boundary (JavaVM/JNIEnv tables + SVC trampolines).
+    pub jni_state: crate::jni_guest::JniGuestState,
     pub init_function: Option<u64>,
     pub init_array: Vec<u64>,
     pub stack_base: u64,
@@ -261,6 +263,8 @@ pub struct NativeGuestProcess {
     initialized_modules: HashSet<String>,
     jni_onload_executed: HashSet<String>,
     registered_natives: HashMap<(String, String, String), u64>,
+    /// Guest JNI boundary (JavaVM/JNIEnv tables + SVC trampolines).
+    pub jni_state: crate::jni_guest::JniGuestState,
     guest_threads: HashMap<u64, NativeGuestThread>,
     next_guest_thread_id: u64,
     pub bionic: BionicEnvironment,
@@ -444,7 +448,11 @@ impl NativeGuestProcess {
             .ok_or(NativeExecutionError::EntryAddressOverflow)?;
         let stack_top = stack_base.checked_add(GUEST_NATIVE_STACK_SIZE as u64)
             .ok_or(NativeExecutionError::EntryAddressOverflow)? & !0xF;
-        let process_end = stack_top;
+        // The guest JNI boundary lives directly above the stack: one RX
+        // trampoline page plus RW table/scratch pages (see jni_guest).
+        let jni_boundary_end = stack_top.checked_add(crate::jni_guest::JNI_BOUNDARY_REGION_BYTES)
+            .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+        let process_end = jni_boundary_end;
         let total_len = usize::try_from(process_end.checked_sub(lowest)
             .ok_or(NativeExecutionError::EntryAddressOverflow)?)
             .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
@@ -516,6 +524,19 @@ impl NativeGuestProcess {
         memory.map_protection(stack_base, GUEST_NATIVE_STACK_SIZE, MemoryProtection {
             readable: true, writable: true, executable: false,
         }).map_err(NativeExecutionError::GuestMemory)?;
+        let jni_boundary_base = stack_base
+            .checked_add(GUEST_NATIVE_STACK_SIZE as u64)
+            .map(|value| (value + 0xF) & !0xF)
+            .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+        memory.map_protection(jni_boundary_base, 0x1000, MemoryProtection {
+            readable: true, writable: false, executable: true,
+        }).map_err(NativeExecutionError::GuestMemory)?;
+        memory.map_protection(jni_boundary_base + 0x1000, 0x3000, MemoryProtection {
+            readable: true, writable: true, executable: false,
+        }).map_err(NativeExecutionError::GuestMemory)?;
+        let mut jni_state = crate::jni_guest::JniGuestState::default();
+        jni_state.install(&mut memory, jni_boundary_base)
+            .map_err(NativeExecutionError::DynamicInfo)?;
         memory.configure_heap(GUEST_NATIVE_HEAP_SIZE)
             .map_err(NativeExecutionError::GuestMemory)?;
         memory.enable_strict_protections();
@@ -537,6 +558,7 @@ impl NativeGuestProcess {
             memory, stack_base, stack_top, module_exports, executable_ranges,
             module_initializers, initialized_modules: HashSet::new(),
             jni_onload_executed: HashSet::new(), registered_natives: HashMap::new(),
+            jni_state,
             guest_threads: HashMap::new(), next_guest_thread_id: 1, bionic,
             tls_region_base: 0, tls_total_size: 0, tls_tp: 0, tls_template_image: Vec::new(),
         })
@@ -784,27 +806,15 @@ impl NativeGuestProcess {
 
     /// Create guest-side JavaVM/JNIEnv pointer structures in the shared process stack.
     ///
-    /// The JNI function tables are deliberately initialized to null entries until
-    /// real per-slot guest-callable callbacks and JNI reference marshalling exist.
-    /// Pointing every slot at an arbitrary ELF entrypoint is not a safe stub: a
-    /// guest call could execute unrelated instructions with a fabricated ABI.
-    /// This setup therefore provides pointer layout only, not a functional JNI API.
+    /// The tables are materialized by `jni_guest` (real SVC trampolines in every
+    /// slot, installed when the process was built); this accessor returns the
+    /// (JavaVM*, JNIEnv*) pair for JNI_OnLoad argument marshalling.
     pub fn setup_guest_jni_environment(&mut self) -> Result<(u64, u64), NativeExecutionError> {
-        const VM_TABLE_ENTRIES: u64 = 10;
-        const ENV_TABLE_ENTRIES: u64 = 250;
-        let vm_struct = self.stack_base.checked_add(0x100).ok_or(NativeExecutionError::EntryAddressOverflow)?;
-        let vm_table = self.stack_base.checked_add(0x110).ok_or(NativeExecutionError::EntryAddressOverflow)?;
-        let env_struct = self.stack_base.checked_add(0x200).ok_or(NativeExecutionError::EntryAddressOverflow)?;
-        let env_table = self.stack_base.checked_add(0x210).ok_or(NativeExecutionError::EntryAddressOverflow)?;
-        self.memory.write_u64(vm_struct, vm_table).map_err(NativeExecutionError::GuestMemory)?;
-        for index in 0..VM_TABLE_ENTRIES {
-            self.memory.write_u64(vm_table + index * 8, 0).map_err(NativeExecutionError::GuestMemory)?;
-        }
-        self.memory.write_u64(env_struct, env_table).map_err(NativeExecutionError::GuestMemory)?;
-        for index in 0..ENV_TABLE_ENTRIES {
-            self.memory.write_u64(env_table + index * 8, 0).map_err(NativeExecutionError::GuestMemory)?;
-        }
-        Ok((vm_struct, env_struct))
+        let layout = self.jni_state.layout
+            .ok_or_else(|| NativeExecutionError::DynamicInfo(
+                "guest JNI boundary has not been installed".to_owned(),
+            ))?;
+        Ok((layout.vm_struct(), layout.env_struct()))
     }
 
     /// Run one module's JNI_OnLoad against the process-wide address space.
@@ -875,7 +885,15 @@ impl NativeGuestProcess {
     }
 
     pub fn resolve_registered_native(&self, class_descriptor: &str, method_name: &str, prototype: &str) -> Option<u64> {
-        self.registered_natives.get(&(class_descriptor.to_owned(), method_name.to_owned(), prototype.to_owned())).copied()
+        let key = (class_descriptor.to_owned(), method_name.to_owned(), prototype.to_owned());
+        self.jni_state.registered_natives.get(&key).copied()
+            .or_else(|| self.registered_natives.get(&key).copied())
+    }
+
+    /// Take the last recorded guest fault description (pc, instruction,
+    /// registers) for inclusion in native failure diagnostics.
+    pub fn take_guest_fault(&mut self) -> Option<String> {
+        self.memory.take_fault()
     }
 
     /// Invoke a registered or statically-mangled JNI method in shared process memory.
@@ -943,9 +961,17 @@ impl NativeGuestProcess {
         let tls_template_image = self.tls_template_image.clone();
         let threads = &mut self.guest_threads;
         let next_thread_id = &mut self.next_guest_thread_id;
+        let jni_state = &mut self.jni_state;
         run_aarch64_with_trap_handler(
             cpu, &mut self.memory, target, instruction_budget,
             |call_id, guest_cpu, guest_memory| {
+                if crate::jni_guest::is_jni_svc(call_id) {
+                    jni_state.dispatch(call_id, guest_cpu, guest_memory).map_err(|reason| {
+                        guest_memory.record_fault(format!("guest JNI call {:#06x} failed: {}", call_id, reason));
+                        Arm64Error::ProcessAbiCallFailed { call_id }
+                    })?;
+                    return Ok(());
+                }
                 if dispatch_process_pthread(
                     call_id, &bionic, guest_cpu, guest_memory,
                     threads, next_thread_id, &executable_ranges,
@@ -997,6 +1023,7 @@ impl NativeGuestImage {
         if module.mapped_image.len() as u64 != module.plan.image_size
             || module.mapped_image.len().checked_add(GUEST_NATIVE_STACK_SIZE)
                 .and_then(|size| size.checked_add(GUEST_NATIVE_HEAP_SIZE))
+                .and_then(|size| size.checked_add(crate::jni_guest::JNI_BOUNDARY_REGION_BYTES as usize))
                 .filter(|size| *size <= MAX_GUEST_MEMORY).is_none() {
             return Err(NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit));
         }
@@ -1006,13 +1033,25 @@ impl NativeGuestImage {
         let stack_base = image_base.checked_add(image_size).ok_or(NativeExecutionError::EntryAddressOverflow)?;
         let stack_top = stack_base.checked_add(GUEST_NATIVE_STACK_SIZE as u64)
             .ok_or(NativeExecutionError::EntryAddressOverflow)? & !0xF;
+        // The boundary sits above the stack's true end, rounded up to 16 bytes
+        // so it never overlaps the stack mapping; the image is sized to its end.
+        let jni_boundary_base = stack_base
+            .checked_add(GUEST_NATIVE_STACK_SIZE as u64)
+            .map(|value| (value + 0xF) & !0xF)
+            .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+        let total_end = jni_boundary_base
+            .checked_add(crate::jni_guest::JNI_BOUNDARY_REGION_BYTES)
+            .ok_or(NativeExecutionError::EntryAddressOverflow)?;
         let mut image = module.mapped_image.clone();
-        image.try_reserve_exact(GUEST_NATIVE_STACK_SIZE)
+        let total_bytes = usize::try_from(total_end.checked_sub(image_base)
+            .ok_or(NativeExecutionError::EntryAddressOverflow)?)
             .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
-        image.resize(image.len() + GUEST_NATIVE_STACK_SIZE, 0);
+        image.try_reserve_exact(total_bytes.checked_sub(image.len())
+            .ok_or(NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?)
+            .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
+        image.resize(total_bytes, 0);
         let mut memory = GuestMemory::from_bytes(image_base, image)
             .map_err(NativeExecutionError::GuestMemory)?;
-        memory.enable_strict_protections();
         // Enforce the original ELF PT_LOAD permissions on each exact guest
         // segment range. A coarse 16 KiB iOS page may contain adjacent Android
         // RX and RW 4 KiB segments; mapping the page-wide union would create
@@ -1031,7 +1070,17 @@ impl NativeGuestImage {
         memory.map_protection(stack_base, GUEST_NATIVE_STACK_SIZE, MemoryProtection {
             readable: true, writable: true, executable: false,
         }).map_err(NativeExecutionError::GuestMemory)?;
+        memory.map_protection(jni_boundary_base, 0x1000, MemoryProtection {
+            readable: true, writable: false, executable: true,
+        }).map_err(NativeExecutionError::GuestMemory)?;
+        memory.map_protection(jni_boundary_base + 0x1000, 0x3000, MemoryProtection {
+            readable: true, writable: true, executable: false,
+        }).map_err(NativeExecutionError::GuestMemory)?;
+        let mut jni_state = crate::jni_guest::JniGuestState::default();
+        jni_state.install(&mut memory, jni_boundary_base)
+            .map_err(NativeExecutionError::DynamicInfo)?;
         memory.configure_heap(GUEST_NATIVE_HEAP_SIZE).map_err(NativeExecutionError::GuestMemory)?;
+        memory.enable_strict_protections();
         let (init_function, init_array) = collect_native_initializers(
             &memory, image_base, &module.plan, module.load_bias, &module.dynamic_tags,
         )?;
@@ -1044,7 +1093,7 @@ impl NativeGuestImage {
         };
         Ok(Self {
             memory, plan: module.plan.clone(), entry_point, report,
-            exports: module.exported_symbols.clone(), registered_natives: HashMap::new(), init_function, init_array, stack_base, stack_top,
+            exports: module.exported_symbols.clone(), registered_natives: HashMap::new(), jni_state, init_function, init_array, stack_base, stack_top,
             stage: if !module.relocations.is_empty() { NativeLibraryStage::RelocationsApplied } else { NativeLibraryStage::ElfMaterialized },
             initializers_executed: false,
             jni_onload_executed: false,
@@ -1147,7 +1196,9 @@ impl NativeGuestImage {
 
         let plan = plan_native_image(&info, load_bias).map_err(NativeExecutionError::LoadPlan)?;
         let image_size = usize::try_from(plan.image_size).map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
-        if image_size.checked_add(GUEST_NATIVE_STACK_SIZE).filter(|size| *size <= MAX_GUEST_MEMORY).is_none() {
+        if image_size.checked_add(GUEST_NATIVE_STACK_SIZE)
+            .and_then(|size| size.checked_add(crate::jni_guest::JNI_BOUNDARY_REGION_BYTES as usize))
+            .filter(|size| *size <= MAX_GUEST_MEMORY).is_none() {
             return Err(NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit));
         }
         let mut image = materialize_native_image(bytes, &plan).map_err(NativeExecutionError::Materialize)?;
@@ -1184,11 +1235,24 @@ impl NativeGuestImage {
         let image_size = image.len() as u64;
         let stack_base = image_base.checked_add(image_size).ok_or(NativeExecutionError::EntryAddressOverflow)?;
         let stack_top = stack_base.checked_add(GUEST_NATIVE_STACK_SIZE as u64).ok_or(NativeExecutionError::EntryAddressOverflow)? & !0xF;
-        image.try_reserve_exact(GUEST_NATIVE_STACK_SIZE).map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
-        image.resize(image.len() + GUEST_NATIVE_STACK_SIZE, 0);
+        // The boundary sits above the stack's true end, rounded up to 16 bytes
+        // so it never overlaps the stack mapping; the image is sized to its end.
+        let jni_boundary_base = stack_base
+            .checked_add(GUEST_NATIVE_STACK_SIZE as u64)
+            .map(|value| (value + 0xF) & !0xF)
+            .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+        let total_end = jni_boundary_base
+            .checked_add(crate::jni_guest::JNI_BOUNDARY_REGION_BYTES)
+            .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+        let total_bytes = usize::try_from(total_end.checked_sub(image_base)
+            .ok_or(NativeExecutionError::EntryAddressOverflow)?)
+            .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
+        image.try_reserve_exact(total_bytes.checked_sub(image.len())
+            .ok_or(NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?)
+            .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
+        image.resize(total_bytes, 0);
         let mut memory = GuestMemory::from_bytes(image_base, image)
             .map_err(NativeExecutionError::GuestMemory)?;
-        memory.enable_strict_protections();
 
         for page in &plan.pages {
             let protection = MemoryProtection {
@@ -1204,6 +1268,16 @@ impl NativeGuestImage {
 
         memory.map_protection(stack_base, GUEST_NATIVE_STACK_SIZE, MemoryProtection { readable: true, writable: true, executable: false })
             .map_err(NativeExecutionError::GuestMemory)?;
+        memory.map_protection(jni_boundary_base, 0x1000, MemoryProtection {
+            readable: true, writable: false, executable: true,
+        }).map_err(NativeExecutionError::GuestMemory)?;
+        memory.map_protection(jni_boundary_base + 0x1000, 0x3000, MemoryProtection {
+            readable: true, writable: true, executable: false,
+        }).map_err(NativeExecutionError::GuestMemory)?;
+        let mut jni_state = crate::jni_guest::JniGuestState::default();
+        jni_state.install(&mut memory, jni_boundary_base)
+            .map_err(NativeExecutionError::DynamicInfo)?;
+        memory.enable_strict_protections();
 
         let (init_function, init_array) = collect_native_initializers(
             &memory, image_base, &plan, load_bias, &dynamic_tags,
@@ -1218,7 +1292,7 @@ impl NativeGuestImage {
             relocated_symbols,
         };
         Ok(Self {
-            memory, plan, entry_point, report, exports, registered_natives: HashMap::new(), init_function, init_array, stack_base, stack_top,
+            memory, plan, entry_point, report, exports, registered_natives: HashMap::new(), jni_state, init_function, init_array, stack_base, stack_top,
             stage: if relocated_symbols > 0 { NativeLibraryStage::RelocationsApplied } else { NativeLibraryStage::ElfMaterialized },
             initializers_executed: false,
             jni_onload_executed: false,
@@ -1329,7 +1403,9 @@ impl NativeGuestImage {
     }
 
     pub fn resolve_registered_native(&self, class_descriptor: &str, method_name: &str, prototype: &str) -> Option<u64> {
-        self.registered_natives.get(&(class_descriptor.to_owned(), method_name.to_owned(), prototype.to_owned())).copied()
+        let key = (class_descriptor.to_owned(), method_name.to_owned(), prototype.to_owned());
+        self.jni_state.registered_natives.get(&key).copied()
+            .or_else(|| self.registered_natives.get(&key).copied())
     }
     /// Resolve a globally/weakly exported ELF symbol to its guest virtual address.
     pub fn resolve_export(&self, symbol: &str) -> Option<u64> {
@@ -1359,10 +1435,18 @@ impl NativeGuestImage {
         cpu.sp = self.stack_top;
         cpu.x[30] = 0;
         Self::prepare_aapcs64_arguments(cpu, arguments)?;
+        let jni_state = &mut self.jni_state;
         if let Some(bionic) = self.bionic.clone() {
             run_aarch64_with_trap_handler(
                 cpu, &mut self.memory, target, instruction_budget,
                 |call_id, guest_cpu, guest_memory| {
+                    if crate::jni_guest::is_jni_svc(call_id) {
+                        jni_state.dispatch(call_id, guest_cpu, guest_memory).map_err(|reason| {
+                            guest_memory.record_fault(format!("guest JNI call {:#06x} failed: {}", call_id, reason));
+                            Arm64Error::ProcessAbiCallFailed { call_id }
+                        })?;
+                        return Ok(());
+                    }
                     bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|reason| {
                         guest_memory.record_fault(format!("Bionic ABI call {} failed: {}", call_id, reason));
                         Arm64Error::ProcessAbiCallFailed { call_id }
@@ -1370,8 +1454,19 @@ impl NativeGuestImage {
                 },
             ).map_err(NativeExecutionError::GuestMemory)
         } else {
-            run_aarch64(cpu, &mut self.memory, target, instruction_budget)
-                .map_err(NativeExecutionError::GuestMemory)
+            run_aarch64_with_trap_handler(
+                cpu, &mut self.memory, target, instruction_budget,
+                |call_id, guest_cpu, guest_memory| {
+                    if crate::jni_guest::is_jni_svc(call_id) {
+                        jni_state.dispatch(call_id, guest_cpu, guest_memory).map_err(|reason| {
+                            guest_memory.record_fault(format!("guest JNI call {:#06x} failed: {}", call_id, reason));
+                            Arm64Error::ProcessAbiCallFailed { call_id }
+                        })?;
+                        return Ok(());
+                    }
+                    Err(Arm64Error::UnsupportedInstruction(0xD400_0001 | ((call_id as u32) << 5)))
+                },
+            ).map_err(NativeExecutionError::GuestMemory)
         }
     }
     /// JNI short/long native symbol candidates using JNI name-escaping rules.
@@ -1417,34 +1512,15 @@ impl NativeGuestImage {
     }
 
     /// Set up the JavaVM/JNIEnv pointer-to-function-table layout for this image.
-    /// All callback slots remain null until their real JNI ABI handlers are wired;
-    /// no arbitrary ELF entrypoint is installed as a pretend callback.
+    /// The tables are materialized by `jni_guest` (real SVC trampolines in every
+    /// slot, installed when the image was built); this accessor returns the
+    /// (JavaVM*, JNIEnv*) pair for JNI_OnLoad argument marshalling.
     pub fn setup_guest_jni_environment(&mut self) -> Result<(u64, u64), NativeExecutionError> {
-        const VM_TABLE_ENTRIES: u64 = 10;
-        const ENV_TABLE_ENTRIES: u64 = 250;
-        let vm_struct_addr = self.stack_base.checked_add(0x100)
-            .ok_or(NativeExecutionError::EntryAddressOverflow)?;
-        let vm_vtable_addr = self.stack_base.checked_add(0x110)
-            .ok_or(NativeExecutionError::EntryAddressOverflow)?;
-        let env_struct_addr = self.stack_base.checked_add(0x200)
-            .ok_or(NativeExecutionError::EntryAddressOverflow)?;
-        let env_vtable_addr = self.stack_base.checked_add(0x210)
-            .ok_or(NativeExecutionError::EntryAddressOverflow)?;
-
-        self.memory.write_u64(vm_struct_addr, vm_vtable_addr)
-            .map_err(NativeExecutionError::GuestMemory)?;
-        for index in 0..VM_TABLE_ENTRIES {
-            self.memory.write_u64(vm_vtable_addr + index * 8, 0)
-                .map_err(NativeExecutionError::GuestMemory)?;
-        }
-        self.memory.write_u64(env_struct_addr, env_vtable_addr)
-            .map_err(NativeExecutionError::GuestMemory)?;
-        for index in 0..ENV_TABLE_ENTRIES {
-            self.memory.write_u64(env_vtable_addr + index * 8, 0)
-                .map_err(NativeExecutionError::GuestMemory)?;
-        }
-
-        Ok((vm_struct_addr, env_struct_addr))
+        let layout = self.jni_state.layout
+            .ok_or_else(|| NativeExecutionError::DynamicInfo(
+                "guest JNI boundary has not been installed".to_owned(),
+            ))?;
+        Ok((layout.vm_struct(), layout.env_struct()))
     }
     pub fn is_executable_address(&self, address: u64) -> bool {
         self.plan.segment_copies.iter().any(|segment| {
@@ -1787,6 +1863,7 @@ mod tests {
                 (("Lcom/example/A;".into(), "stop".into(), "()V".into()), 2),
                 (("Lcom/example/B;".into(), "start".into(), "()V".into()), 3),
             ]),
+            jni_state: crate::jni_guest::JniGuestState::default(),
             init_function: None, init_array: Vec::new(),
             stack_base: DEFAULT_GUEST_LOAD_BIAS, stack_top: DEFAULT_GUEST_LOAD_BIAS + 4096,
             stage: NativeLibraryStage::ElfMaterialized,
@@ -1853,6 +1930,7 @@ mod tests {
             },
             exports: HashMap::new(),
             registered_natives: HashMap::new(),
+            jni_state: crate::jni_guest::JniGuestState::default(),
             init_function: None,
             init_array: Vec::new(),
             stack_base: DEFAULT_GUEST_LOAD_BIAS,
@@ -1900,6 +1978,7 @@ mod tests {
             },
             exports: HashMap::new(),
             registered_natives: HashMap::new(),
+            jni_state: crate::jni_guest::JniGuestState::default(),
             init_function: None,
             init_array: Vec::new(),
             stack_base: DEFAULT_GUEST_LOAD_BIAS,
@@ -1917,8 +1996,23 @@ mod tests {
 
     #[test]
     fn guest_jni_environment_setup_places_valid_pointers() {
+        // The JNI boundary region lives directly above the stack with one RX
+        // trampoline page plus RW table pages; setup returns the JavaVM and
+        // JNIEnv struct addresses and every table slot is a real thunk.
+        let stack_base = DEFAULT_GUEST_LOAD_BIAS + 4096;
+        let stack_top = DEFAULT_GUEST_LOAD_BIAS + 8192;
+        let region_base = stack_top; // 16-aligned boundary region
+        let mut memory = GuestMemory::new(DEFAULT_GUEST_LOAD_BIAS, 0x9000).unwrap();
+        memory.map_protection(region_base, 0x1000, MemoryProtection {
+            readable: true, writable: false, executable: true,
+        }).unwrap();
+        memory.map_protection(region_base + 0x1000, 0x3000, MemoryProtection {
+            readable: true, writable: true, executable: false,
+        }).unwrap();
+        let mut jni_state = crate::jni_guest::JniGuestState::default();
+        let layout = jni_state.install(&mut memory, region_base).unwrap();
         let mut image = NativeGuestImage {
-            memory: GuestMemory::new(DEFAULT_GUEST_LOAD_BIAS, 8192).unwrap(),
+            memory,
             plan: NativeImagePlan {
                 load_bias: DEFAULT_GUEST_LOAD_BIAS,
                 image_virtual_start: 0,
@@ -1941,10 +2035,11 @@ mod tests {
             },
             exports: HashMap::new(),
             registered_natives: HashMap::new(),
+            jni_state,
             init_function: None,
             init_array: Vec::new(),
-            stack_base: DEFAULT_GUEST_LOAD_BIAS + 4096,
-            stack_top: DEFAULT_GUEST_LOAD_BIAS + 8192,
+            stack_base,
+            stack_top,
             stage: NativeLibraryStage::RelocationsApplied,
             initializers_executed: false,
             jni_onload_executed: false,
@@ -1952,18 +2047,23 @@ mod tests {
             bionic: None,
         };
         let (vm_ptr, env_ptr) = image.setup_guest_jni_environment().unwrap();
-        assert!(vm_ptr >= image.stack_base && vm_ptr < image.stack_top);
-        assert!(env_ptr >= image.stack_base && env_ptr < image.stack_top);
+        assert_eq!(vm_ptr, layout.vm_struct());
+        assert_eq!(env_ptr, layout.env_struct());
+        assert!(vm_ptr >= image.stack_top, "the boundary lives above the stack");
         let vm_vtable = image.memory.read_u64(vm_ptr).unwrap();
-        assert_eq!(vm_vtable, image.stack_base + 0x110);
+        assert_eq!(vm_vtable, layout.vm_table());
         let env_vtable = image.memory.read_u64(env_ptr).unwrap();
-        assert_eq!(env_vtable, image.stack_base + 0x210);
-        // Pointer layout is valid, but unsupported callbacks must never point
-        // at arbitrary guest code or appear callable before a real bridge exists.
-        assert_eq!(image.memory.read_u64(vm_vtable).unwrap(), 0);
-        assert_eq!(image.memory.read_u64(vm_vtable + 9 * 8).unwrap(), 0);
-        assert_eq!(image.memory.read_u64(env_vtable).unwrap(), 0);
-        assert_eq!(image.memory.read_u64(env_vtable + 249 * 8).unwrap(), 0);
+        assert_eq!(env_vtable, layout.env_table());
+        // Every slot is a real trampoline inside the RX page (never null, never
+        // arbitrary guest code): the reserved VM slots and both ends of the
+        // JNIEnv table all point at SVC thunks.
+        for (table, entries) in [(vm_vtable, 10u64), (env_vtable, 250u64)] {
+            for index in 0..entries {
+                let slot = image.memory.read_u64(table + index * 8).unwrap();
+                assert!(slot >= region_base && slot < region_base + 0x1000,
+                    "slot {index} must be a trampoline, got {slot:#x}");
+            }
+        }
     }
 }
 

@@ -352,6 +352,36 @@ pub fn register_looper_jni(registry: &mut JniNativeRegistry, main: MainLooperRef
         );
     }
 
+    // AsyncTask.execute(Runnable) is the pre-executor convenience API; Lexica's
+    // MainMenuActivity.load() dispatches its dictionary loader through it. The
+    // runtime models one managed thread, so the runnable is queued on the same
+    // main pump that drains Handler posts (after the current lifecycle step).
+    {
+        let shared = main.clone();
+        let queue = runnables.clone();
+        registry.register(
+            "Landroid/os/AsyncTask;",
+            "execute",
+            "(Ljava/lang/Runnable;)V",
+            move |env, args| {
+                // Static method: the first argument is the Runnable itself.
+                let runnable = args.first().and_then(Value::as_object)
+                    .filter(|id| *id != 0)
+                    .ok_or("AsyncTask.execute received a null Runnable")?;
+                if !env.heap.contains(runnable) {
+                    return Err("AsyncTask.execute received an invalid managed object".into());
+                }
+                let looper = get_or_create_main_looper(env, &shared)?;
+                queue.lock().map_err(|_| "Runnable queue lock poisoned")?.push(PendingRunnable {
+                    handler_id: looper,
+                    runnable_id: runnable,
+                    delivery_at: std::time::Instant::now(),
+                });
+                Ok(None)
+            },
+        );
+    }
+
     // AndroidX ArchTaskExecutor compares Looper.getThread() with
     // Thread.currentThread(). The guest runtime currently owns one managed
     // main thread, so both APIs return the same stable guest Thread object.
@@ -644,5 +674,23 @@ mod tests {
         assert_eq!(heap.get(current).unwrap().class_descriptor(), "Ljava/lang/Thread;");
     }
 
+
+    #[test]
+    fn async_task_execute_queues_the_runnable_on_the_main_pump() {
+        let mut registry = JniNativeRegistry::new();
+        let queue: RunnableQueue = Arc::new(Mutex::new(Vec::new()));
+        register_looper_jni(&mut registry, Arc::new(Mutex::new(None)), queue.clone());
+        let mut heap = ManagedHeap::default();
+        let runnable = heap.allocate_instance("Lcom/example/Loader;").unwrap();
+        let execute = registry.find("Landroid/os/AsyncTask;", "execute",
+            "(Ljava/lang/Runnable;)V").unwrap().clone();
+        // Static method: the first argument is the Runnable itself.
+        let result = execute(&mut JniEnv::new(&mut heap), &[Value::Object(runnable)]).unwrap();
+        assert!(result.is_none(), "AsyncTask.execute is void");
+        let pending = queue.lock().unwrap();
+        assert_eq!(pending.len(), 1, "the runnable must be queued exactly once");
+        assert_eq!(pending[0].runnable_id, runnable);
+        assert!(heap.contains(pending[0].handler_id), "the handler id must be a live object");
+    }
 
 }
