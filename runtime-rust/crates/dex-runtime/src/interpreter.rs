@@ -50,6 +50,21 @@ impl std::hash::Hasher for FastHasher {
 
 pub type FastBuild = std::hash::BuildHasherDefault<FastHasher>;
 
+fn reflected_framework_static_field(
+    descriptor: &str,
+    field_name: &str,
+) -> Option<(String, String, u32, bool)> {
+    let value = crate::framework_core::framework_static(descriptor, field_name)?;
+    let field_type = match value {
+        Value::Int(_) => "I",
+        Value::Long(_) => "J",
+        Value::Float(_) => "F",
+        Value::Double(_) => "D",
+        Value::Object(_) | Value::Null => "Ljava/lang/Object;",
+    };
+    Some((descriptor.to_owned(), field_type.to_owned(), 0x0019, true))
+}
+
 fn trace_calls_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("STRIDE_TRACE_CALLS").is_some())
@@ -3893,6 +3908,9 @@ impl<'a> ArtVm<'a> {
                                 None => break,
                             }
                         }
+                        if found.is_none() {
+                            found = reflected_framework_static_field(&descriptor, &field_name);
+                        }
                         let Some((declaring, field_type, access_flags, is_static)) = found else {
                             if let Some(diagnostics) = self.diagnostics {
                                 diagnostics.record_detailed(
@@ -5728,6 +5746,16 @@ impl<'a> ArtVm<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn framework_static_constants_are_visible_to_reflection() {
+        let field = reflected_framework_static_field("Landroid/os/Build$VERSION;", "SDK_INT")
+            .expect("SDK_INT framework field");
+        assert_eq!(field.0, "Landroid/os/Build$VERSION;");
+        assert_eq!(field.1, "I");
+        assert_eq!(field.2, 0x0019);
+        assert!(field.3);
+    }
+
     #[test]
     fn framework_enum_constants_are_stable_named_objects() {
         assert!(ArtVm::looks_like_framework_enum_constant("Landroid/graphics/Paint$Align;", "CENTER"));

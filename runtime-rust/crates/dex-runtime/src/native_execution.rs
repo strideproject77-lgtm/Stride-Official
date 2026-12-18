@@ -827,8 +827,10 @@ impl NativeGuestProcess {
     ) -> Result<Option<(Arm64RunReport, u32)>, NativeExecutionError> {
         if self.jni_onload_executed.contains(soname) { return Ok(None); }
         let Some(target) = self.resolve_export(soname, "JNI_OnLoad") else { return Ok(None); };
-        let (java_vm, reserved) = self.setup_guest_jni_environment()?;
-        let report = self.run_address(target, &[java_vm, reserved], cpu, instruction_budget)?;
+        let (java_vm, _env_struct) = self.setup_guest_jni_environment()?;
+        // JNI_OnLoad's second parameter is reserved and must be null. The
+        // JNIEnv pointer is obtained by the guest through JavaVM.GetEnv().
+        let report = self.run_address(target, &[java_vm, 0], cpu, instruction_budget)?;
         let version = NativeGuestImage::validate_jni_version(cpu.x[0] as u32 as i32)?;
         self.jni_onload_executed.insert(soname.to_owned());
         Ok(Some((report, version)))
