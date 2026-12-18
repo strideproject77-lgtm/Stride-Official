@@ -4,6 +4,9 @@
 use crate::java_lang::{from_units, units};
 use crate::jni::{JniEnv, JniNativeRegistry};
 use crate::types::Value;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 macro_rules! define {
     ($jni:expr, $class:expr, $name:expr, $proto:expr, $handler:expr) => {
@@ -403,10 +406,82 @@ fn register_char_sequence(jni: &mut JniNativeRegistry) {
     });
 }
 
+static RANDOM_SEED: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+fn next_random_u64(env: &mut JniEnv<'_>, args: &[Value]) -> Result<u64, String> {
+    let receiver = object(args, 0, "ThreadLocalRandom receiver")?;
+    let previous = env.get_object_field(receiver, "__stride_random_state")?.as_long() as u64;
+    let mut state = if previous == 0 { 0xA076_1D64_78BD_642F } else { previous };
+    state ^= state >> 12;
+    state ^= state << 25;
+    state ^= state >> 27;
+    env.set_object_field(receiver, "__stride_random_state", Value::Long(state as i64))?;
+    Ok(state.wrapping_mul(0x2545_F491_4F6C_DD1D))
+}
+
+fn register_thread_local_random(jni: &mut JniNativeRegistry) {
+    let current_instance = Arc::new(Mutex::new(None::<u32>));
+    let cached = current_instance.clone();
+    jni.register(
+        "Ljava/util/concurrent/ThreadLocalRandom;",
+        "current",
+        "()Ljava/util/concurrent/ThreadLocalRandom;",
+        move |env, _args| {
+            let mut slot = cached.lock().map_err(|_| "ThreadLocalRandom state lock poisoned")?;
+            let id = match *slot {
+                Some(id) if env.heap.contains(id) => id,
+                _ => {
+                    let id = env.heap.allocate_instance("Ljava/util/concurrent/ThreadLocalRandom;")
+                        .map_err(heap_error)?;
+                    let clock = SystemTime::now().duration_since(UNIX_EPOCH)
+                        .map(|duration| duration.as_nanos() as u64).unwrap_or(0);
+                    let seed = clock ^ RANDOM_SEED.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+                    env.set_object_field(id, "__stride_random_state", Value::Long((seed | 1) as i64))?;
+                    *slot = Some(id);
+                    id
+                }
+            };
+            Ok(Some(Value::Object(id)))
+        },
+    );
+    jni.register("Ljava/util/concurrent/ThreadLocalRandom;", "nextInt", "()I", |env, args| {
+        Ok(Some(Value::Int((next_random_u64(env, args)? >> 32) as i32)))
+    });
+    jni.register("Ljava/util/concurrent/ThreadLocalRandom;", "nextInt", "(I)I", |env, args| {
+        let bound = arg(args, 1).as_int();
+        if bound <= 0 { return Err("java.lang.IllegalArgumentException: bound must be positive".into()); }
+        let value = next_random_u64(env, args)?;
+        Ok(Some(Value::Int(((value as u128 * bound as u128) >> 64) as i32)))
+    });
+    jni.register("Ljava/util/concurrent/ThreadLocalRandom;", "nextInt", "(II)I", |env, args| {
+        let origin = arg(args, 1).as_int();
+        let bound = arg(args, 2).as_int();
+        if origin >= bound { return Err("java.lang.IllegalArgumentException: origin must be less than bound".into()); }
+        let range = (i64::from(bound) - i64::from(origin)) as u64;
+        let value = ((next_random_u64(env, args)? as u128 * range as u128) >> 64) as u64;
+        Ok(Some(Value::Int((i64::from(origin) + value as i64) as i32)))
+    });
+    jni.register("Ljava/util/concurrent/ThreadLocalRandom;", "nextLong", "()J", |env, args| {
+        Ok(Some(Value::Long(next_random_u64(env, args)? as i64)))
+    });
+    jni.register("Ljava/util/concurrent/ThreadLocalRandom;", "nextBoolean", "()Z", |env, args| {
+        Ok(Some(Value::Int((next_random_u64(env, args)? & 1) as i32)))
+    });
+    jni.register("Ljava/util/concurrent/ThreadLocalRandom;", "nextDouble", "()D", |env, args| {
+        let value = next_random_u64(env, args)? >> 11;
+        Ok(Some(Value::Double(value as f64 * (1.0 / 9_007_199_254_740_992.0))))
+    });
+    jni.register("Ljava/util/concurrent/ThreadLocalRandom;", "nextFloat", "()F", |env, args| {
+        let value = next_random_u64(env, args)? >> 40;
+        Ok(Some(Value::Float(value as f32 * (1.0 / 16_777_216.0))))
+    });
+}
+
 pub(crate) fn register_java_util(jni: &mut JniNativeRegistry) {
     crate::java_regex::register_java_regex(jni);
     register_system_services(jni);
     register_char_sequence(jni);
+    register_thread_local_random(jni);
     register_floating_point(jni);
     register_arrays(jni);
     register_string_construction(jni);
