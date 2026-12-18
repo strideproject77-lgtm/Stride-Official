@@ -863,17 +863,8 @@ struct StrideLauncherIcon: View {
         }
         guard maxX >= minX, maxY >= minY else { return source }
 
-        // Corner samples decide whether the artwork already fills the squircle itself.
-        func alphaAt(_ fx: Double, _ fy: Double) -> UInt8 {
-            let px = min(width - 1, max(0, Int(Double(width) * fx)))
-            let py = min(height - 1, max(0, Int(Double(height) * fy)))
-            return pixels[(py * width + px) * 4 + 3]
-        }
-        // Sample inside the squircle rather than at its antialiased outer edge.
-        // A single transparent corner must never bypass the backdrop renderer.
-        let cornerAlpha = [alphaAt(0.12, 0.12), alphaAt(0.88, 0.12),
-                           alphaAt(0.12, 0.88), alphaAt(0.88, 0.88)]
-        let cornersOpaque = cornerAlpha.allSatisfy { $0 > 240 }
+        // Coverage separates full-canvas artwork (including a single clipped
+        // corner) from foreground-only transparent artwork such as Dr. Driving.
         let coverage = Double(opaquePixels) / Double(pixelCount)
         let side = CGFloat(canvas)
         let format = UIGraphicsImageRendererFormat()
@@ -881,10 +872,11 @@ struct StrideLauncherIcon: View {
         format.opaque = true
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format)
 
-        if cornersOpaque && coverage > 0.82 {
-            // Full-bleed icon: draw as is, trimmed only when it carries a transparent frame.
+        if coverage > 0.82 {
+            // Preserve full-canvas artwork dimensions and repair any transparent corner
+            // by compositing the original image over white instead of shrinking it.
             return renderer.image { _ in
-                UIColor.black.setFill()
+                UIColor.white.setFill()
                 UIRectFill(CGRect(x: 0, y: 0, width: side, height: side))
                 source.draw(in: CGRect(x: 0, y: 0, width: side, height: side))
             }
