@@ -344,9 +344,69 @@ fn register_system_services(jni: &mut JniNativeRegistry) {
     });
 }
 
+
+/// Shared java.lang.CharSequence interface bridge. Interface invoke sites may
+/// resolve to CharSequence even when the receiver is a String or StringBuilder;
+/// keep the implementation receiver-aware and preserve Java UTF-16 indexing.
+fn char_sequence_text(env: &JniEnv<'_>, id: u32) -> Result<String, String> {
+    let descriptor = env.heap.get(id).map_err(heap_error)?.class_descriptor().to_owned();
+    match descriptor.as_str() {
+        "Ljava/lang/String;" => env.get_string_utf(id).map(str::to_owned),
+        "Ljava/lang/StringBuilder;" | "Ljava/lang/StringBuffer;" =>
+            Ok(crate::string_builder::contents(env, id)),
+        other => Err(format!("java.lang.AbstractMethodError: CharSequence receiver {other} has no text bridge")),
+    }
+}
+
+fn register_char_sequence(jni: &mut JniNativeRegistry) {
+    const C: &str = "Ljava/lang/CharSequence;";
+    define!(jni, C, "length", "()I", |env, args| {
+        let id = object(args, 0, "CharSequence receiver")?;
+        let text = char_sequence_text(env, id)?;
+        Ok(Some(Value::Int(units(&text).len() as i32)))
+    });
+    define!(jni, C, "charAt", "(I)C", |env, args| {
+        let id = object(args, 0, "CharSequence receiver")?;
+        let text = char_sequence_text(env, id)?;
+        let chars = units(&text);
+        let index = arg(args, 1).as_int();
+        chars.get(usize::try_from(index).unwrap_or(usize::MAX))
+            .map(|unit| Some(Value::Int(i32::from(*unit))))
+            .ok_or_else(|| format!(
+                "java.lang.StringIndexOutOfBoundsException: index {index}, length {}",
+                chars.len()
+            ))
+    });
+    define!(jni, C, "subSequence", "(II)Ljava/lang/CharSequence;", |env, args| {
+        let id = object(args, 0, "CharSequence receiver")?;
+        let text = char_sequence_text(env, id)?;
+        let chars = units(&text);
+        let start = arg(args, 1).as_int();
+        let end = arg(args, 2).as_int();
+        if start < 0 || end < start || end as usize > chars.len() {
+            return Err(format!(
+                "java.lang.StringIndexOutOfBoundsException: start {start}, end {end}, length {}",
+                chars.len()
+            ));
+        }
+        let result = env.new_string_utf(&from_units(&chars[start as usize..end as usize]))?;
+        Ok(Some(Value::Object(result)))
+    });
+    define!(jni, C, "toString", "()Ljava/lang/String;", |env, args| {
+        let id = object(args, 0, "CharSequence receiver")?;
+        let descriptor = env.heap.get(id).map_err(heap_error)?.class_descriptor().to_owned();
+        if descriptor == "Ljava/lang/String;" {
+            return Ok(Some(Value::Object(id)));
+        }
+        let text = char_sequence_text(env, id)?;
+        Ok(Some(Value::Object(env.new_string_utf(&text)?)))
+    });
+}
+
 pub(crate) fn register_java_util(jni: &mut JniNativeRegistry) {
     crate::java_regex::register_java_regex(jni);
     register_system_services(jni);
+    register_char_sequence(jni);
     register_floating_point(jni);
     register_arrays(jni);
     register_string_construction(jni);
@@ -381,6 +441,38 @@ mod tests {
     fn ints(heap: &ManagedHeap, array: Value) -> Vec<i32> {
         let id = array.as_object().unwrap();
         (0..heap.array_length(id).unwrap()).map(|i| heap.get_array_element(id, i as i32).unwrap().as_int()).collect()
+    }
+
+    #[test]
+    fn char_sequence_interface_dispatch_supports_string_utf16_and_subsequence() {
+        let (jni, mut heap) = (registry(), ManagedHeap::default());
+        let text = heap.allocate_string("A😀Z").unwrap();
+        assert_eq!(
+            call(&jni, &mut heap, "Ljava/lang/CharSequence;", "length", "()I", &[Value::Object(text)]).unwrap(),
+            Some(Value::Int(4))
+        );
+        assert_eq!(
+            call(&jni, &mut heap, "Ljava/lang/CharSequence;", "charAt", "(I)C", &[Value::Object(text), Value::Int(1)]).unwrap(),
+            Some(Value::Int(0xD83D))
+        );
+        let slice = call(
+            &jni, &mut heap, "Ljava/lang/CharSequence;", "subSequence",
+            "(II)Ljava/lang/CharSequence;", &[Value::Object(text), Value::Int(1), Value::Int(3)]
+        ).unwrap().unwrap().as_object().unwrap();
+        assert_eq!(heap.get_string(slice).unwrap(), "😀");
+    }
+
+    #[test]
+    fn char_sequence_interface_dispatch_supports_string_builder() {
+        let (jni, mut heap) = (registry(), ManagedHeap::default());
+        crate::string_builder::register_string_builders(&mut JniNativeRegistry::new());
+        let builder = heap.allocate_instance("Ljava/lang/StringBuilder;").unwrap();
+        let value = heap.allocate_string("stride").unwrap();
+        heap.set_instance_field(builder, "value", Value::Object(value)).unwrap();
+        assert_eq!(
+            call(&jni, &mut heap, "Ljava/lang/CharSequence;", "length", "()I", &[Value::Object(builder)]).unwrap(),
+            Some(Value::Int(6))
+        );
     }
 
     #[test]
