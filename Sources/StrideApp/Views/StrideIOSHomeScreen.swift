@@ -851,9 +851,7 @@ struct StrideLauncherIcon: View {
         guard rendered else { return source }
 
         var minX = width, minY = height, maxX = -1, maxY = -1
-        var sumR = 0.0, sumG = 0.0, sumB = 0.0, counted = 0.0
         var opaquePixels = 0
-        let step = max(1, Int(Double(max(width, height)) / 128.0))
         for y in 0..<height {
             for x in 0..<width {
                 let alpha = pixels[(y * width + x) * 4 + 3]
@@ -861,12 +859,6 @@ struct StrideLauncherIcon: View {
                 minX = min(minX, x); minY = min(minY, y)
                 maxX = max(maxX, x); maxY = max(maxY, y)
                 if alpha > 240 { opaquePixels += 1 }
-                if x % step == 0 && y % step == 0 && alpha > 200 {
-                    sumR += Double(pixels[(y * width + x) * 4])
-                    sumG += Double(pixels[(y * width + x) * 4 + 1])
-                    sumB += Double(pixels[(y * width + x) * 4 + 2])
-                    counted += 1
-                }
             }
         }
         guard maxX >= minX, maxY >= minY else { return source }
@@ -877,8 +869,11 @@ struct StrideLauncherIcon: View {
             let py = min(height - 1, max(0, Int(Double(height) * fy)))
             return pixels[(py * width + px) * 4 + 3]
         }
-        let cornersOpaque = [alphaAt(0.06, 0.06), alphaAt(0.94, 0.06), alphaAt(0.06, 0.94), alphaAt(0.94, 0.94)]
-            .filter { $0 > 240 }.count >= 3
+        // Sample inside the squircle rather than at its antialiased outer edge.
+        // A single transparent corner must never bypass the backdrop renderer.
+        let cornerAlpha = [alphaAt(0.12, 0.12), alphaAt(0.88, 0.12),
+                           alphaAt(0.12, 0.88), alphaAt(0.88, 0.88)]
+        let cornersOpaque = cornerAlpha.allSatisfy { $0 > 240 }
         let coverage = Double(opaquePixels) / Double(pixelCount)
         let side = CGFloat(canvas)
         let format = UIGraphicsImageRendererFormat()
@@ -903,23 +898,11 @@ struct StrideLauncherIcon: View {
         guard let trimmedCG = cgImage.cropping(to: crop) else { return source }
         let trimmed = UIImage(cgImage: trimmedCG, scale: 1, orientation: .up)
 
-        let r = counted > 0 ? sumR / counted / 255 : 0.5
-        let g = counted > 0 ? sumG / counted / 255 : 0.5
-        let b = counted > 0 ? sumB / counted / 255 : 0.5
-        let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        // Light artwork gets a deep backdrop, dark/saturated artwork gets a soft light one.
-        let top: UIColor = luminance > 0.58
-            ? UIColor(red: 0.20, green: 0.25, blue: 0.36, alpha: 1)
-            : UIColor(red: 0.97, green: 0.97, blue: 0.99, alpha: 1)
-        let bottom: UIColor = luminance > 0.58
-            ? UIColor(red: 0.07, green: 0.09, blue: 0.16, alpha: 1)
-            : UIColor(red: 0.80, green: 0.83, blue: 0.90, alpha: 1)
-
-        return renderer.image { ctx in
-            let space = CGColorSpaceCreateDeviceRGB()
-            if let gradient = CGGradient(colorsSpace: space, colors: [top.cgColor, bottom.cgColor] as CFArray, locations: [0, 1]) {
-                ctx.cgContext.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: side * 0.3, y: side), options: [])
-            }
+        // Transparent artwork gets a predictable white backing. The opaque renderer
+        // fills all four corners before the foreground artwork is composited.
+        return renderer.image { _ in
+            UIColor.white.setFill()
+            UIRectFill(CGRect(x: 0, y: 0, width: side, height: side))
             let safe = side * 0.76
             let aspect = trimmed.size.width / max(1, trimmed.size.height)
             let drawW = aspect >= 1 ? safe : safe * aspect

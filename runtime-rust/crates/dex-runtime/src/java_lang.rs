@@ -191,6 +191,9 @@ pub(crate) fn stringify(env: &JniEnv<'_>, value: Value) -> Result<String, String
 
 fn register_string(jni: &mut JniNativeRegistry) {
     const S: &str = "Ljava/lang/String;";
+    define!(jni, S, "length", "()I", |env, args| {
+        Ok(Some(Value::Int(units(&text(env, args, 0, "String receiver")?).len() as i32)))
+    });
     define!(jni, S, "charAt", "(I)C", |env, args| {
         let value = units(&text(env, args, 0, "String receiver")?);
         let index = int(args, 1);
@@ -708,6 +711,16 @@ mod tests {
             let item = heap.get_array_element(id, index as i32).unwrap();
             heap.get_string(item.as_object().unwrap()).unwrap().to_owned()
         }).collect()
+    }
+
+    #[test]
+    fn string_length_uses_java_utf16_code_units() {
+        let (jni, mut heap) = (registry(), ManagedHeap::default());
+        let value = heap.allocate_string("A😀Z").unwrap();
+        assert_eq!(
+            call(&jni, &mut heap, "Ljava/lang/String;", "length", "()I", &[Value::Object(value)]).unwrap(),
+            Some(Value::Int(4))
+        );
     }
 
     #[test]
