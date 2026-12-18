@@ -465,10 +465,9 @@ mod tests {
     #[test]
     fn char_sequence_interface_dispatch_supports_string_builder() {
         let (jni, mut heap) = (registry(), ManagedHeap::default());
-        crate::string_builder::register_string_builders(&mut JniNativeRegistry::new());
         let builder = heap.allocate_instance("Ljava/lang/StringBuilder;").unwrap();
         let value = heap.allocate_string("stride").unwrap();
-        heap.set_instance_field(builder, "value", Value::Object(value)).unwrap();
+        heap.set_instance_field(builder, "__stride_builder_value", Value::Object(value)).unwrap();
         assert_eq!(
             call(&jni, &mut heap, "Ljava/lang/CharSequence;", "length", "()I", &[Value::Object(builder)]).unwrap(),
             Some(Value::Int(6))
