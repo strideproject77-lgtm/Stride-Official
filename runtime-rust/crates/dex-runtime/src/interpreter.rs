@@ -91,7 +91,8 @@ fn dispatch_appcompat_activity_shim(
     prototype: &str,
     args: &[Value],
 ) -> Result<Option<Option<Value>>, String> {
-    let compat_owner = matches!(
+    let support_v7_owner = owner.starts_with("Landroid/support/v7/app/");
+    let compat_owner = support_v7_owner || matches!(
         owner,
         "Landroidx/appcompat/app/AppCompatActivity;"
             | "Landroidx/fragment/app/FragmentActivity;"
@@ -113,6 +114,7 @@ fn dispatch_appcompat_activity_shim(
         (_, "onPostResume", "()V") => true,
         _ => false,
     };
+    let no_op = no_op || (support_v7_owner && name == "a" && prototype == "(Landroid/os/Bundle;)V");
     if no_op { return Ok(Some(None)); }
     if name == "onKeyDown" && prototype == "(ILandroid/view/KeyEvent;)Z" {
         return Ok(Some(Some(Value::Int(0))));
@@ -4298,6 +4300,35 @@ impl<'a> ArtVm<'a> {
                                 .map_err(|error| format!("Field.get instance field {} lookup failed at PC {}: {:?}", field_name, pc, error))?
                         };
                         pending_result = Some(self.box_reflection_value(raw, &field_type)?);
+                        pc += 3;
+                        continue;
+                    }
+
+                    if target_class == "Ljava/lang/reflect/Field;" && target_name == "getInt"
+                        && target_proto == "(Ljava/lang/Object;)I"
+                    {
+                        let receiver = args.first().and_then(Value::as_object)
+                            .filter(|id| *id != 0)
+                            .ok_or_else(|| format!("Field.getInt receiver is null at PC {}", pc))?;
+                        let declaring = self.reflect_string_field(receiver, "__stride_target_class")?;
+                        let field_name = self.reflect_string_field(receiver, "__stride_target_name")?;
+                        let field_type = self.reflect_string_field(receiver, "__stride_field_type")?;
+                        if field_type != "I" {
+                            return Err(format!("java.lang.IllegalArgumentException: Field.getInt cannot read {} at PC {}", field_type, pc));
+                        }
+                        let is_static = self.heap.get_instance_field(receiver, "__stride_field_static")
+                            .map_err(|error| format!("Field.getInt static lookup failed at PC {}: {:?}", pc, error))?
+                            .as_int() != 0;
+                        let raw = if is_static {
+                            self.read_static_field(&(declaring, field_name))
+                        } else {
+                            let object = args.get(1).and_then(Value::as_object)
+                                .filter(|id| *id != 0)
+                                .ok_or_else(|| format!("java.lang.NullPointerException: Field.getInt instance receiver is null at PC {}", pc))?;
+                            self.heap.get_instance_field(object, &field_name)
+                                .map_err(|error| format!("Field.getInt field {} lookup failed at PC {}: {:?}", field_name, pc, error))?
+                        };
+                        pending_result = Some(Value::Int(raw.as_int()));
                         pc += 3;
                         continue;
                     }

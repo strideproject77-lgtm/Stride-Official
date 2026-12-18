@@ -409,8 +409,9 @@ fn register_char_sequence(jni: &mut JniNativeRegistry) {
 static RANDOM_SEED: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 
 fn next_random_u64(env: &mut JniEnv<'_>, args: &[Value]) -> Result<u64, String> {
-    let receiver = object(args, 0, "ThreadLocalRandom receiver")?;
-    let previous = env.get_object_field(receiver, "__stride_random_state")?.as_long() as u64;
+    let receiver = object(args, 0, "Random receiver")?;
+    let previous = env.get_object_field(receiver, "__stride_random_state")
+        .map(|value| value.as_long() as u64).unwrap_or_else(|_| random_seed_for(receiver));
     let mut state = if previous == 0 { 0xA076_1D64_78BD_642F } else { previous };
     state ^= state >> 12;
     state ^= state << 25;
@@ -419,7 +420,67 @@ fn next_random_u64(env: &mut JniEnv<'_>, args: &[Value]) -> Result<u64, String> 
     Ok(state.wrapping_mul(0x2545_F491_4F6C_DD1D))
 }
 
+fn random_seed_for(receiver: u32) -> u64 {
+    let clock = SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64).unwrap_or(0);
+    let seed = clock ^ RANDOM_SEED.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+        ^ u64::from(receiver);
+    if seed == 0 { 0xA076_1D64_78BD_642F } else { seed }
+}
+
+fn register_random_base_methods(jni: &mut JniNativeRegistry) {
+    jni.register("Ljava/util/Random;", "<init>", "()V", |env, args| {
+        let receiver = object(args, 0, "Random receiver")?;
+        env.set_object_field(receiver, "__stride_random_state", Value::Long(random_seed_for(receiver) as i64))?;
+        Ok(None)
+    });
+    jni.register("Ljava/util/Random;", "<init>", "(J)V", |env, args| {
+        let receiver = object(args, 0, "Random receiver")?;
+        env.set_object_field(receiver, "__stride_random_state", Value::Long(arg(args, 1).as_long()))?;
+        Ok(None)
+    });
+    jni.register("Ljava/util/Random;", "setSeed", "(J)V", |env, args| {
+        let receiver = object(args, 0, "Random receiver")?;
+        env.set_object_field(receiver, "__stride_random_state", Value::Long(arg(args, 1).as_long()))?;
+        Ok(None)
+    });
+    jni.register("Ljava/util/Random;", "nextInt", "()I", |env, args| {
+        Ok(Some(Value::Int((next_random_u64(env, args)? >> 32) as i32)))
+    });
+    jni.register("Ljava/util/Random;", "nextInt", "(I)I", |env, args| {
+        let bound = arg(args, 1).as_int();
+        if bound <= 0 { return Err("java.lang.IllegalArgumentException: bound must be positive".into()); }
+        let value = next_random_u64(env, args)?;
+        Ok(Some(Value::Int(((value as u128 * bound as u128) >> 64) as i32)))
+    });
+    jni.register("Ljava/util/Random;", "nextLong", "()J", |env, args| {
+        Ok(Some(Value::Long(next_random_u64(env, args)? as i64)))
+    });
+    jni.register("Ljava/util/Random;", "nextBoolean", "()Z", |env, args| {
+        Ok(Some(Value::Int((next_random_u64(env, args)? & 1) as i32)))
+    });
+    jni.register("Ljava/util/Random;", "nextDouble", "()D", |env, args| {
+        let bits = next_random_u64(env, args)? >> 11;
+        Ok(Some(Value::Double(bits as f64 * (1.0 / 9_007_199_254_740_992.0))))
+    });
+    jni.register("Ljava/util/Random;", "nextFloat", "()F", |env, args| {
+        let bits = next_random_u64(env, args)? >> 40;
+        Ok(Some(Value::Float(bits as f32 * (1.0 / 16_777_216.0))))
+    });
+    jni.register("Ljava/util/Random;", "nextBytes", "([B)V", |env, args| {
+        let array = object(args, 1, "Random.nextBytes array")?;
+        let length = env.heap.array_length(array).map_err(heap_error)?;
+        for index in 0..length {
+            let byte = next_random_u64(env, args)? as u8 as i8;
+            env.heap.set_array_element(array, index as i32, Value::Int(i32::from(byte)))
+                .map_err(heap_error)?;
+        }
+        Ok(None)
+    });
+}
+
 fn register_thread_local_random(jni: &mut JniNativeRegistry) {
+    register_random_base_methods(jni);
     let current_instance = Arc::new(Mutex::new(None::<u32>));
     let cached = current_instance.clone();
     jni.register(
@@ -540,6 +601,18 @@ mod tests {
             &[Value::Object(current)]
         ).unwrap().unwrap().as_double();
         assert!((0.0..1.0).contains(&value));
+    }
+
+    #[test]
+    fn random_superclass_methods_work_on_thread_local_random_instances() {
+        let (jni, mut heap) = (registry(), ManagedHeap::default());
+        let current = call(&jni, &mut heap, "Ljava/util/concurrent/ThreadLocalRandom;", "current",
+            "()Ljava/util/concurrent/ThreadLocalRandom;", &[]).unwrap().unwrap().as_object().unwrap();
+        for _ in 0..64 {
+            let value = call(&jni, &mut heap, "Ljava/util/Random;", "nextInt", "(I)I",
+                &[Value::Object(current), Value::Int(23)]).unwrap().unwrap().as_int();
+            assert!((0..23).contains(&value));
+        }
     }
 
     #[test]

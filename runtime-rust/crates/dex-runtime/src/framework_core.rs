@@ -64,7 +64,9 @@ pub(crate) fn framework_superclass(class: &str) -> Option<&'static str> {
         | "Ljava/lang/IllegalAccessException;" => "Ljava/lang/ReflectiveOperationException;",
         "Ljava/lang/VirtualMachineError;" | "Ljava/lang/AssertionError;"
         | "Ljava/lang/LinkageError;" => "Ljava/lang/Error;",
-        "Ljava/lang/ThreadLocal;" => "Ljava/lang/Object;",
+        "Ljava/lang/ThreadLocal;" | "Ljava/util/Random;" => "Ljava/lang/Object;",
+        "Ljava/util/concurrent/ThreadLocalRandom;" => "Ljava/util/Random;",
+        "Ljava/util/TreeMap;" => "Ljava/util/AbstractMap;",
         "Ljava/lang/OutOfMemoryError;" | "Ljava/lang/StackOverflowError;" => "Ljava/lang/VirtualMachineError;",
         "Ljava/lang/UnsatisfiedLinkError;" | "Ljava/lang/NoClassDefFoundError;" => "Ljava/lang/LinkageError;",
         "Landroid/app/Activity;" => "Landroid/view/ContextThemeWrapper;",
@@ -104,6 +106,8 @@ pub(crate) fn framework_supertypes(class: &str) -> &'static [&'static str] {
         "Ljava/util/WeakHashMap;" => &["Ljava/util/AbstractMap;", "Ljava/util/Map;"],
         "Ljava/util/TreeMap;" => &["Ljava/util/AbstractMap;", "Ljava/util/NavigableMap;",
             "Ljava/io/Serializable;"],
+        "Ljava/util/Random;" => &["Ljava/io/Serializable;"],
+        "Ljava/util/concurrent/ThreadLocalRandom;" => &["Ljava/util/Random;"],
         "Ljava/util/concurrent/ConcurrentHashMap;" => &["Ljava/util/AbstractMap;",
             "Ljava/util/concurrent/ConcurrentMap;"],
         "Ljava/util/concurrent/ConcurrentMap;" | "Ljava/util/SortedMap;"

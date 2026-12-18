@@ -1,4 +1,4 @@
-//! Managed `HashMap`, `LinkedHashMap`, `HashSet` and `LinkedHashSet`.
+//! Managed `HashMap`, `LinkedHashMap`, `TreeMap`, `HashSet` and `LinkedHashSet`.
 //!
 //! Strings and boxed primitives compare by value, `null` is a valid key, and
 //! every other object compares by identity: application `equals`/`hashCode`
@@ -7,6 +7,7 @@
 use crate::heap::ManagedHeap;
 use crate::hierarchy::ClassHierarchy;
 use crate::types::Value;
+use std::cmp::Ordering;
 
 const VALUE: &str = "__stride_hashmap_entry_";
 const KEY: &str = "__stride_hashmap_key_";
@@ -26,7 +27,8 @@ fn kind_of(hierarchy: &ClassHierarchy, class: &str) -> Option<Kind> {
     let mut current = class;
     for _ in 0..16 {
         match current {
-            "Ljava/util/HashMap;" | "Ljava/util/LinkedHashMap;" | "Ljava/util/WeakHashMap;" => return Some(Kind::Map),
+            "Ljava/util/HashMap;" | "Ljava/util/LinkedHashMap;" | "Ljava/util/WeakHashMap;"
+                | "Ljava/util/TreeMap;" => return Some(Kind::Map),
             "Ljava/util/HashSet;" | "Ljava/util/LinkedHashSet;" => return Some(Kind::Set),
             _ => current = hierarchy.get_class(current)?.superclass_descriptor.as_deref()?,
         }
@@ -107,7 +109,7 @@ fn remove(heap: &mut ManagedHeap, object: u32, key: Value) -> Result<Option<Valu
     Ok(Some(previous))
 }
 
-/// `(key, value)` pairs in insertion order.
+/// `(key, value)` pairs; TreeMap iterates in natural key order, other maps in insertion order.
 fn entries(heap: &ManagedHeap, object: u32) -> Result<Vec<(Value, Value)>, String> {
     let mut ordered = Vec::new();
     for field in heap.instance_field_names(object).map_err(heap_error)? {
@@ -117,7 +119,55 @@ fn entries(heap: &ManagedHeap, object: u32) -> Result<Vec<(Value, Value)>, Strin
         ordered.push((counter(heap, object, &format!("{ORDER}{identity}"))?, key, value));
     }
     ordered.sort_by_key(|entry| entry.0);
-    Ok(ordered.into_iter().map(|(_, key, value)| (key, value)).collect())
+    let mut result: Vec<(Value, Value)> = ordered.into_iter()
+        .map(|(_, key, value)| (key, value)).collect();
+    if heap.get(object).map_err(heap_error)?.class_descriptor() == "Ljava/util/TreeMap;" {
+        for index in 1..result.len() {
+            let mut cursor = index;
+            while cursor > 0 && natural_compare(heap, result[cursor].0, result[cursor - 1].0)? == Ordering::Less {
+                result.swap(cursor, cursor - 1);
+                cursor -= 1;
+            }
+        }
+    }
+    Ok(result)
+}
+
+
+/// Natural ordering for TreeMap's common Java key types. Strings compare by
+/// UTF-16 code units; boxed primitive keys compare by their Java value.
+fn natural_compare(heap: &ManagedHeap, left: Value, right: Value) -> Result<Ordering, String> {
+    let left_id = left.as_object().filter(|id| *id != 0)
+        .ok_or("java.lang.NullPointerException: TreeMap does not accept null keys")?;
+    let right_id = right.as_object().filter(|id| *id != 0)
+        .ok_or("java.lang.NullPointerException: TreeMap does not accept null keys")?;
+    if let (Ok(a), Ok(b)) = (heap.get_string(left_id), heap.get_string(right_id)) {
+        return Ok(a.encode_utf16().cmp(b.encode_utf16()));
+    }
+    let left_class = heap.get(left_id).map_err(heap_error)?.class_descriptor().to_owned();
+    let right_class = heap.get(right_id).map_err(heap_error)?.class_descriptor().to_owned();
+    if left_class != right_class {
+        return Err(format!("java.lang.ClassCastException: {} cannot be compared with {}", left_class, right_class));
+    }
+    let left_value = heap.get_instance_field(left_id, "value").map_err(heap_error)?;
+    let right_value = heap.get_instance_field(right_id, "value").map_err(heap_error)?;
+    match (left_class.as_str(), left_value, right_value) {
+        ("Ljava/lang/Integer;" | "Ljava/lang/Short;" | "Ljava/lang/Byte;" | "Ljava/lang/Character;" | "Ljava/lang/Boolean;", Value::Int(a), Value::Int(b)) => Ok(a.cmp(&b)),
+        ("Ljava/lang/Long;", Value::Long(a), Value::Long(b)) => Ok(a.cmp(&b)),
+        ("Ljava/lang/Float;", Value::Float(a), Value::Float(b)) => Ok(a.total_cmp(&b)),
+        ("Ljava/lang/Double;", Value::Double(a), Value::Double(b)) => Ok(a.total_cmp(&b)),
+        _ => Err(format!("java.lang.ClassCastException: {} has no supported natural ordering", left_class)),
+    }
+}
+
+fn validate_tree_map_key(heap: &ManagedHeap, receiver: u32, key: Value) -> Result<(), String> {
+    if key.as_object().filter(|id| *id != 0).is_none() {
+        return Err("java.lang.NullPointerException: TreeMap does not accept null keys".into());
+    }
+    for (existing, _) in entries(heap, receiver)? {
+        let _ = natural_compare(heap, existing, key)?;
+    }
+    Ok(())
 }
 
 /// LinkedHashMap(accessOrder=true): move a just-read entry to the
@@ -282,7 +332,9 @@ pub(crate) fn invoke(
             None
         }
         (Kind::Map, "get", "(Ljava/lang/Object;)Ljava/lang/Object;") => {
-            let identity = equality_key(heap, argument(1)?)?;
+            let key = argument(1)?;
+            if object.class_descriptor() == "Ljava/util/TreeMap;" { validate_tree_map_key(heap, receiver, key)?; }
+            let identity = equality_key(heap, key)?;
             let found = read(heap, receiver, &format!("{VALUE}{identity}"))?;
             if found.is_some() {
                 touch_access_order(heap, receiver, &identity)?;
@@ -310,7 +362,9 @@ pub(crate) fn invoke(
             boolean(found)
         }
         (Kind::Map, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;") => {
-            Some(put(heap, receiver, argument(1)?, argument(2)?)?.unwrap_or(absent))
+            let key = argument(1)?;
+            if object.class_descriptor() == "Ljava/util/TreeMap;" { validate_tree_map_key(heap, receiver, key)?; }
+            Some(put(heap, receiver, key, argument(2)?)?.unwrap_or(absent))
         }
         (Kind::Map, "putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;") => {
             let (key, value) = (argument(1)?, argument(2)?);
@@ -440,6 +494,22 @@ mod tests {
         assert_eq!(heap.get_instance_field(iterator, "__stride_arraylist_iterator_size").unwrap(), Value::Int(2));
         assert_eq!(heap.get_instance_field(iterator, "__stride_arraylist_iterator_entry_0").unwrap(), words[0]);
     }
+    #[test]
+    fn tree_map_get_and_iteration_use_natural_string_key_order() {
+        let mut heap = ManagedHeap::default();
+        let map = Value::Object(heap.allocate_instance("Ljava/util/TreeMap;").unwrap());
+        let a = Value::Object(heap.allocate_string("a").unwrap());
+        let z = Value::Object(heap.allocate_string("z").unwrap());
+        let put_sig = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+        let get_sig = "(Ljava/lang/Object;)Ljava/lang/Object;";
+        run(&mut heap, "Ljava/util/TreeMap;", "put", put_sig, &[map, z, Value::Int(2)]);
+        run(&mut heap, "Ljava/util/TreeMap;", "put", put_sig, &[map, a, Value::Int(1)]);
+        assert_eq!(run(&mut heap, "Ljava/util/TreeMap;", "get", get_sig, &[map, z]), Some(Value::Int(2)));
+        let pairs = entries(&heap, map.as_object().unwrap()).unwrap();
+        assert_eq!(heap.get_string(pairs[0].0.as_object().unwrap()).unwrap(), "a");
+        assert_eq!(heap.get_string(pairs[1].0.as_object().unwrap()).unwrap(), "z");
+    }
+
     #[test]
     fn linked_hash_map_access_order_moves_read_entries_to_the_end() {
         let mut heap = ManagedHeap::default();

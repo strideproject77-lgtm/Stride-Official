@@ -2387,6 +2387,12 @@ impl NativeLinker {
                 } else if pc_relative {
                     symbol_address as i128 + addend as i128
                         - (base as i128 + planned.relocation.offset as i128)
+                } else if matches!((architecture, kind),
+                    (ElfArchitecture::Aarch64, 1025 | 1026) | (ElfArchitecture::Arm, 21 | 22))
+                {
+                    // GLOB_DAT and JUMP_SLOT use S, not S+A. Applying a RELA addend
+                    // corrupts function pointers and can branch into low unmapped memory.
+                    symbol_address as i128
                 } else {
                     symbol_address as i128 + addend as i128
                 };
@@ -3025,12 +3031,13 @@ mod tests {
         linker.modules.insert("libmath-user.so".to_owned(), LoadedNativeModule {
             name: "libmath-user.so".to_owned(),
             architecture: ElfArchitecture::Aarch64,
-            plan: NativeImagePlan { load_bias, image_virtual_start: 0x1000, image_size: 8, pages: Vec::new(), segment_copies: Vec::new(), architecture: ElfArchitecture::Aarch64 , tls_template: None},
-            mapped_image: vec![0; 8],
-            relocations: vec![PlannedNativeRelocation {
-                relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1000, symbol_index: 1, relocation_type: 257, addend: Some(0) },
-                image_offset: Some(0),
-            }],
+            plan: NativeImagePlan { load_bias, image_virtual_start: 0x1000, image_size: 24, pages: Vec::new(), segment_copies: Vec::new(), architecture: ElfArchitecture::Aarch64 , tls_template: None},
+            mapped_image: vec![0; 24],
+            relocations: vec![
+                PlannedNativeRelocation { relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1000, symbol_index: 1, relocation_type: 257, addend: Some(0) }, image_offset: Some(0) },
+                PlannedNativeRelocation { relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1008, symbol_index: 1, relocation_type: 1025, addend: Some(0x14) }, image_offset: Some(8) },
+                PlannedNativeRelocation { relocation: Relocation { kind: RelocationKind::Rela, offset: 0x1010, symbol_index: 1, relocation_type: 1026, addend: Some(0x14) }, image_offset: Some(16) },
+            ],
             dynamic_symbols: vec![
                 DynamicSymbol { index: 0, name: String::new(), value: 0, size: 0, binding: 0, symbol_type: 0, section_index: 0 },
                 DynamicSymbol { index: 1, name: "sin".to_owned(), value: 0, size: 0, binding: 1, symbol_type: 2, section_index: 0 },
@@ -3045,6 +3052,10 @@ mod tests {
         assert!(issues.is_empty(), "{issues:?}");
         let patched = u64::from_le_bytes(linker.modules["libmath-user.so"].mapped_image[0..8].try_into().unwrap());
         assert_eq!(patched, thunk_address);
+        for offset in [8usize, 16usize] {
+            let actual = u64::from_le_bytes(linker.modules["libmath-user.so"].mapped_image[offset..offset + 8].try_into().unwrap());
+            assert_eq!(actual, thunk_address, "GLOB_DAT/JUMP_SLOT must ignore RELA addend");
+        }
     }
 
     #[test]
