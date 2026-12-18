@@ -618,6 +618,57 @@ mod tests {
     }
 
     #[test]
+    fn executor_termination_tracks_pending_work_across_independent_queue_clones() {
+        let queue: RunnableQueue = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = JniNativeRegistry::new();
+        register_executor_jni(&mut registry, queue.clone());
+        let mut heap = ManagedHeap::default();
+
+        let factory = registry.find(
+            "Ljava/util/concurrent/Executors;",
+            "newFixedThreadPool",
+            "(I)Ljava/util/concurrent/ExecutorService;",
+        ).unwrap().clone();
+        let executor = factory(&mut JniEnv::new(&mut heap), &[Value::Int(1)])
+            .unwrap().unwrap().as_object().unwrap();
+        let runnable = heap.allocate_instance("Ltest/PendingRunnable;").unwrap();
+        let execute = registry.find(
+            "Ljava/util/concurrent/ExecutorService;",
+            "execute",
+            "(Ljava/lang/Runnable;)V",
+        ).unwrap().clone();
+        execute(
+            &mut JniEnv::new(&mut heap),
+            &[Value::Object(executor), Value::Object(runnable)],
+        ).unwrap();
+
+        let shutdown = registry.find(
+            "Ljava/util/concurrent/ExecutorService;",
+            "shutdown",
+            "()V",
+        ).unwrap().clone();
+        shutdown(&mut JniEnv::new(&mut heap), &[Value::Object(executor)]).unwrap();
+
+        let is_terminated = registry.find(
+            "Ljava/util/concurrent/ExecutorService;",
+            "isTerminated",
+            "()Z",
+        ).unwrap().clone();
+        assert_eq!(
+            is_terminated(&mut JniEnv::new(&mut heap), &[Value::Object(executor)]).unwrap(),
+            Some(Value::Int(0)),
+            "shutdown executor with queued work is not terminated",
+        );
+
+        queue.lock().unwrap().clear();
+        assert_eq!(
+            is_terminated(&mut JniEnv::new(&mut heap), &[Value::Object(executor)]).unwrap(),
+            Some(Value::Int(1)),
+            "executor becomes terminated after its queued work is drained",
+        );
+    }
+
+    #[test]
     fn main_looper_jni_returns_a_stable_object_reference() {
         let mut registry = JniNativeRegistry::new();
         register_looper_jni(&mut registry, Arc::new(Mutex::new(None)), Arc::new(Mutex::new(Vec::new())));
