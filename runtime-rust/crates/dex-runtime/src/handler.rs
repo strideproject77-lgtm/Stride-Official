@@ -424,11 +424,12 @@ fn register_executor_jni(registry: &mut JniNativeRegistry, runnables: RunnableQu
                 env.get_object_field(executor, "__stride_executor_shutdown")?.as_int() != 0
             ))))
         });
+        let terminated_queue = runnables.clone();
         registry.register(owner, "isTerminated", "()Z", move |env, args| {
             let executor = args.first().and_then(Value::as_object).filter(|id| *id != 0)
                 .ok_or("Executor.isTerminated receiver is null")?;
             let shutdown = env.get_object_field(executor, "__stride_executor_shutdown")?.as_int() != 0;
-            let pending = queue.lock().map_err(|_| "Executor queue lock poisoned")?
+            let pending = terminated_queue.lock().map_err(|_| "Executor queue lock poisoned")?
                 .iter().any(|item| item.handler_id == executor);
             Ok(Some(Value::Int(i32::from(shutdown && !pending))))
         });
