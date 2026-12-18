@@ -1,5 +1,5 @@
 STRIDE DEVELOPER MODE — BATCH RUNTIME TEST
-Started: 2026-12-12T09:49:01Z
+Started: 2026-12-18T13:39:20Z
 Imported apps: 7
 Execution policy: sequential guest sessions; one runtime at a time
 Observation window per app: up to 30 seconds unless a fatal runtime signal is observed
@@ -10,171 +10,7 @@ Interpretation: a completed observation window is not proof of playable gameplay
 ============================================================
 APK: 2048
 Package path: base.apk
-Started: 2026-12-12T09:49:01Z
-Package format: apk
-Split APK count: 0
-Native ABIs found by import inspection: none
-[INFO] Launch requested for base.apk
-[INFO] Opening APK archive
-[INFO] Package components discovered: 1 APK(s), 0 split(s)
-[INFO] Archive scan complete: manifest=true, manifest_bytes=13936, DEX=3, native libraries=0, assets=3 (2973 bytes), APK components=1
-[INFO] Android package identity: org.secuso.privacyfriendly2048
-[INFO] Selected Android resource tables: base.apk (1130996 bytes)
-[INFO] Initializing ART-compatible runtime
-[MODE] effective=JIT-less native=interpreter jitAvailable=false
-[DISPLAY] Guest Android surface matched host display: 1242x2688 pixels
-[INFO] Package-isolated app data ready: org.secuso.privacyfriendly2048 (1 preference file(s) restored)
-[INFO] Registered 3/3 package assets for Android AssetManager (2973 bytes scanned)
-[INFO] Android resource table merged: base.apk
-[INFO] Resource image scan: 747 entries; bounded to 747 entries, 128 images and 8388608 pixels
-[INFO] Resource image scan progress: 128/747
-[INFO] Resource image scan progress: 256/747
-[INFO] Resource image scan progress: 384/747
-[INFO] Resource image scan progress: 512/747
-[INFO] Resource image scan progress: 640/747
-[INFO] Decoded 53 Android image resources (8333373 pixels); scanned 747/747, deferred 0 entries
-[INFO] Loading DEX file 1/3: base.apk!classes.dex (9062060 bytes)
-[INFO] DEX file 1 loaded successfully: base.apk!classes.dex (9062060 bytes)
-[INFO] Loading DEX file 2/3: base.apk!classes2.dex (708 bytes)
-[INFO] DEX file 2 loaded successfully: base.apk!classes2.dex (708 bytes)
-[INFO] Loading DEX file 3/3: base.apk!classes3.dex (2218728 bytes)
-[INFO] DEX file 3 loaded successfully: base.apk!classes3.dex (2218728 bytes)
-[INFO] Native dependency scan completed with no unresolved DT_NEEDED entries. Per-library initialization/JNI results are in runtime diagnostics; native method invocation is not yet fully supported.
-[INFO] APK launcher screenOrientation enum=-1
-[INFO] Dispatching launcher Activity; instruction budget=200000
-[RUNTIME] STRIDE SESSION DIAGNOSTICS
-[RUNTIME] SESSION SUMMARY
-[RUNTIME] Retained events: 12
-[RUNTIME] Dropped older events: 0
-[RUNTIME] Info: 8
-[RUNTIME] Warnings: 0
-[RUNTIME] Missing API events: 2
-[RUNTIME] Runtime errors: 2
-[RUNTIME] Fatal events: 0
-[RUNTIME] Missing classes: 0
-[RUNTIME] Missing methods: 1
-[RUNTIME] DIAGNOSTICS BY COMPONENT
-[RUNTIME] Component | Events | Warnings | Missing API | Errors/Fatal
-[RUNTIME] ART | 2 | 0 | 0 | 2
-[RUNTIME] DexLoader | 6 | 0 | 0 | 0
-[RUNTIME] Launcher | 1 | 0 | 0 | 0
-[RUNTIME] Lifecycle | 1 | 0 | 0 | 0
-[RUNTIME] MethodResolver | 2 | 0 | 2 | 0
-[RUNTIME] FIRST FAILURE SIGNALS
-[RUNTIME] First runtime failure: [1797068951257] ART [INTERPRETER_EXECUTION_FAILED] Dalvik method execution failed
-[RUNTIME] First missing API: [1797068951257] MethodResolver [NO_CODE] Invocation of unresolved method: Landroid/database/sqlite/SQLiteOpenHelper;-><init>(Landroid/content/Context;Ljava/lang/String;Landroid/database/sqlite/SQLiteDatabase$CursorFactory;I)V
-[RUNTIME] EVENT TIMELINE
-[RUNTIME] [1797068947921] #0 [INFO] DexLoader: DEX load started (9062060 bytes)
-[RUNTIME] [1797068950960] #1 [INFO] DexLoader: DEX load completed (7322 classes)
-[RUNTIME] [1797068950960] #2 [INFO] DexLoader: DEX load started (708 bytes)
-[RUNTIME] [1797068950996] #3 [INFO] DexLoader: DEX load completed (2 classes)
-[RUNTIME] [1797068950996] #4 [INFO] DexLoader: DEX load started (2218728 bytes)
-[RUNTIME] [1797068951241] #5 [INFO] DexLoader: DEX load completed (1413 classes)
-[RUNTIME] [1797068951241] #6 [INFO] Launcher: APK launch started | manifest bytes=13936, step budget=200000
-[RUNTIME] [1797068951256] #7 [INFO] Lifecycle: Activity created | Lorg/secuso/privacyfriendly2048/activities/SplashActivity;
-[RUNTIME] [1797068951257] #8 [MISSING_API] MethodResolver: Invocation of unresolved method: Landroid/database/sqlite/SQLiteOpenHelper;-><init>(Landroid/content/Context;Ljava/lang/String;Landroid/database/sqlite/SQLiteDatabase$CursorFactory;I)V
-[RUNTIME] [1797068951257] #9 [MISSING_API] MethodResolver [INVOKE_TARGET_UNRESOLVED]: DEX method reference could not be resolved to app code or a registered framework/JNI bridge | dex_method_index=104 target=Landroid/database/sqlite/SQLiteOpenHelper;-><init>(Landroid/content/Context;Ljava/lang/String;Landroid/database/sqlite/SQLiteDatabase$CursorFactory;I)V caller=Lorg/secuso/privacyfriendly2048/database/PFASQLiteHelper;-><init>(Landroid/content/Context;)V pc=4 | Recovery: Resolve the DEX method_ids entry to a loaded class method or implement the exact framework/JNI signature
-[RUNTIME] [1797068951257] #10 [ERROR] ART [INTERPRETER_EXECUTION_FAILED]: Dalvik method execution failed | Lorg/secuso/privacyfriendly2048/activities/SplashActivity;->onCreate(Landroid/os/Bundle;)V: Call site Lorg/secuso/privacyfriendly2048/activities/SplashActivity;->onCreate(Landroid/os/Bundle;)V at PC 12: Call site Lorg/secuso/privacyfriendly2048/helpers/FirstLaunchManager;-><init>(Landroid/content/Context;)V at PC 16: Unresolved DEX method reference #104: Landroid/database/sqlite/SQLiteOpenHelper;-><init>(Landroid/content/Context;Ljava/lang/String;Landroid/database/sqlite/SQLiteDatabase$CursorFactory;I)V (receiver Lorg/secuso/privacyfriendly2048/database/PFASQLiteHelper;) | Recovery: Use the nested call-site/PC and opcode details to inspect DEX decoding, register use and unresolved framework calls
-[RUNTIME] [1797068951257] #11 [ERROR] ART [ONCREATE_INTERPRETER_ERROR]: ART interpreter failed while executing Activity onCreate | method_id=61051 error=Call site Lorg/secuso/privacyfriendly2048/activities/SplashActivity;->onCreate(Landroid/os/Bundle;)V at PC 12: Call site Lorg/secuso/privacyfriendly2048/helpers/FirstLaunchManager;-><init>(Landroid/content/Context;)V at PC 16: Unresolved DEX method reference #104: Landroid/database/sqlite/SQLiteOpenHelper;-><init>(Landroid/content/Context;Ljava/lang/String;Landroid/database/sqlite/SQLiteDatabase$CursorFactory;I)V (receiver Lorg/secuso/privacyfriendly2048/database/PFASQLiteHelper;) | Recovery: Inspect the failing opcode, register indices, method reference mapping and DEX code-item bounds
-[RUNTIME] MISSING CLASSES
-[RUNTIME] MISSING METHODS
-[RUNTIME] Landroid/database/sqlite/SQLiteOpenHelper;-><init>(Landroid/content/Context;Ljava/lang/String;Landroid/database/sqlite/SQLiteDatabase$CursorFactory;I)V
-[INFO] Runtime returned status=UncaughtException[2], lifecycle=Created, classes=8737, instructions=0, missing APIs=2
-[CRASH] Runtime reported an uncaught Activity lifecycle exception
-[FATAL] Android application crashed with uncaught exception: Runtime reported uncaught exception during Activity lifecycle
-RESULT: Blocked
-RUNTIME READINESS SCORE: 0%
-
-
------ APP RESULT: Chess -----
-============================================================
-APK: Chess
-Package path: base.apk
-Started: 2026-12-12T09:49:11Z
-Package format: apk
-Split APK count: 0
-Native ABIs found by import inspection: arm64-v8a, armeabi-v7a, x86, x86_64
-[INFO] Launch requested for base.apk
-[INFO] Opening APK archive
-[INFO] Package components discovered: 1 APK(s), 0 split(s)
-[WARN] Skipping native library for non-selected ABI: lib/armeabi-v7a/librust-chess-jni.so
-[WARN] Skipping native library for non-selected ABI: lib/x86/librust-chess-jni.so
-[WARN] Skipping native library for non-selected ABI: lib/x86_64/librust-chess-jni.so
-[INFO] Archive scan complete: manifest=true, manifest_bytes=24512, DEX=1, native libraries=1, assets=13 (1003604 bytes), APK components=1
-[INFO] Android package identity: jwtc.android.chess
-[INFO] Selected Android resource tables: base.apk (1235420 bytes)
-[INFO] Initializing ART-compatible runtime
-[MODE] effective=JIT-less native=interpreter jitAvailable=false
-[DISPLAY] Guest Android surface matched host display: 1242x2688 pixels
-[INFO] Package-isolated app data ready: jwtc.android.chess (0 preference file(s) restored)
-[INFO] Registered 13/13 package assets for Android AssetManager (1003604 bytes scanned)
-[INFO] Android resource table merged: base.apk
-[INFO] Resource image scan: 970 entries; bounded to 970 entries, 128 images and 8388608 pixels
-[INFO] Resource image scan progress: 128/970
-[INFO] Resource image scan progress: 256/970
-[INFO] Resource image scan progress: 384/970
-[INFO] Resource image scan progress: 512/970
-[INFO] Resource image scan progress: 640/970
-[INFO] Resource image scan progress: 768/970
-[INFO] Resource image scan progress: 896/970
-[INFO] Decoded 38 Android image resources (156146 pixels); scanned 970/970, deferred 0 entries
-[INFO] Loading DEX file 1/1: base.apk!classes.dex (2296840 bytes)
-[INFO] DEX file 1 loaded successfully: base.apk!classes.dex (2296840 bytes)
-[INFO] Loading native library base.apk!lib/arm64-v8a/librust-chess-jni.so (703104 bytes)
-[INFO] Native ELF image base.apk!lib/arm64-v8a/librust-chess-jni.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[INFO] Native dependency scan completed with no unresolved DT_NEEDED entries. Per-library initialization/JNI results are in runtime diagnostics; native method invocation is not yet fully supported.
-[INFO] APK launcher screenOrientation enum=-1
-[INFO] Dispatching launcher Activity; instruction budget=200000
-[RUNTIME] STRIDE SESSION DIAGNOSTICS
-[RUNTIME] SESSION SUMMARY
-[RUNTIME] Retained events: 11
-[RUNTIME] Dropped older events: 0
-[RUNTIME] Info: 6
-[RUNTIME] Warnings: 0
-[RUNTIME] Missing API events: 2
-[RUNTIME] Runtime errors: 3
-[RUNTIME] Fatal events: 0
-[RUNTIME] Missing classes: 0
-[RUNTIME] Missing methods: 1
-[RUNTIME] DIAGNOSTICS BY COMPONENT
-[RUNTIME] Component | Events | Warnings | Missing API | Errors/Fatal
-[RUNTIME] ART | 1 | 0 | 0 | 1
-[RUNTIME] DexLoader | 2 | 0 | 0 | 0
-[RUNTIME] Launcher | 1 | 0 | 0 | 0
-[RUNTIME] Lifecycle | 1 | 0 | 0 | 1
-[RUNTIME] MethodResolver | 2 | 0 | 2 | 0
-[RUNTIME] NativeExecution | 3 | 0 | 0 | 1
-[RUNTIME] NativeLinker | 1 | 0 | 0 | 0
-[RUNTIME] FIRST FAILURE SIGNALS
-[RUNTIME] First runtime failure: [1797068961412] NativeExecution [SHARED_INITIALIZER_FAILED] Shared constructor execution failed for librust-chess-jni.so: GuestMemory(UnsupportedInstruction(1860256865))
-[RUNTIME] First missing API: [1797068961416] MethodResolver [NO_CODE] Invocation of unresolved method: Ljava/lang/Object;->getClass()Ljava/lang/Class;
-[RUNTIME] EVENT TIMELINE
-[RUNTIME] [1797068960860] #0 [INFO] DexLoader: DEX load started (2296840 bytes)
-[RUNTIME] [1797068961406] #1 [INFO] DexLoader: DEX load completed (2102 classes)
-[RUNTIME] [1797068961407] #2 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized librust-chess-jni.so (Aarch64, 770048 bytes, 2297 relocations, 4 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
-[RUNTIME] [1797068961410] #3 [INFO] NativeExecution [SHARED_NATIVE_PROCESS_READY]: Built one shared guest address space for the resolved ARM64 native dependency graph | modules=1; stack=0x7000000bc000..0x7000001bc000; shared Bionic heap enabled; guest_resident_bytes=10207232 (9.7 MiB) | Recovery: Native constructors and JNI_OnLoad will use this process memory; guest-callable JNI callbacks and pthread scheduling remain separately gated
-[RUNTIME] [1797068961410] #4 [INFO] NativeExecution [NATIVE_STAGING_IMAGES_RELEASED]: Dropped the linker's per-module staging images after the shared process was built | released_bytes=770048 (0.7 MiB); remaining linker staging_bytes=0 | Recovery: Native images are now resident once inside the shared guest process; the guarded per-library isolated fallback is disabled for this package
-[RUNTIME] [1797068961412] #5 [ERROR] NativeExecution [SHARED_INITIALIZER_FAILED]: Shared constructor execution failed for librust-chess-jni.so: GuestMemory(UnsupportedInstruction(1860256865)) | Recovery: Do not continue this module's JNI startup after a constructor failure
-[RUNTIME] [1797068961412] #6 [INFO] Launcher: APK launch started | manifest bytes=24512, step budget=200000
-[RUNTIME] [1797068961416] #7 [MISSING_API] MethodResolver: Invocation of unresolved method: Ljava/lang/Object;->getClass()Ljava/lang/Class;
-[RUNTIME] [1797068961416] #8 [MISSING_API] MethodResolver [INVOKE_TARGET_UNRESOLVED]: DEX method reference could not be resolved to app code or a registered framework/JNI bridge | dex_method_index=9974 target=Ljava/lang/Object;->getClass()Ljava/lang/Class; caller=Landroidx/lifecycle/v;->d(Ljava/lang/String;)V pc=10 | Recovery: Resolve the DEX method_ids entry to a loaded class method or implement the exact framework/JNI signature
-[RUNTIME] [1797068961416] #9 [ERROR] ART [INTERPRETER_EXECUTION_FAILED]: Dalvik method execution failed | Ljwtc/android/chess/start;-><init>()V: Call site Ljwtc/android/chess/start;-><init>()V at PC 0: Call site Lg/j;-><init>()V at PC 0: Call site Landroidx/fragment/app/j;-><init>()V at PC 0: Call site Landroidx/activity/ComponentActivity;-><init>()V at PC 132: Call site Landroidx/lifecycle/v;->a(Landroidx/lifecycle/s;)V at PC 2: Unresolved DEX method reference #9974: Ljava/lang/Object;->getClass()Ljava/lang/Class; (receiver Lm/d;) | Recovery: Use the nested call-site/PC and opcode details to inspect DEX decoding, register use and unresolved framework calls
-[RUNTIME] [1797068961416] #10 [ERROR] Lifecycle [ACTIVITY_CONSTRUCTOR_INTERPRETER_ERROR]: ART interpreter failed while executing the Activity constructor | Call site Ljwtc/android/chess/start;-><init>()V at PC 0: Call site Lg/j;-><init>()V at PC 0: Call site Landroidx/fragment/app/j;-><init>()V at PC 0: Call site Landroidx/activity/ComponentActivity;-><init>()V at PC 132: Call site Landroidx/lifecycle/v;->a(Landroidx/lifecycle/s;)V at PC 2: Unresolved DEX method reference #9974: Ljava/lang/Object;->getClass()Ljava/lang/Class; (receiver Lm/d;)
-[RUNTIME] MISSING CLASSES
-[RUNTIME] MISSING METHODS
-[RUNTIME] Ljava/lang/Object;->getClass()Ljava/lang/Class;
-[INFO] Runtime returned status=UncaughtException[2], lifecycle=NotStarted, classes=2102, instructions=0, missing APIs=2
-[CRASH] Runtime reported an uncaught Activity lifecycle exception
-[FATAL] Android application crashed with uncaught exception: Runtime reported uncaught exception during Activity lifecycle
-RESULT: Blocked
-RUNTIME READINESS SCORE: 0%
-
-
------ APP RESULT: 2048 -----
-============================================================
-APK: 2048
-Package path: base.apk
-Started: 2026-12-12T09:49:21Z
+Started: 2026-12-18T13:39:20Z
 Package format: xapk
 Split APK count: 18
 Native ABIs found by import inspection: none
@@ -240,61 +76,61 @@ Native ABIs found by import inspection: none
 [RUNTIME] FIRST FAILURE SIGNALS
 [RUNTIME] No runtime error/fatal event was retained.
 [RUNTIME] EVENT TIMELINE
-[RUNTIME] [1797068962173] #0 [INFO] DexLoader: DEX load started (7059288 bytes)
-[RUNTIME] [1797068964043] #1 [INFO] DexLoader: DEX load completed (6502 classes)
-[RUNTIME] [1797068964043] #2 [INFO] Launcher: APK launch started | manifest bytes=9552, step budget=200000
-[RUNTIME] [1797068964043] #3 [INFO] Display: MANIFEST_ORIENTATION_APPLIED | Android screenOrientation=1 resolved to Portrait (1242x2688)
-[RUNTIME] [1797068964051] #4 [INFO] Lifecycle: Activity created | Lcom/tpcstld/twozerogame/MainActivity;
-[RUNTIME] [1797068964053] #5 [INFO] ART [ONCREATE_EXECUTED]: Activity onCreate execution returned | steps=2267 stop=ReturnedVoid
-[RUNTIME] [1797068964053] #6 [INFO] Lifecycle: Activity started | Lcom/tpcstld/twozerogame/MainActivity;
-[RUNTIME] [1797068964053] #7 [INFO] Lifecycle: Activity resumed | Lcom/tpcstld/twozerogame/MainActivity;
-[RUNTIME] [1797068964054] #8 [INFO] ART [ONRESUME_EXECUTED]: Activity onResume execution returned | steps=1197 stop=ReturnedVoid
-[RUNTIME] [1797068964062] #9 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="131072"@(124,144) size=67.6 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964071] #10 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=3 text_commands=2 samples="You Win!"@(583,647) size=214.1 color=#FFF9F6F2 align=1 | "Tap to Continue"@(583,765) size=75.0 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964072] #11 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="32"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964072] #12 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="512"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964073] #13 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="2048"@(124,154) size=101.5 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964073] #14 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="8192"@(124,154) size=101.5 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964074] #15 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="524288"@(124,144) size=67.6 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964074] #16 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="4096"@(124,154) size=101.5 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964075] #17 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="8"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964075] #18 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="2"@(124,157) size=112.7 color=#FF776E65 align=1
-[RUNTIME] [1797068964075] #19 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="256"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964084] #20 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=3 text_commands=2 samples="You Win!"@(583,647) size=214.1 color=#FFF9F6F2 align=1 | "For now…"@(583,765) size=75.0 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964085] #21 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="16"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964085] #22 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="16384"@(124,148) size=81.2 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964086] #23 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="4"@(124,157) size=112.7 color=#FF776E65 align=1
-[RUNTIME] [1797068964105] #24 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1242x2688 commands=22 text_commands=1 samples="2048"@(38,647) size=225.5 color=#FF776E65 align=0
-[RUNTIME] [1797068964114] #25 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=2 text_commands=1 samples="Game Over!"@(583,647) size=214.1 color=#FF776E65 align=1
-[RUNTIME] [1797068964114] #26 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="262144"@(124,144) size=67.6 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964115] #27 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="64"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964115] #28 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="32768"@(124,148) size=81.2 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964116] #29 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="1024"@(124,154) size=101.5 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964116] #30 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="128"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964117] #31 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="65536"@(124,148) size=81.2 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964117] #32 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="1048576"@(124,141) size=58.0 color=#FFF9F6F2 align=1
-[RUNTIME] [1797068964117] #33 [INFO] Graphics [GUEST_CANVAS_TEXT_COMMANDS]: Initial custom-view Canvas text commands were inspected before rasterization | commands=16 text_commands=4 samples="HIGH SCORE"@(1057.0,579.0) size=37.6 color=#FFD6CDC4 | "3088"@(1057.0,672.0) size=75.0 color=#FFF9F6F2 | "SCORE"@(775.0,579.0) size=37.6 color=#FFD6CDC4 | "472"@(775.0,672.0) size=75.0 color=#FFF9F6F2
-[RUNTIME] [1797068964121] #34 [INFO] Graphics [GUEST_CUSTOM_VIEW_ONDRAW_EXECUTED]: App-owned custom View.onDraw(Canvas) executed and its drawing commands were replayed | class=Lcom/tpcstld/twozerogame/MainView; instructions=1342 commands=16
-[RUNTIME] [1797068964121] #35 [INFO] Graphics [MANAGED_FRAME_PRESENTED]: Guest Canvas frame completed and was copied to the host framebuffer | managed_frames=1 first_frame_render_ms=63.27
-[RUNTIME] [1797068964121] #36 [INFO] Graphics: ACTIVITY_TEXT_RENDER_SUMMARY | views=1 text_views=0 text_views_with_text=0 empty_text_views=0 unresolved_text_references=0 text_color_matches_background=0
-[RUNTIME] [1797068964121] #37 [INFO] Graphics: ACTIVITY_VIEW_TREE_RENDERED | Managed Activity View hierarchy rasterized into the guest Surface
-[RUNTIME] [1797068964121] #38 [INFO] Launcher [LAUNCH_PIPELINE_RETURNED]: APK launch pipeline reached the resumed lifecycle state | instructions=3464 classes=6502 heap_bytes=34615294 missing_api_events=0 | Recovery: This confirms lifecycle dispatch only; it does not prove a persistent app session or rendered frames
+[RUNTIME] [1797601161834] #0 [INFO] DexLoader: DEX load started (7059288 bytes)
+[RUNTIME] [1797601165305] #1 [INFO] DexLoader: DEX load completed (6502 classes)
+[RUNTIME] [1797601165305] #2 [INFO] Launcher: APK launch started | manifest bytes=9552, step budget=200000
+[RUNTIME] [1797601165305] #3 [INFO] Display: MANIFEST_ORIENTATION_APPLIED | Android screenOrientation=1 resolved to Portrait (1242x2688)
+[RUNTIME] [1797601165316] #4 [INFO] Lifecycle: Activity created | Lcom/tpcstld/twozerogame/MainActivity;
+[RUNTIME] [1797601165319] #5 [INFO] ART [ONCREATE_EXECUTED]: Activity onCreate execution returned | steps=2267 stop=ReturnedVoid
+[RUNTIME] [1797601165319] #6 [INFO] Lifecycle: Activity started | Lcom/tpcstld/twozerogame/MainActivity;
+[RUNTIME] [1797601165319] #7 [INFO] Lifecycle: Activity resumed | Lcom/tpcstld/twozerogame/MainActivity;
+[RUNTIME] [1797601165320] #8 [INFO] ART [ONRESUME_EXECUTED]: Activity onResume execution returned | steps=1273 stop=ReturnedVoid
+[RUNTIME] [1797601165327] #9 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="8"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165328] #10 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="4"@(124,157) size=112.7 color=#FF776E65 align=1
+[RUNTIME] [1797601165328] #11 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="256"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165328] #12 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="8192"@(124,154) size=101.5 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165329] #13 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="32"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165329] #14 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="524288"@(124,144) size=67.6 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165337] #15 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=3 text_commands=2 samples="You Win!"@(583,647) size=214.1 color=#FFF9F6F2 align=1 | "For now…"@(583,765) size=75.0 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165338] #16 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="2048"@(124,154) size=101.5 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165338] #17 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="1024"@(124,154) size=101.5 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165338] #18 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="1048576"@(124,141) size=58.0 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165338] #19 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="16384"@(124,148) size=81.2 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165339] #20 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="128"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165339] #21 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="16"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165346] #22 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=3 text_commands=2 samples="You Win!"@(583,647) size=214.1 color=#FFF9F6F2 align=1 | "Tap to Continue"@(583,765) size=75.0 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165346] #23 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="64"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165347] #24 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="262144"@(124,144) size=67.6 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165347] #25 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="65536"@(124,148) size=81.2 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165347] #26 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="4096"@(124,154) size=101.5 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165347] #27 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="131072"@(124,144) size=67.6 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165368] #28 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1242x2688 commands=22 text_commands=1 samples="2048"@(38,647) size=225.5 color=#FF776E65 align=0
+[RUNTIME] [1797601165376] #29 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=2 text_commands=1 samples="Game Over!"@(583,647) size=214.1 color=#FF776E65 align=1
+[RUNTIME] [1797601165376] #30 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="512"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165376] #31 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="2"@(124,157) size=112.7 color=#FF776E65 align=1
+[RUNTIME] [1797601165377] #32 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="32768"@(124,148) size=81.2 color=#FFF9F6F2 align=1
+[RUNTIME] [1797601165377] #33 [INFO] Graphics [GUEST_CANVAS_TEXT_COMMANDS]: Initial custom-view Canvas text commands were inspected before rasterization | commands=20 text_commands=4 samples="HIGH SCORE"@(1057.0,579.0) size=37.6 color=#FFD6CDC4 | "3088"@(1057.0,672.0) size=75.0 color=#FFF9F6F2 | "SCORE"@(754.0,579.0) size=37.6 color=#FFD6CDC4 | "1684"@(754.0,672.0) size=75.0 color=#FFF9F6F2
+[RUNTIME] [1797601165380] #34 [INFO] Graphics [GUEST_CUSTOM_VIEW_ONDRAW_EXECUTED]: App-owned custom View.onDraw(Canvas) executed and its drawing commands were replayed | class=Lcom/tpcstld/twozerogame/MainView; instructions=1474 commands=20
+[RUNTIME] [1797601165380] #35 [INFO] Graphics [MANAGED_FRAME_PRESENTED]: Guest Canvas frame completed and was copied to the host framebuffer | managed_frames=1 first_frame_render_ms=57.35
+[RUNTIME] [1797601165380] #36 [INFO] Graphics: ACTIVITY_TEXT_RENDER_SUMMARY | views=1 text_views=0 text_views_with_text=0 empty_text_views=0 unresolved_text_references=0 text_color_matches_background=0
+[RUNTIME] [1797601165380] #37 [INFO] Graphics: ACTIVITY_VIEW_TREE_RENDERED | Managed Activity View hierarchy rasterized into the guest Surface
+[RUNTIME] [1797601165380] #38 [INFO] Launcher [LAUNCH_PIPELINE_RETURNED]: APK launch pipeline reached the resumed lifecycle state | instructions=3540 classes=6502 heap_bytes=34615553 missing_api_events=0 | Recovery: This confirms lifecycle dispatch only; it does not prove a persistent app session or rendered frames
 [RUNTIME] MISSING CLASSES
 [RUNTIME] MISSING METHODS
-[INFO] Runtime returned status=LifecycleReady (guest loop inactive)[5], lifecycle=Resumed, classes=6502, instructions=3464, missing APIs=0
+[INFO] Runtime returned status=LifecycleReady (guest loop inactive)[5], lifecycle=Resumed, classes=6502, instructions=3540, missing APIs=0
 [INFO] Runtime handle retained after lifecycle dispatch
 [INFO] Runtime session retained; host display-link will pump queued guest input and refresh the guest surface
 Launch status code: 5
 Lifecycle state: Resumed
 DEX classes loaded: 6502
-Guest instructions executed at launch: 3464
+Guest instructions executed at launch: 3540
 Missing Android APIs: 0
 [RUST] STRIDE SESSION DIAGNOSTICS
 [RUST] SESSION SUMMARY
-[RUST] Retained events: 40
+[RUST] Retained events: 39
 [RUST] Dropped older events: 0
 [RUST] Info: 39
-[RUST] Warnings: 1
+[RUST] Warnings: 0
 [RUST] Missing API events: 0
 [RUST] Runtime errors: 0
 [RUST] Fatal events: 0
@@ -305,52 +141,51 @@ Missing Android APIs: 0
 [RUST] ART | 2 | 0 | 0 | 0
 [RUST] DexLoader | 2 | 0 | 0 | 0
 [RUST] Display | 1 | 0 | 0 | 0
-[RUST] Graphics | 30 | 1 | 0 | 0
+[RUST] Graphics | 29 | 0 | 0 | 0
 [RUST] Launcher | 2 | 0 | 0 | 0
 [RUST] Lifecycle | 3 | 0 | 0 | 0
 [RUST] FIRST FAILURE SIGNALS
 [RUST] No runtime error/fatal event was retained.
 [RUST] EVENT TIMELINE
-[RUST] [1797068962173] #0 [INFO] DexLoader: DEX load started (7059288 bytes)
-[RUST] [1797068964043] #1 [INFO] DexLoader: DEX load completed (6502 classes)
-[RUST] [1797068964043] #2 [INFO] Launcher: APK launch started | manifest bytes=9552, step budget=200000
-[RUST] [1797068964043] #3 [INFO] Display: MANIFEST_ORIENTATION_APPLIED | Android screenOrientation=1 resolved to Portrait (1242x2688)
-[RUST] [1797068964051] #4 [INFO] Lifecycle: Activity created | Lcom/tpcstld/twozerogame/MainActivity;
-[RUST] [1797068964053] #5 [INFO] ART [ONCREATE_EXECUTED]: Activity onCreate execution returned | steps=2267 stop=ReturnedVoid
-[RUST] [1797068964053] #6 [INFO] Lifecycle: Activity started | Lcom/tpcstld/twozerogame/MainActivity;
-[RUST] [1797068964053] #7 [INFO] Lifecycle: Activity resumed | Lcom/tpcstld/twozerogame/MainActivity;
-[RUST] [1797068964054] #8 [INFO] ART [ONRESUME_EXECUTED]: Activity onResume execution returned | steps=1197 stop=ReturnedVoid
-[RUST] [1797068964062] #9 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="131072"@(124,144) size=67.6 color=#FFF9F6F2 align=1
-[RUST] [1797068964071] #10 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=3 text_commands=2 samples="You Win!"@(583,647) size=214.1 color=#FFF9F6F2 align=1 | "Tap to Continue"@(583,765) size=75.0 color=#FFF9F6F2 align=1
-[RUST] [1797068964072] #11 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="32"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[RUST] [1797068964072] #12 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="512"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[RUST] [1797068964073] #13 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="2048"@(124,154) size=101.5 color=#FFF9F6F2 align=1
-[RUST] [1797068964073] #14 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="8192"@(124,154) size=101.5 color=#FFF9F6F2 align=1
-[RUST] [1797068964074] #15 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="524288"@(124,144) size=67.6 color=#FFF9F6F2 align=1
-[RUST] [1797068964074] #16 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="4096"@(124,154) size=101.5 color=#FFF9F6F2 align=1
-[RUST] [1797068964075] #17 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="8"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[RUST] [1797068964075] #18 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="2"@(124,157) size=112.7 color=#FF776E65 align=1
-[RUST] [1797068964075] #19 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="256"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[RUST] [1797068964084] #20 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=3 text_commands=2 samples="You Win!"@(583,647) size=214.1 color=#FFF9F6F2 align=1 | "For now…"@(583,765) size=75.0 color=#FFF9F6F2 align=1
-[RUST] [1797068964085] #21 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="16"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[RUST] [1797068964085] #22 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="16384"@(124,148) size=81.2 color=#FFF9F6F2 align=1
-[RUST] [1797068964086] #23 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="4"@(124,157) size=112.7 color=#FF776E65 align=1
-[RUST] [1797068964105] #24 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1242x2688 commands=22 text_commands=1 samples="2048"@(38,647) size=225.5 color=#FF776E65 align=0
-[RUST] [1797068964114] #25 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=2 text_commands=1 samples="Game Over!"@(583,647) size=214.1 color=#FF776E65 align=1
-[RUST] [1797068964114] #26 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="262144"@(124,144) size=67.6 color=#FFF9F6F2 align=1
-[RUST] [1797068964115] #27 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="64"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[RUST] [1797068964115] #28 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="32768"@(124,148) size=81.2 color=#FFF9F6F2 align=1
-[RUST] [1797068964116] #29 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="1024"@(124,154) size=101.5 color=#FFF9F6F2 align=1
-[RUST] [1797068964116] #30 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="128"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[RUST] [1797068964117] #31 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="65536"@(124,148) size=81.2 color=#FFF9F6F2 align=1
-[RUST] [1797068964117] #32 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="1048576"@(124,141) size=58.0 color=#FFF9F6F2 align=1
-[RUST] [1797068964117] #33 [INFO] Graphics [GUEST_CANVAS_TEXT_COMMANDS]: Initial custom-view Canvas text commands were inspected before rasterization | commands=16 text_commands=4 samples="HIGH SCORE"@(1057.0,579.0) size=37.6 color=#FFD6CDC4 | "3088"@(1057.0,672.0) size=75.0 color=#FFF9F6F2 | "SCORE"@(775.0,579.0) size=37.6 color=#FFD6CDC4 | "472"@(775.0,672.0) size=75.0 color=#FFF9F6F2
-[RUST] [1797068964121] #34 [INFO] Graphics [GUEST_CUSTOM_VIEW_ONDRAW_EXECUTED]: App-owned custom View.onDraw(Canvas) executed and its drawing commands were replayed | class=Lcom/tpcstld/twozerogame/MainView; instructions=1342 commands=16
-[RUST] [1797068964121] #35 [INFO] Graphics [MANAGED_FRAME_PRESENTED]: Guest Canvas frame completed and was copied to the host framebuffer | managed_frames=1 first_frame_render_ms=63.27
-[RUST] [1797068964121] #36 [INFO] Graphics: ACTIVITY_TEXT_RENDER_SUMMARY | views=1 text_views=0 text_views_with_text=0 empty_text_views=0 unresolved_text_references=0 text_color_matches_background=0
-[RUST] [1797068964121] #37 [INFO] Graphics: ACTIVITY_VIEW_TREE_RENDERED | Managed Activity View hierarchy rasterized into the guest Surface
-[RUST] [1797068964121] #38 [INFO] Launcher [LAUNCH_PIPELINE_RETURNED]: APK launch pipeline reached the resumed lifecycle state | instructions=3464 classes=6502 heap_bytes=34615294 missing_api_events=0 | Recovery: This confirms lifecycle dispatch only; it does not prove a persistent app session or rendered frames
-[RUST] [1797068964129] #39 [WARNING] Graphics [NATIVE_TEXT_PAINTED_NOTHING]: CoreGraphics text drew no pixels; built-in glyph fallback is in use | fallback_text_draws_so_far=30 | Recovery: Text stays visible (blocky); the native text context needs investigation
+[RUST] [1797601161834] #0 [INFO] DexLoader: DEX load started (7059288 bytes)
+[RUST] [1797601165305] #1 [INFO] DexLoader: DEX load completed (6502 classes)
+[RUST] [1797601165305] #2 [INFO] Launcher: APK launch started | manifest bytes=9552, step budget=200000
+[RUST] [1797601165305] #3 [INFO] Display: MANIFEST_ORIENTATION_APPLIED | Android screenOrientation=1 resolved to Portrait (1242x2688)
+[RUST] [1797601165316] #4 [INFO] Lifecycle: Activity created | Lcom/tpcstld/twozerogame/MainActivity;
+[RUST] [1797601165319] #5 [INFO] ART [ONCREATE_EXECUTED]: Activity onCreate execution returned | steps=2267 stop=ReturnedVoid
+[RUST] [1797601165319] #6 [INFO] Lifecycle: Activity started | Lcom/tpcstld/twozerogame/MainActivity;
+[RUST] [1797601165319] #7 [INFO] Lifecycle: Activity resumed | Lcom/tpcstld/twozerogame/MainActivity;
+[RUST] [1797601165320] #8 [INFO] ART [ONRESUME_EXECUTED]: Activity onResume execution returned | steps=1273 stop=ReturnedVoid
+[RUST] [1797601165327] #9 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="8"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[RUST] [1797601165328] #10 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="4"@(124,157) size=112.7 color=#FF776E65 align=1
+[RUST] [1797601165328] #11 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="256"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[RUST] [1797601165328] #12 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="8192"@(124,154) size=101.5 color=#FFF9F6F2 align=1
+[RUST] [1797601165329] #13 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="32"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[RUST] [1797601165329] #14 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="524288"@(124,144) size=67.6 color=#FFF9F6F2 align=1
+[RUST] [1797601165337] #15 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=3 text_commands=2 samples="You Win!"@(583,647) size=214.1 color=#FFF9F6F2 align=1 | "For now…"@(583,765) size=75.0 color=#FFF9F6F2 align=1
+[RUST] [1797601165338] #16 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="2048"@(124,154) size=101.5 color=#FFF9F6F2 align=1
+[RUST] [1797601165338] #17 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="1024"@(124,154) size=101.5 color=#FFF9F6F2 align=1
+[RUST] [1797601165338] #18 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="1048576"@(124,141) size=58.0 color=#FFF9F6F2 align=1
+[RUST] [1797601165338] #19 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="16384"@(124,148) size=81.2 color=#FFF9F6F2 align=1
+[RUST] [1797601165339] #20 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="128"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[RUST] [1797601165339] #21 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="16"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[RUST] [1797601165346] #22 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=3 text_commands=2 samples="You Win!"@(583,647) size=214.1 color=#FFF9F6F2 align=1 | "Tap to Continue"@(583,765) size=75.0 color=#FFF9F6F2 align=1
+[RUST] [1797601165346] #23 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="64"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[RUST] [1797601165347] #24 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="262144"@(124,144) size=67.6 color=#FFF9F6F2 align=1
+[RUST] [1797601165347] #25 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="65536"@(124,148) size=81.2 color=#FFF9F6F2 align=1
+[RUST] [1797601165347] #26 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="4096"@(124,154) size=101.5 color=#FFF9F6F2 align=1
+[RUST] [1797601165347] #27 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="131072"@(124,144) size=67.6 color=#FFF9F6F2 align=1
+[RUST] [1797601165368] #28 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1242x2688 commands=22 text_commands=1 samples="2048"@(38,647) size=225.5 color=#FF776E65 align=0
+[RUST] [1797601165376] #29 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=2 text_commands=1 samples="Game Over!"@(583,647) size=214.1 color=#FF776E65 align=1
+[RUST] [1797601165376] #30 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="512"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[RUST] [1797601165376] #31 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="2"@(124,157) size=112.7 color=#FF776E65 align=1
+[RUST] [1797601165377] #32 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="32768"@(124,148) size=81.2 color=#FFF9F6F2 align=1
+[RUST] [1797601165377] #33 [INFO] Graphics [GUEST_CANVAS_TEXT_COMMANDS]: Initial custom-view Canvas text commands were inspected before rasterization | commands=20 text_commands=4 samples="HIGH SCORE"@(1057.0,579.0) size=37.6 color=#FFD6CDC4 | "3088"@(1057.0,672.0) size=75.0 color=#FFF9F6F2 | "SCORE"@(754.0,579.0) size=37.6 color=#FFD6CDC4 | "1684"@(754.0,672.0) size=75.0 color=#FFF9F6F2
+[RUST] [1797601165380] #34 [INFO] Graphics [GUEST_CUSTOM_VIEW_ONDRAW_EXECUTED]: App-owned custom View.onDraw(Canvas) executed and its drawing commands were replayed | class=Lcom/tpcstld/twozerogame/MainView; instructions=1474 commands=20
+[RUST] [1797601165380] #35 [INFO] Graphics [MANAGED_FRAME_PRESENTED]: Guest Canvas frame completed and was copied to the host framebuffer | managed_frames=1 first_frame_render_ms=57.35
+[RUST] [1797601165380] #36 [INFO] Graphics: ACTIVITY_TEXT_RENDER_SUMMARY | views=1 text_views=0 text_views_with_text=0 empty_text_views=0 unresolved_text_references=0 text_color_matches_background=0
+[RUST] [1797601165380] #37 [INFO] Graphics: ACTIVITY_VIEW_TREE_RENDERED | Managed Activity View hierarchy rasterized into the guest Surface
+[RUST] [1797601165380] #38 [INFO] Launcher [LAUNCH_PIPELINE_RETURNED]: APK launch pipeline reached the resumed lifecycle state | instructions=3540 classes=6502 heap_bytes=34615553 missing_api_events=0 | Recovery: This confirms lifecycle dispatch only; it does not prove a persistent app session or rendered frames
 [RUST] MISSING CLASSES
 [RUST] MISSING METHODS
 Final guest frame count: 2
@@ -358,10 +193,10 @@ Final guest FPS: 0.00
 Final runtime diagnostics snapshot:
 STRIDE SESSION DIAGNOSTICS
 SESSION SUMMARY
-Retained events: 40
+Retained events: 39
 Dropped older events: 0
 Info: 39
-Warnings: 1
+Warnings: 0
 Missing API events: 0
 Runtime errors: 0
 Fatal events: 0
@@ -373,7 +208,7 @@ Component | Events | Warnings | Missing API | Errors/Fatal
 ART | 2 | 0 | 0 | 0
 DexLoader | 2 | 0 | 0 | 0
 Display | 1 | 0 | 0 | 0
-Graphics | 30 | 1 | 0 | 0
+Graphics | 29 | 0 | 0 | 0
 Launcher | 2 | 0 | 0 | 0
 Lifecycle | 3 | 0 | 0 | 0
 
@@ -381,61 +216,246 @@ FIRST FAILURE SIGNALS
 No runtime error/fatal event was retained.
 
 EVENT TIMELINE
-[1797068962173] #0 [INFO] DexLoader: DEX load started (7059288 bytes)
-[1797068964043] #1 [INFO] DexLoader: DEX load completed (6502 classes)
-[1797068964043] #2 [INFO] Launcher: APK launch started | manifest bytes=9552, step budget=200000
-[1797068964043] #3 [INFO] Display: MANIFEST_ORIENTATION_APPLIED | Android screenOrientation=1 resolved to Portrait (1242x2688)
-[1797068964051] #4 [INFO] Lifecycle: Activity created | Lcom/tpcstld/twozerogame/MainActivity;
-[1797068964053] #5 [INFO] ART [ONCREATE_EXECUTED]: Activity onCreate execution returned | steps=2267 stop=ReturnedVoid
-[1797068964053] #6 [INFO] Lifecycle: Activity started | Lcom/tpcstld/twozerogame/MainActivity;
-[1797068964053] #7 [INFO] Lifecycle: Activity resumed | Lcom/tpcstld/twozerogame/MainActivity;
-[1797068964054] #8 [INFO] ART [ONRESUME_EXECUTED]: Activity onResume execution returned | steps=1197 stop=ReturnedVoid
-[1797068964062] #9 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="131072"@(124,144) size=67.6 color=#FFF9F6F2 align=1
-[1797068964071] #10 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=3 text_commands=2 samples="You Win!"@(583,647) size=214.1 color=#FFF9F6F2 align=1 | "Tap to Continue"@(583,765) size=75.0 color=#FFF9F6F2 align=1
-[1797068964072] #11 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="32"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[1797068964072] #12 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="512"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[1797068964073] #13 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="2048"@(124,154) size=101.5 color=#FFF9F6F2 align=1
-[1797068964073] #14 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="8192"@(124,154) size=101.5 color=#FFF9F6F2 align=1
-[1797068964074] #15 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="524288"@(124,144) size=67.6 color=#FFF9F6F2 align=1
-[1797068964074] #16 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="4096"@(124,154) size=101.5 color=#FFF9F6F2 align=1
-[1797068964075] #17 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="8"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[1797068964075] #18 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="2"@(124,157) size=112.7 color=#FF776E65 align=1
-[1797068964075] #19 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="256"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[1797068964084] #20 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=3 text_commands=2 samples="You Win!"@(583,647) size=214.1 color=#FFF9F6F2 align=1 | "For now…"@(583,765) size=75.0 color=#FFF9F6F2 align=1
-[1797068964085] #21 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="16"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[1797068964085] #22 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="16384"@(124,148) size=81.2 color=#FFF9F6F2 align=1
-[1797068964086] #23 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="4"@(124,157) size=112.7 color=#FF776E65 align=1
-[1797068964105] #24 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1242x2688 commands=22 text_commands=1 samples="2048"@(38,647) size=225.5 color=#FF776E65 align=0
-[1797068964114] #25 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=2 text_commands=1 samples="Game Over!"@(583,647) size=214.1 color=#FF776E65 align=1
-[1797068964114] #26 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="262144"@(124,144) size=67.6 color=#FFF9F6F2 align=1
-[1797068964115] #27 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="64"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[1797068964115] #28 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="32768"@(124,148) size=81.2 color=#FFF9F6F2 align=1
-[1797068964116] #29 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="1024"@(124,154) size=101.5 color=#FFF9F6F2 align=1
-[1797068964116] #30 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="128"@(124,157) size=112.7 color=#FFF9F6F2 align=1
-[1797068964117] #31 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="65536"@(124,148) size=81.2 color=#FFF9F6F2 align=1
-[1797068964117] #32 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="1048576"@(124,141) size=58.0 color=#FFF9F6F2 align=1
-[1797068964117] #33 [INFO] Graphics [GUEST_CANVAS_TEXT_COMMANDS]: Initial custom-view Canvas text commands were inspected before rasterization | commands=16 text_commands=4 samples="HIGH SCORE"@(1057.0,579.0) size=37.6 color=#FFD6CDC4 | "3088"@(1057.0,672.0) size=75.0 color=#FFF9F6F2 | "SCORE"@(775.0,579.0) size=37.6 color=#FFD6CDC4 | "472"@(775.0,672.0) size=75.0 color=#FFF9F6F2
-[1797068964121] #34 [INFO] Graphics [GUEST_CUSTOM_VIEW_ONDRAW_EXECUTED]: App-owned custom View.onDraw(Canvas) executed and its drawing commands were replayed | class=Lcom/tpcstld/twozerogame/MainView; instructions=1342 commands=16
-[1797068964121] #35 [INFO] Graphics [MANAGED_FRAME_PRESENTED]: Guest Canvas frame completed and was copied to the host framebuffer | managed_frames=1 first_frame_render_ms=63.27
-[1797068964121] #36 [INFO] Graphics: ACTIVITY_TEXT_RENDER_SUMMARY | views=1 text_views=0 text_views_with_text=0 empty_text_views=0 unresolved_text_references=0 text_color_matches_background=0
-[1797068964121] #37 [INFO] Graphics: ACTIVITY_VIEW_TREE_RENDERED | Managed Activity View hierarchy rasterized into the guest Surface
-[1797068964121] #38 [INFO] Launcher [LAUNCH_PIPELINE_RETURNED]: APK launch pipeline reached the resumed lifecycle state | instructions=3464 classes=6502 heap_bytes=34615294 missing_api_events=0 | Recovery: This confirms lifecycle dispatch only; it does not prove a persistent app session or rendered frames
-[1797068964129] #39 [WARNING] Graphics [NATIVE_TEXT_PAINTED_NOTHING]: CoreGraphics text drew no pixels; built-in glyph fallback is in use | fallback_text_draws_so_far=30 | Recovery: Text stays visible (blocky); the native text context needs investigation
+[1797601161834] #0 [INFO] DexLoader: DEX load started (7059288 bytes)
+[1797601165305] #1 [INFO] DexLoader: DEX load completed (6502 classes)
+[1797601165305] #2 [INFO] Launcher: APK launch started | manifest bytes=9552, step budget=200000
+[1797601165305] #3 [INFO] Display: MANIFEST_ORIENTATION_APPLIED | Android screenOrientation=1 resolved to Portrait (1242x2688)
+[1797601165316] #4 [INFO] Lifecycle: Activity created | Lcom/tpcstld/twozerogame/MainActivity;
+[1797601165319] #5 [INFO] ART [ONCREATE_EXECUTED]: Activity onCreate execution returned | steps=2267 stop=ReturnedVoid
+[1797601165319] #6 [INFO] Lifecycle: Activity started | Lcom/tpcstld/twozerogame/MainActivity;
+[1797601165319] #7 [INFO] Lifecycle: Activity resumed | Lcom/tpcstld/twozerogame/MainActivity;
+[1797601165320] #8 [INFO] ART [ONRESUME_EXECUTED]: Activity onResume execution returned | steps=1273 stop=ReturnedVoid
+[1797601165327] #9 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="8"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[1797601165328] #10 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="4"@(124,157) size=112.7 color=#FF776E65 align=1
+[1797601165328] #11 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="256"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[1797601165328] #12 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="8192"@(124,154) size=101.5 color=#FFF9F6F2 align=1
+[1797601165329] #13 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="32"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[1797601165329] #14 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="524288"@(124,144) size=67.6 color=#FFF9F6F2 align=1
+[1797601165337] #15 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=3 text_commands=2 samples="You Win!"@(583,647) size=214.1 color=#FFF9F6F2 align=1 | "For now…"@(583,765) size=75.0 color=#FFF9F6F2 align=1
+[1797601165338] #16 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="2048"@(124,154) size=101.5 color=#FFF9F6F2 align=1
+[1797601165338] #17 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="1024"@(124,154) size=101.5 color=#FFF9F6F2 align=1
+[1797601165338] #18 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="1048576"@(124,141) size=58.0 color=#FFF9F6F2 align=1
+[1797601165338] #19 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="16384"@(124,148) size=81.2 color=#FFF9F6F2 align=1
+[1797601165339] #20 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="128"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[1797601165339] #21 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="16"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[1797601165346] #22 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=3 text_commands=2 samples="You Win!"@(583,647) size=214.1 color=#FFF9F6F2 align=1 | "Tap to Continue"@(583,765) size=75.0 color=#FFF9F6F2 align=1
+[1797601165346] #23 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="64"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[1797601165347] #24 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="262144"@(124,144) size=67.6 color=#FFF9F6F2 align=1
+[1797601165347] #25 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="65536"@(124,148) size=81.2 color=#FFF9F6F2 align=1
+[1797601165347] #26 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="4096"@(124,154) size=101.5 color=#FFF9F6F2 align=1
+[1797601165347] #27 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="131072"@(124,144) size=67.6 color=#FFF9F6F2 align=1
+[1797601165368] #28 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1242x2688 commands=22 text_commands=1 samples="2048"@(38,647) size=225.5 color=#FF776E65 align=0
+[1797601165376] #29 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=1166x1166 commands=2 text_commands=1 samples="Game Over!"@(583,647) size=214.1 color=#FF776E65 align=1
+[1797601165376] #30 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="512"@(124,157) size=112.7 color=#FFF9F6F2 align=1
+[1797601165376] #31 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="2"@(124,157) size=112.7 color=#FF776E65 align=1
+[1797601165377] #32 [INFO] Graphics: OFFSCREEN_BITMAP_CANVAS_FLUSHED | bitmap=248x248 commands=2 text_commands=1 samples="32768"@(124,148) size=81.2 color=#FFF9F6F2 align=1
+[1797601165377] #33 [INFO] Graphics [GUEST_CANVAS_TEXT_COMMANDS]: Initial custom-view Canvas text commands were inspected before rasterization | commands=20 text_commands=4 samples="HIGH SCORE"@(1057.0,579.0) size=37.6 color=#FFD6CDC4 | "3088"@(1057.0,672.0) size=75.0 color=#FFF9F6F2 | "SCORE"@(754.0,579.0) size=37.6 color=#FFD6CDC4 | "1684"@(754.0,672.0) size=75.0 color=#FFF9F6F2
+[1797601165380] #34 [INFO] Graphics [GUEST_CUSTOM_VIEW_ONDRAW_EXECUTED]: App-owned custom View.onDraw(Canvas) executed and its drawing commands were replayed | class=Lcom/tpcstld/twozerogame/MainView; instructions=1474 commands=20
+[1797601165380] #35 [INFO] Graphics [MANAGED_FRAME_PRESENTED]: Guest Canvas frame completed and was copied to the host framebuffer | managed_frames=1 first_frame_render_ms=57.35
+[1797601165380] #36 [INFO] Graphics: ACTIVITY_TEXT_RENDER_SUMMARY | views=1 text_views=0 text_views_with_text=0 empty_text_views=0 unresolved_text_references=0 text_color_matches_background=0
+[1797601165380] #37 [INFO] Graphics: ACTIVITY_VIEW_TREE_RENDERED | Managed Activity View hierarchy rasterized into the guest Surface
+[1797601165380] #38 [INFO] Launcher [LAUNCH_PIPELINE_RETURNED]: APK launch pipeline reached the resumed lifecycle state | instructions=3540 classes=6502 heap_bytes=34615553 missing_api_events=0 | Recovery: This confirms lifecycle dispatch only; it does not prove a persistent app session or rendered frames
 
 MISSING CLASSES
 
 MISSING METHODS
 
-Observation ended: 2026-12-12T09:49:54Z
-RESULT: Blocked
-RUNTIME READINESS SCORE: 0%
+Observation ended: 2026-12-18T13:39:55Z
+RESULT: Ready for manual check
+RUNTIME READINESS SCORE: 100%
+
+
+----- APP RESULT: 2048 -----
+============================================================
+APK: 2048
+Package path: base.apk
+Started: 2026-12-18T13:39:55Z
+Package format: apk
+Split APK count: 0
+Native ABIs found by import inspection: none
+[INFO] Launch requested for base.apk
+[INFO] Opening APK archive
+[INFO] Package components discovered: 1 APK(s), 0 split(s)
+[INFO] Archive scan complete: manifest=true, manifest_bytes=13936, DEX=3, native libraries=0, assets=3 (2973 bytes), APK components=1
+[INFO] Android package identity: org.secuso.privacyfriendly2048
+[INFO] Selected Android resource tables: base.apk (1130996 bytes)
+[INFO] Initializing ART-compatible runtime
+[MODE] effective=JIT-less native=interpreter jitAvailable=false
+[DISPLAY] Guest Android surface matched host display: 1242x2688 pixels
+[INFO] Package-isolated app data ready: org.secuso.privacyfriendly2048 (1 preference file(s) restored)
+[INFO] Registered 3/3 package assets for Android AssetManager (2973 bytes scanned)
+[INFO] Android resource table merged: base.apk
+[INFO] Resource image scan: 747 entries; bounded to 747 entries, 128 images and 8388608 pixels
+[INFO] Resource image scan progress: 128/747
+[INFO] Resource image scan progress: 256/747
+[INFO] Resource image scan progress: 384/747
+[INFO] Resource image scan progress: 512/747
+[INFO] Resource image scan progress: 640/747
+[INFO] Decoded 53 Android image resources (8333373 pixels); scanned 747/747, deferred 0 entries
+[INFO] Loading DEX file 1/3: base.apk!classes.dex (9062060 bytes)
+[INFO] DEX file 1 loaded successfully: base.apk!classes.dex (9062060 bytes)
+[INFO] Loading DEX file 2/3: base.apk!classes2.dex (708 bytes)
+[INFO] DEX file 2 loaded successfully: base.apk!classes2.dex (708 bytes)
+[INFO] Loading DEX file 3/3: base.apk!classes3.dex (2218728 bytes)
+[INFO] DEX file 3 loaded successfully: base.apk!classes3.dex (2218728 bytes)
+[INFO] Native dependency scan completed with no unresolved DT_NEEDED entries. Per-library initialization/JNI results are in runtime diagnostics; native method invocation is not yet fully supported.
+[INFO] APK launcher screenOrientation enum=-1
+[INFO] Dispatching launcher Activity; instruction budget=200000
+[RUNTIME] STRIDE SESSION DIAGNOSTICS
+[RUNTIME] SESSION SUMMARY
+[RUNTIME] Retained events: 13
+[RUNTIME] Dropped older events: 0
+[RUNTIME] Info: 13
+[RUNTIME] Warnings: 0
+[RUNTIME] Missing API events: 0
+[RUNTIME] Runtime errors: 0
+[RUNTIME] Fatal events: 0
+[RUNTIME] Missing classes: 0
+[RUNTIME] Missing methods: 0
+[RUNTIME] DIAGNOSTICS BY COMPONENT
+[RUNTIME] Component | Events | Warnings | Missing API | Errors/Fatal
+[RUNTIME] ART | 1 | 0 | 0 | 0
+[RUNTIME] DexLoader | 6 | 0 | 0 | 0
+[RUNTIME] Graphics | 1 | 0 | 0 | 0
+[RUNTIME] Launcher | 2 | 0 | 0 | 0
+[RUNTIME] Lifecycle | 3 | 0 | 0 | 0
+[RUNTIME] FIRST FAILURE SIGNALS
+[RUNTIME] No runtime error/fatal event was retained.
+[RUNTIME] EVENT TIMELINE
+[RUNTIME] [1797601202192] #0 [INFO] DexLoader: DEX load started (9062060 bytes)
+[RUNTIME] [1797601205362] #1 [INFO] DexLoader: DEX load completed (7322 classes)
+[RUNTIME] [1797601205363] #2 [INFO] DexLoader: DEX load started (708 bytes)
+[RUNTIME] [1797601205409] #3 [INFO] DexLoader: DEX load completed (2 classes)
+[RUNTIME] [1797601205409] #4 [INFO] DexLoader: DEX load started (2218728 bytes)
+[RUNTIME] [1797601205672] #5 [INFO] DexLoader: DEX load completed (1413 classes)
+[RUNTIME] [1797601205672] #6 [INFO] Launcher: APK launch started | manifest bytes=13936, step budget=200000
+[RUNTIME] [1797601205688] #7 [INFO] Lifecycle: Activity created | Lorg/secuso/privacyfriendly2048/activities/SplashActivity;
+[RUNTIME] [1797601205689] #8 [INFO] ART [ONCREATE_EXECUTED]: Activity onCreate execution returned | steps=48 stop=ReturnedVoid
+[RUNTIME] [1797601205689] #9 [INFO] Lifecycle: Activity started | Lorg/secuso/privacyfriendly2048/activities/SplashActivity;
+[RUNTIME] [1797601205689] #10 [INFO] Lifecycle: Activity resumed | Lorg/secuso/privacyfriendly2048/activities/SplashActivity;
+[RUNTIME] [1797601205689] #11 [INFO] Graphics: ACTIVITY_VIEW_TREE_EMPTY | Activity resumed without a managed setContentView(View) root
+[RUNTIME] [1797601205689] #12 [INFO] Launcher [LAUNCH_PIPELINE_RETURNED]: APK launch pipeline reached the resumed lifecycle state | instructions=48 classes=8737 heap_bytes=1237 missing_api_events=0 | Recovery: This confirms lifecycle dispatch only; it does not prove a persistent app session or rendered frames
+[RUNTIME] MISSING CLASSES
+[RUNTIME] MISSING METHODS
+[INFO] Runtime returned status=LifecycleReady (guest loop inactive)[5], lifecycle=Resumed, classes=8737, instructions=48, missing APIs=0
+[INFO] Runtime handle retained after lifecycle dispatch
+[INFO] Runtime session retained; host display-link will pump queued guest input and refresh the guest surface
+Launch status code: 5
+Lifecycle state: Resumed
+DEX classes loaded: 8737
+Guest instructions executed at launch: 48
+Missing Android APIs: 0
+[RUST] STRIDE SESSION DIAGNOSTICS
+[RUST] SESSION SUMMARY
+[RUST] Retained events: 19
+[RUST] Dropped older events: 0
+[RUST] Info: 14
+[RUST] Warnings: 2
+[RUST] Missing API events: 1
+[RUST] Runtime errors: 2
+[RUST] Fatal events: 0
+[RUST] Missing classes: 0
+[RUST] Missing methods: 0
+[RUST] DIAGNOSTICS BY COMPONENT
+[RUST] Component | Events | Warnings | Missing API | Errors/Fatal
+[RUST] ART | 2 | 0 | 0 | 1
+[RUST] ActivityManager | 2 | 0 | 0 | 1
+[RUST] Compatibility | 2 | 2 | 0 | 0
+[RUST] DexLoader | 6 | 0 | 0 | 0
+[RUST] Graphics | 1 | 0 | 0 | 0
+[RUST] Launcher | 2 | 0 | 0 | 0
+[RUST] Lifecycle | 3 | 0 | 0 | 0
+[RUST] Reflection | 1 | 0 | 1 | 0
+[RUST] FIRST FAILURE SIGNALS
+[RUST] First runtime failure: [1797601205697] ART [INTERPRETER_EXECUTION_FAILED] Dalvik method execution failed
+[RUST] First missing API: [1797601205697] Reflection [REFLECT_METHOD_NOT_FOUND] A reflected method lookup found no linked DEX declaration
+[RUST] EVENT TIMELINE
+[RUST] [1797601202192] #0 [INFO] DexLoader: DEX load started (9062060 bytes)
+[RUST] [1797601205362] #1 [INFO] DexLoader: DEX load completed (7322 classes)
+[RUST] [1797601205363] #2 [INFO] DexLoader: DEX load started (708 bytes)
+[RUST] [1797601205409] #3 [INFO] DexLoader: DEX load completed (2 classes)
+[RUST] [1797601205409] #4 [INFO] DexLoader: DEX load started (2218728 bytes)
+[RUST] [1797601205672] #5 [INFO] DexLoader: DEX load completed (1413 classes)
+[RUST] [1797601205672] #6 [INFO] Launcher: APK launch started | manifest bytes=13936, step budget=200000
+[RUST] [1797601205688] #7 [INFO] Lifecycle: Activity created | Lorg/secuso/privacyfriendly2048/activities/SplashActivity;
+[RUST] [1797601205689] #8 [INFO] ART [ONCREATE_EXECUTED]: Activity onCreate execution returned | steps=48 stop=ReturnedVoid
+[RUST] [1797601205689] #9 [INFO] Lifecycle: Activity started | Lorg/secuso/privacyfriendly2048/activities/SplashActivity;
+[RUST] [1797601205689] #10 [INFO] Lifecycle: Activity resumed | Lorg/secuso/privacyfriendly2048/activities/SplashActivity;
+[RUST] [1797601205689] #11 [INFO] Graphics: ACTIVITY_VIEW_TREE_EMPTY | Activity resumed without a managed setContentView(View) root
+[RUST] [1797601205689] #12 [INFO] Launcher [LAUNCH_PIPELINE_RETURNED]: APK launch pipeline reached the resumed lifecycle state | instructions=48 classes=8737 heap_bytes=1237 missing_api_events=0 | Recovery: This confirms lifecycle dispatch only; it does not prove a persistent app session or rendered frames
+[RUST] [1797601205693] #13 [INFO] ActivityManager [BACK_DISPATCH_COMPLETED]: Back event was applied to the in-process Activity task | handled=false remaining=0
+[RUST] [1797601205696] #14 [WARNING] Compatibility [COMPAT_VOID_NOOP]: Unresolved no-arg void method inherited from a stripped superclass completed as a no-op | target=Landroid/util/TypedValue;-><init>()V caller=Landroidx/appcompat/widget/ResourceManagerInternal;->createDrawableIfNeeded(Landroid/content/Context;I)Landroid/graphics/drawable/Drawable; pc=6 | Recovery: The declaring superclass was lost during resolution (typical for obfuscated support-v7 bases); guest execution continues
+[RUST] [1797601205697] #15 [WARNING] Compatibility [COMPAT_VOID_NOOP]: Unresolved no-arg void method inherited from a stripped superclass completed as a no-op | target=Landroid/graphics/Rect;-><init>()V caller=Landroidx/appcompat/widget/DrawableUtils;-><clinit>()V pc=16 | Recovery: The declaring superclass was lost during resolution (typical for obfuscated support-v7 bases); guest execution continues
+[RUST] [1797601205697] #16 [MISSING_API] Reflection [REFLECT_METHOD_NOT_FOUND]: A reflected method lookup found no linked DEX declaration | Landroid/view/ViewGroup;->makeOptionalFitsSystemWindows | Recovery: Check the reflected class, method name and parameter types against the loaded DEX declarations
+[RUST] [1797601205697] #17 [ERROR] ART [INTERPRETER_EXECUTION_FAILED]: Dalvik method execution failed | Lorg/secuso/privacyfriendly2048/activities/TutorialActivity;->onCreate(Landroid/os/Bundle;)V: Call site Lorg/secuso/privacyfriendly2048/activities/TutorialActivity;->onCreate(Landroid/os/Bundle;)V at PC 6: Call site Landroidx/appcompat/app/AppCompatActivity;->setContentView(I)V at PC 7: Call site Landroidx/appcompat/app/AppCompatDelegateImpl;->setContentView(I)V at PC 0: Call site Landroidx/appcompat/app/AppCompatDelegateImpl;->ensureSubDecor()V at PC 4: Landroidx/appcompat/widget/ContentFrameLayout;setId(I)V failed: View framework call has a null or invalid receiver | Recovery: Use the nested call-site/PC and opcode details to inspect DEX decoding, register use and unresolved framework calls
+[RUST] [1797601205697] #18 [ERROR] ActivityManager [PENDING_ACTIVITY_EVENT_FAILED]: A queued guest Activity event (startActivity/finish) failed to dispatch | Activity onCreate interpreter error in Lorg/secuso/privacyfriendly2048/activities/TutorialActivity;: "Call site Lorg/secuso/privacyfriendly2048/activities/TutorialActivity;->onCreate(Landroid/os/Bundle;)V at PC 6: Call site Landroidx/appcompat/app/AppCompatActivity;->setContentView(I)V at PC 7: Call site Landroidx/appcompat/app/AppCompatDelegateImpl;->setContentView(I)V at PC 0: Call site Landroidx/appcompat/app/AppCompatDelegateImpl;->ensureSubDecor()V at PC 4: Landroidx/appcompat/widget/ContentFrameLayout;setId(I)V failed: View framework call has a null or invalid receiver" | Recovery: The guest kept its Activity record; inspect the reported failure to restore dispatch
+[RUST] MISSING CLASSES
+[RUST] MISSING METHODS
+Final guest frame count: 0
+Final guest FPS: not reported
+Final runtime diagnostics snapshot:
+STRIDE SESSION DIAGNOSTICS
+SESSION SUMMARY
+Retained events: 19
+Dropped older events: 0
+Info: 14
+Warnings: 2
+Missing API events: 1
+Runtime errors: 2
+Fatal events: 0
+Missing classes: 0
+Missing methods: 0
+
+DIAGNOSTICS BY COMPONENT
+Component | Events | Warnings | Missing API | Errors/Fatal
+ART | 2 | 0 | 0 | 1
+ActivityManager | 2 | 0 | 0 | 1
+Compatibility | 2 | 2 | 0 | 0
+DexLoader | 6 | 0 | 0 | 0
+Graphics | 1 | 0 | 0 | 0
+Launcher | 2 | 0 | 0 | 0
+Lifecycle | 3 | 0 | 0 | 0
+Reflection | 1 | 0 | 1 | 0
+
+FIRST FAILURE SIGNALS
+First runtime failure: [1797601205697] ART [INTERPRETER_EXECUTION_FAILED] Dalvik method execution failed
+First missing API: [1797601205697] Reflection [REFLECT_METHOD_NOT_FOUND] A reflected method lookup found no linked DEX declaration
+
+EVENT TIMELINE
+[1797601202192] #0 [INFO] DexLoader: DEX load started (9062060 bytes)
+[1797601205362] #1 [INFO] DexLoader: DEX load completed (7322 classes)
+[1797601205363] #2 [INFO] DexLoader: DEX load started (708 bytes)
+[1797601205409] #3 [INFO] DexLoader: DEX load completed (2 classes)
+[1797601205409] #4 [INFO] DexLoader: DEX load started (2218728 bytes)
+[1797601205672] #5 [INFO] DexLoader: DEX load completed (1413 classes)
+[1797601205672] #6 [INFO] Launcher: APK launch started | manifest bytes=13936, step budget=200000
+[1797601205688] #7 [INFO] Lifecycle: Activity created | Lorg/secuso/privacyfriendly2048/activities/SplashActivity;
+[1797601205689] #8 [INFO] ART [ONCREATE_EXECUTED]: Activity onCreate execution returned | steps=48 stop=ReturnedVoid
+[1797601205689] #9 [INFO] Lifecycle: Activity started | Lorg/secuso/privacyfriendly2048/activities/SplashActivity;
+[1797601205689] #10 [INFO] Lifecycle: Activity resumed | Lorg/secuso/privacyfriendly2048/activities/SplashActivity;
+[1797601205689] #11 [INFO] Graphics: ACTIVITY_VIEW_TREE_EMPTY | Activity resumed without a managed setContentView(View) root
+[1797601205689] #12 [INFO] Launcher [LAUNCH_PIPELINE_RETURNED]: APK launch pipeline reached the resumed lifecycle state | instructions=48 classes=8737 heap_bytes=1237 missing_api_events=0 | Recovery: This confirms lifecycle dispatch only; it does not prove a persistent app session or rendered frames
+[1797601205693] #13 [INFO] ActivityManager [BACK_DISPATCH_COMPLETED]: Back event was applied to the in-process Activity task | handled=false remaining=0
+[1797601205696] #14 [WARNING] Compatibility [COMPAT_VOID_NOOP]: Unresolved no-arg void method inherited from a stripped superclass completed as a no-op | target=Landroid/util/TypedValue;-><init>()V caller=Landroidx/appcompat/widget/ResourceManagerInternal;->createDrawableIfNeeded(Landroid/content/Context;I)Landroid/graphics/drawable/Drawable; pc=6 | Recovery: The declaring superclass was lost during resolution (typical for obfuscated support-v7 bases); guest execution continues
+[1797601205697] #15 [WARNING] Compatibility [COMPAT_VOID_NOOP]: Unresolved no-arg void method inherited from a stripped superclass completed as a no-op | target=Landroid/graphics/Rect;-><init>()V caller=Landroidx/appcompat/widget/DrawableUtils;-><clinit>()V pc=16 | Recovery: The declaring superclass was lost during resolution (typical for obfuscated support-v7 bases); guest execution continues
+[1797601205697] #16 [MISSING_API] Reflection [REFLECT_METHOD_NOT_FOUND]: A reflected method lookup found no linked DEX declaration | Landroid/view/ViewGroup;->makeOptionalFitsSystemWindows | Recovery: Check the reflected class, method name and parameter types against the loaded DEX declarations
+[1797601205697] #17 [ERROR] ART [INTERPRETER_EXECUTION_FAILED]: Dalvik method execution failed | Lorg/secuso/privacyfriendly2048/activities/TutorialActivity;->onCreate(Landroid/os/Bundle;)V: Call site Lorg/secuso/privacyfriendly2048/activities/TutorialActivity;->onCreate(Landroid/os/Bundle;)V at PC 6: Call site Landroidx/appcompat/app/AppCompatActivity;->setContentView(I)V at PC 7: Call site Landroidx/appcompat/app/AppCompatDelegateImpl;->setContentView(I)V at PC 0: Call site Landroidx/appcompat/app/AppCompatDelegateImpl;->ensureSubDecor()V at PC 4: Landroidx/appcompat/widget/ContentFrameLayout;setId(I)V failed: View framework call has a null or invalid receiver | Recovery: Use the nested call-site/PC and opcode details to inspect DEX decoding, register use and unresolved framework calls
+[1797601205697] #18 [ERROR] ActivityManager [PENDING_ACTIVITY_EVENT_FAILED]: A queued guest Activity event (startActivity/finish) failed to dispatch | Activity onCreate interpreter error in Lorg/secuso/privacyfriendly2048/activities/TutorialActivity;: "Call site Lorg/secuso/privacyfriendly2048/activities/TutorialActivity;->onCreate(Landroid/os/Bundle;)V at PC 6: Call site Landroidx/appcompat/app/AppCompatActivity;->setContentView(I)V at PC 7: Call site Landroidx/appcompat/app/AppCompatDelegateImpl;->setContentView(I)V at PC 0: Call site Landroidx/appcompat/app/AppCompatDelegateImpl;->ensureSubDecor()V at PC 4: Landroidx/appcompat/widget/ContentFrameLayout;setId(I)V failed: View framework call has a null or invalid receiver" | Recovery: The guest kept its Activity record; inspect the reported failure to restore dispatch
+
+MISSING CLASSES
+
+MISSING METHODS
+
+Observation ended: 2026-12-18T13:40:35Z
+RESULT: Snapshot complete
+RUNTIME READINESS SCORE: 80%
 
 
 ----- APP RESULT: Antimine -----
 ============================================================
 APK: Antimine
 Package path: base.apk
-Started: 2026-12-12T09:49:54Z
+Started: 2026-12-18T13:40:36Z
 Package format: apk
 Split APK count: 0
 Native ABIs found by import inspection: arm64-v8a, armeabi-v7a, x86, x86_64
@@ -476,40 +496,132 @@ Native ABIs found by import inspection: arm64-v8a, armeabi-v7a, x86, x86_64
 [INFO] Dispatching launcher Activity; instruction budget=200000
 [RUNTIME] STRIDE SESSION DIAGNOSTICS
 [RUNTIME] SESSION SUMMARY
-[RUNTIME] Retained events: 12
+[RUNTIME] Retained events: 18
 [RUNTIME] Dropped older events: 0
 [RUNTIME] Info: 9
 [RUNTIME] Warnings: 2
+[RUNTIME] Missing API events: 4
+[RUNTIME] Runtime errors: 3
+[RUNTIME] Fatal events: 0
+[RUNTIME] Missing classes: 0
+[RUNTIME] Missing methods: 2
+[RUNTIME] DIAGNOSTICS BY COMPONENT
+[RUNTIME] Component | Events | Warnings | Missing API | Errors/Fatal
+[RUNTIME] ART | 1 | 0 | 0 | 1
+[RUNTIME] ClassInitializer | 2 | 0 | 0 | 2
+[RUNTIME] Compatibility | 2 | 2 | 0 | 0
+[RUNTIME] DexLoader | 2 | 0 | 0 | 0
+[RUNTIME] Launcher | 1 | 0 | 0 | 0
+[RUNTIME] MethodResolver | 4 | 0 | 4 | 0
+[RUNTIME] NativeExecution | 4 | 0 | 0 | 0
+[RUNTIME] NativeLinker | 2 | 0 | 0 | 0
+[RUNTIME] FIRST FAILURE SIGNALS
+[RUNTIME] First runtime failure: [1797601245805] ClassInitializer [STATIC_INITIALIZER_FAILED] A class static initializer did not complete; its static state may be partial
+[RUNTIME] First missing API: [1797601245805] MethodResolver [NO_CODE] Invocation of unresolved method: Ljava/lang/CharSequence;->length()I
+[RUNTIME] EVENT TIMELINE
+[RUNTIME] [1797601244624] #0 [INFO] DexLoader: DEX load started (4170856 bytes)
+[RUNTIME] [1797601245791] #1 [INFO] DexLoader: DEX load completed (4181 classes)
+[RUNTIME] [1797601245792] #2 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libgdx.so (Aarch64, 212992 bytes, 52 relocations, 5 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1797601245792] #3 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libsgtatham.so (Aarch64, 376832 bytes, 1657 relocations, 3 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1797601245794] #4 [INFO] NativeExecution [SHARED_NATIVE_PROCESS_READY]: Built one shared guest address space for the resolved ARM64 native dependency graph | modules=2; stack=0x7000000ac000..0x7000001ac000; shared Bionic heap enabled; guest_resident_bytes=10158080 (9.7 MiB) | Recovery: Native constructors and JNI_OnLoad will use this process memory; guest-callable JNI callbacks and pthread scheduling remain separately gated
+[RUNTIME] [1797601245795] #5 [INFO] NativeExecution [NATIVE_STAGING_IMAGES_RELEASED]: Dropped the linker's per-module staging images after the shared process was built | released_bytes=589824 (0.6 MiB); remaining linker staging_bytes=0 | Recovery: Native images are now resident once inside the shared guest process; the guarded per-library isolated fallback is disabled for this package
+[RUNTIME] [1797601245795] #6 [INFO] NativeExecution [SHARED_INITIALIZERS_EXECUTED]: Executed 0 constructor(s) for libgdx.so in shared process memory
+[RUNTIME] [1797601245797] #7 [INFO] NativeExecution [SHARED_INITIALIZERS_EXECUTED]: Executed 1 constructor(s) for libsgtatham.so in shared process memory
+[RUNTIME] [1797601245797] #8 [INFO] Launcher: APK launch started | manifest bytes=14188, step budget=200000
+[RUNTIME] [1797601245803] #9 [WARNING] Compatibility [COMPAT_VOID_NOOP]: Unresolved no-arg void method with no declaration in the receiver's chain completed as a no-op | target=Ly4/h;-><init>()V caller=Ly4/g;-><clinit>()V pc=21 | Recovery: Typical for R8 dead-code references that real Android never executes; guest execution continues
+[RUNTIME] [1797601245804] #10 [WARNING] Compatibility [COMPAT_VOID_NOOP]: Unresolved no-arg void method with no declaration in the receiver's chain completed as a no-op | target=Lj5/e;-><init>()V caller=Lo2/b;-><clinit>()V pc=21 | Recovery: Typical for R8 dead-code references that real Android never executes; guest execution continues
+[RUNTIME] [1797601245805] #11 [MISSING_API] MethodResolver: Invocation of unresolved method: Ljava/lang/CharSequence;->length()I
+[RUNTIME] [1797601245805] #12 [MISSING_API] MethodResolver [INVOKE_TARGET_UNRESOLVED]: DEX method reference could not be resolved to app code or a registered framework/JNI bridge | dex_method_index=27870 target=Ljava/lang/CharSequence;->length()I caller=Lkotlin/text/b;->T(Ljava/lang/CharSequence;)I pc=5 | Recovery: Resolve the DEX method_ids entry to a loaded class method or implement the exact framework/JNI signature
+[RUNTIME] [1797601245805] #13 [ERROR] ClassInitializer [STATIC_INITIALIZER_FAILED]: A class static initializer did not complete; its static state may be partial | Ly4/b;: Call site Ly4/b;-><clinit>()V at PC 480: Call site Lkotlin/text/b;->e0(Ljava/lang/String;)Ljava/lang/String; at PC 10: Unresolved DEX method reference #27870: Ljava/lang/CharSequence;->length()I (receiver Ljava/lang/String;) | Recovery: Implement the framework or runtime behaviour named in the failure
+[RUNTIME] [1797601245805] #14 [MISSING_API] MethodResolver: Invocation of unresolved method: Ljava/lang/Class;->isAnonymousClass()Z
+[RUNTIME] [1797601245805] #15 [MISSING_API] MethodResolver [INVOKE_TARGET_UNRESOLVED]: DEX method reference could not be resolved to app code or a registered framework/JNI bridge | dex_method_index=27927 target=Ljava/lang/Class;->isAnonymousClass()Z caller=Ly4/b;->b()Ljava/lang/String; pc=7 | Recovery: Resolve the DEX method_ids entry to a loaded class method or implement the exact framework/JNI signature
+[RUNTIME] [1797601245805] #16 [ERROR] ART [INTERPRETER_EXECUTION_FAILED]: Dalvik method execution failed | Ldev/lucasnlm/antimine/main/MainActivity;-><clinit>()V: Call site Ldev/lucasnlm/antimine/main/MainActivity;-><clinit>()V at PC 16: Unresolved DEX method reference #27927: Ljava/lang/Class;->isAnonymousClass()Z (receiver Ljava/lang/Class;) | Recovery: Use the nested call-site/PC and opcode details to inspect DEX decoding, register use and unresolved framework calls
+[RUNTIME] [1797601245805] #17 [ERROR] ClassInitializer [CLASS_INITIALIZATION_FAILED]: Launcher class static initialization failed | Class initializer execution failed for Ldev/lucasnlm/antimine/main/MainActivity;: Call site Ldev/lucasnlm/antimine/main/MainActivity;-><clinit>()V at PC 16: Unresolved DEX method reference #27927: Ljava/lang/Class;->isAnonymousClass()Z (receiver Ljava/lang/Class;) | Recovery: Inspect <clinit>, static field references and unresolved superclass dependencies
+[RUNTIME] MISSING CLASSES
+[RUNTIME] MISSING METHODS
+[RUNTIME] Ljava/lang/CharSequence;->length()I
+[RUNTIME] Ljava/lang/Class;->isAnonymousClass()Z
+[INFO] Runtime returned status=UncaughtException[2], lifecycle=NotStarted, classes=4181, instructions=0, missing APIs=4
+[CRASH] Runtime reported an uncaught Activity lifecycle exception
+[FATAL] Android application crashed with uncaught exception: Runtime reported uncaught exception during Activity lifecycle
+RESULT: Blocked
+RUNTIME READINESS SCORE: 0%
+
+
+----- APP RESULT: Chess -----
+============================================================
+APK: Chess
+Package path: base.apk
+Started: 2026-12-18T13:40:45Z
+Package format: apk
+Split APK count: 0
+Native ABIs found by import inspection: arm64-v8a, armeabi-v7a, x86, x86_64
+[INFO] Launch requested for base.apk
+[INFO] Opening APK archive
+[INFO] Package components discovered: 1 APK(s), 0 split(s)
+[WARN] Skipping native library for non-selected ABI: lib/armeabi-v7a/librust-chess-jni.so
+[WARN] Skipping native library for non-selected ABI: lib/x86/librust-chess-jni.so
+[WARN] Skipping native library for non-selected ABI: lib/x86_64/librust-chess-jni.so
+[INFO] Archive scan complete: manifest=true, manifest_bytes=24512, DEX=1, native libraries=1, assets=13 (1003604 bytes), APK components=1
+[INFO] Android package identity: jwtc.android.chess
+[INFO] Selected Android resource tables: base.apk (1235420 bytes)
+[INFO] Initializing ART-compatible runtime
+[MODE] effective=JIT-less native=interpreter jitAvailable=false
+[DISPLAY] Guest Android surface matched host display: 1242x2688 pixels
+[INFO] Package-isolated app data ready: jwtc.android.chess (1 preference file(s) restored)
+[INFO] Registered 13/13 package assets for Android AssetManager (1003604 bytes scanned)
+[INFO] Android resource table merged: base.apk
+[INFO] Resource image scan: 970 entries; bounded to 970 entries, 128 images and 8388608 pixels
+[INFO] Resource image scan progress: 128/970
+[INFO] Resource image scan progress: 256/970
+[INFO] Resource image scan progress: 384/970
+[INFO] Resource image scan progress: 512/970
+[INFO] Resource image scan progress: 640/970
+[INFO] Resource image scan progress: 768/970
+[INFO] Resource image scan progress: 896/970
+[INFO] Decoded 38 Android image resources (156146 pixels); scanned 970/970, deferred 0 entries
+[INFO] Loading DEX file 1/1: base.apk!classes.dex (2296840 bytes)
+[INFO] DEX file 1 loaded successfully: base.apk!classes.dex (2296840 bytes)
+[INFO] Loading native library base.apk!lib/arm64-v8a/librust-chess-jni.so (703104 bytes)
+[INFO] Native ELF image base.apk!lib/arm64-v8a/librust-chess-jni.so materialized; guest entry points and JNI_OnLoad are not yet executed
+[INFO] Native dependency scan completed with no unresolved DT_NEEDED entries. Per-library initialization/JNI results are in runtime diagnostics; native method invocation is not yet fully supported.
+[INFO] APK launcher screenOrientation enum=-1
+[INFO] Dispatching launcher Activity; instruction budget=200000
+[RUNTIME] STRIDE SESSION DIAGNOSTICS
+[RUNTIME] SESSION SUMMARY
+[RUNTIME] Retained events: 10
+[RUNTIME] Dropped older events: 0
+[RUNTIME] Info: 7
+[RUNTIME] Warnings: 0
 [RUNTIME] Missing API events: 0
-[RUNTIME] Runtime errors: 1
+[RUNTIME] Runtime errors: 3
 [RUNTIME] Fatal events: 0
 [RUNTIME] Missing classes: 0
 [RUNTIME] Missing methods: 0
 [RUNTIME] DIAGNOSTICS BY COMPONENT
 [RUNTIME] Component | Events | Warnings | Missing API | Errors/Fatal
-[RUNTIME] ClassInitializer | 1 | 0 | 0 | 1
-[RUNTIME] DexLoader | 4 | 2 | 0 | 0
+[RUNTIME] ART | 2 | 0 | 0 | 2
+[RUNTIME] DexLoader | 2 | 0 | 0 | 0
 [RUNTIME] Launcher | 1 | 0 | 0 | 0
-[RUNTIME] NativeExecution | 4 | 0 | 0 | 0
-[RUNTIME] NativeLinker | 2 | 0 | 0 | 0
+[RUNTIME] Lifecycle | 1 | 0 | 0 | 0
+[RUNTIME] NativeExecution | 3 | 0 | 0 | 1
+[RUNTIME] NativeLinker | 1 | 0 | 0 | 0
 [RUNTIME] FIRST FAILURE SIGNALS
-[RUNTIME] First runtime failure: [1797069004091] ClassInitializer [CLASS_INITIALIZATION_FAILED] Launcher class static initialization failed
+[RUNTIME] First runtime failure: [1797601255970] NativeExecution [SHARED_INITIALIZER_FAILED] Shared constructor execution failed for librust-chess-jni.so: GuestMemory(MemoryOutOfBounds) | MemoryOutOfBounds [MEMORY_OUT_OF_BOUNDS] at pc=0x14 insn=unreadable region=[below every mapped range; first range 0x700000000000..0x7000000a4390 r-x] | fetch of 4 byte(s) at 0x14: below every mapped range | x0=0x4000000000000000 x1=0x0 x2=0x0 x3=0x0 x8=0x8000000000000000 x29=0x0 lr=0x18 sp=0x7000001bc000
 [RUNTIME] EVENT TIMELINE
-[RUNTIME] [1797069002910] #0 [INFO] DexLoader: DEX load started (4170856 bytes)
-[RUNTIME] [1797069003386] #1 [WARNING] DexLoader [DEX_METHOD_VERIFICATION_REJECTED]: DEX method failed structural or linkage verification | Lkotlinx/coroutines/flow/e;->f(Lx4/a;)D code_offset=2669144 registers_size=5 ins_size=1 outs_size=3 access_flags=0x0019 error=DEX linkage verification: InvalidInvokeKind { pc: 17, target: "Lg5/e;->elapsedNow-UwyO8pc()J", reason: "invoke-virtual targets an interface" } instruction_context=unavailable (failure may be incoming-layout validation) | Recovery: Check incoming argument word counts and every encoded register operand; this method will not execute
-[RUNTIME] [1797069003386] #2 [WARNING] DexLoader [DEX_METHOD_VERIFICATION_REJECTED]: DEX method failed structural or linkage verification | Lkotlinx/coroutines/flow/e;->g(Lx4/a;)Lkotlin/Pair; code_offset=2669516 registers_size=5 ins_size=1 outs_size=3 access_flags=0x0019 error=DEX linkage verification: InvalidInvokeKind { pc: 18, target: "Lg5/e;->elapsedNow-UwyO8pc()J", reason: "invoke-virtual targets an interface" } instruction_context=unavailable (failure may be incoming-layout validation) | Recovery: Check incoming argument word counts and every encoded register operand; this method will not execute
-[RUNTIME] [1797069004084] #3 [INFO] DexLoader: DEX load completed (4181 classes)
-[RUNTIME] [1797069004084] #4 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libgdx.so (Aarch64, 212992 bytes, 52 relocations, 5 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
-[RUNTIME] [1797069004085] #5 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libsgtatham.so (Aarch64, 376832 bytes, 1657 relocations, 3 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
-[RUNTIME] [1797069004087] #6 [INFO] NativeExecution [SHARED_NATIVE_PROCESS_READY]: Built one shared guest address space for the resolved ARM64 native dependency graph | modules=2; stack=0x7000000ac000..0x7000001ac000; shared Bionic heap enabled; guest_resident_bytes=10141696 (9.7 MiB) | Recovery: Native constructors and JNI_OnLoad will use this process memory; guest-callable JNI callbacks and pthread scheduling remain separately gated
-[RUNTIME] [1797069004087] #7 [INFO] NativeExecution [NATIVE_STAGING_IMAGES_RELEASED]: Dropped the linker's per-module staging images after the shared process was built | released_bytes=589824 (0.6 MiB); remaining linker staging_bytes=0 | Recovery: Native images are now resident once inside the shared guest process; the guarded per-library isolated fallback is disabled for this package
-[RUNTIME] [1797069004087] #8 [INFO] NativeExecution [SHARED_INITIALIZERS_EXECUTED]: Executed 0 constructor(s) for libgdx.so in shared process memory
-[RUNTIME] [1797069004087] #9 [INFO] NativeExecution [SHARED_INITIALIZERS_EXECUTED]: Executed 1 constructor(s) for libsgtatham.so in shared process memory
-[RUNTIME] [1797069004087] #10 [INFO] Launcher: APK launch started | manifest bytes=14188, step budget=200000
-[RUNTIME] [1797069004091] #11 [ERROR] ClassInitializer [CLASS_INITIALIZATION_FAILED]: Launcher class static initialization failed | Class initializer execution failed for Ldev/lucasnlm/antimine/main/MainActivity;: Call site Ldev/lucasnlm/antimine/main/MainActivity;-><clinit>()V at PC 12: Unresolved DEX method reference #28056: Ljava/lang/Object;->getClass()Ljava/lang/Class; (receiver null) | Recovery: Inspect <clinit>, static field references and unresolved superclass dependencies
+[RUNTIME] [1797601255423] #0 [INFO] DexLoader: DEX load started (2296840 bytes)
+[RUNTIME] [1797601255965] #1 [INFO] DexLoader: DEX load completed (2102 classes)
+[RUNTIME] [1797601255966] #2 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized librust-chess-jni.so (Aarch64, 770048 bytes, 2297 relocations, 4 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1797601255968] #3 [INFO] NativeExecution [SHARED_NATIVE_PROCESS_READY]: Built one shared guest address space for the resolved ARM64 native dependency graph | modules=1; stack=0x7000000bc000..0x7000001bc000; shared Bionic heap enabled; guest_resident_bytes=10223616 (9.8 MiB) | Recovery: Native constructors and JNI_OnLoad will use this process memory; guest-callable JNI callbacks and pthread scheduling remain separately gated
+[RUNTIME] [1797601255968] #4 [INFO] NativeExecution [NATIVE_STAGING_IMAGES_RELEASED]: Dropped the linker's per-module staging images after the shared process was built | released_bytes=770048 (0.7 MiB); remaining linker staging_bytes=0 | Recovery: Native images are now resident once inside the shared guest process; the guarded per-library isolated fallback is disabled for this package
+[RUNTIME] [1797601255970] #5 [ERROR] NativeExecution [SHARED_INITIALIZER_FAILED]: Shared constructor execution failed for librust-chess-jni.so: GuestMemory(MemoryOutOfBounds) | MemoryOutOfBounds [MEMORY_OUT_OF_BOUNDS] at pc=0x14 insn=unreadable region=[below every mapped range; first range 0x700000000000..0x7000000a4390 r-x] | fetch of 4 byte(s) at 0x14: below every mapped range | x0=0x4000000000000000 x1=0x0 x2=0x0 x3=0x0 x8=0x8000000000000000 x29=0x0 lr=0x18 sp=0x7000001bc000 | Recovery: Do not continue this module's JNI startup after a constructor failure
+[RUNTIME] [1797601255970] #6 [INFO] Launcher: APK launch started | manifest bytes=24512, step budget=200000
+[RUNTIME] [1797601255974] #7 [INFO] Lifecycle: Activity created | Ljwtc/android/chess/start;
+[RUNTIME] [1797601255974] #8 [ERROR] ART [INTERPRETER_EXECUTION_FAILED]: Dalvik method execution failed | Ljwtc/android/chess/start;->onCreate(Landroid/os/Bundle;)V: Call site Ljwtc/android/chess/start;->onCreate(Landroid/os/Bundle;)V at PC 5: Call site Ljwtc/android/chess/start;->w0(Landroid/os/Bundle;)V at PC 27: java.lang.NullPointerException: getClass receiver is null at PC 23 in Landroidx/fragment/app/j;->onCreate(Landroid/os/Bundle;)V | Recovery: Use the nested call-site/PC and opcode details to inspect DEX decoding, register use and unresolved framework calls
+[RUNTIME] [1797601255974] #9 [ERROR] ART [ONCREATE_INTERPRETER_ERROR]: ART interpreter failed while executing Activity onCreate | method_id=8202 error=Call site Ljwtc/android/chess/start;->onCreate(Landroid/os/Bundle;)V at PC 5: Call site Ljwtc/android/chess/start;->w0(Landroid/os/Bundle;)V at PC 27: java.lang.NullPointerException: getClass receiver is null at PC 23 in Landroidx/fragment/app/j;->onCreate(Landroid/os/Bundle;)V | Recovery: Inspect the failing opcode, register indices, method reference mapping and DEX code-item bounds
 [RUNTIME] MISSING CLASSES
 [RUNTIME] MISSING METHODS
-[INFO] Runtime returned status=UncaughtException[2], lifecycle=NotStarted, classes=4181, instructions=0, missing APIs=0
+[INFO] Runtime returned status=UncaughtException[2], lifecycle=Created, classes=2102, instructions=0, missing APIs=0
 [CRASH] Runtime reported an uncaught Activity lifecycle exception
 [FATAL] Android application crashed with uncaught exception: Runtime reported uncaught exception during Activity lifecycle
 RESULT: Blocked
@@ -520,7 +632,7 @@ RUNTIME READINESS SCORE: 0%
 ============================================================
 APK: Lexica
 Package path: base.apk
-Started: 2026-12-12T09:50:04Z
+Started: 2026-12-18T13:40:56Z
 Package format: apk
 Split APK count: 0
 Native ABIs found by import inspection: none
@@ -549,51 +661,117 @@ Native ABIs found by import inspection: none
 [INFO] Dispatching launcher Activity; instruction budget=200000
 [RUNTIME] STRIDE SESSION DIAGNOSTICS
 [RUNTIME] SESSION SUMMARY
-[RUNTIME] Retained events: 9
+[RUNTIME] Retained events: 11
 [RUNTIME] Dropped older events: 0
-[RUNTIME] Info: 5
+[RUNTIME] Info: 11
 [RUNTIME] Warnings: 0
-[RUNTIME] Missing API events: 2
-[RUNTIME] Runtime errors: 2
+[RUNTIME] Missing API events: 0
+[RUNTIME] Runtime errors: 0
 [RUNTIME] Fatal events: 0
 [RUNTIME] Missing classes: 0
-[RUNTIME] Missing methods: 1
+[RUNTIME] Missing methods: 0
 [RUNTIME] DIAGNOSTICS BY COMPONENT
 [RUNTIME] Component | Events | Warnings | Missing API | Errors/Fatal
-[RUNTIME] ART | 2 | 0 | 0 | 2
+[RUNTIME] ART | 2 | 0 | 0 | 0
 [RUNTIME] DexLoader | 2 | 0 | 0 | 0
 [RUNTIME] Display | 1 | 0 | 0 | 0
-[RUNTIME] Launcher | 1 | 0 | 0 | 0
-[RUNTIME] Lifecycle | 1 | 0 | 0 | 0
-[RUNTIME] MethodResolver | 2 | 0 | 2 | 0
+[RUNTIME] Graphics | 1 | 0 | 0 | 0
+[RUNTIME] Launcher | 2 | 0 | 0 | 0
+[RUNTIME] Lifecycle | 3 | 0 | 0 | 0
 [RUNTIME] FIRST FAILURE SIGNALS
-[RUNTIME] First runtime failure: [1797069010720] ART [INTERPRETER_EXECUTION_FAILED] Dalvik method execution failed
-[RUNTIME] First missing API: [1797069010720] MethodResolver [NO_CODE] Invocation of unresolved method: Ljava/lang/Object;->getClass()Ljava/lang/Class;
+[RUNTIME] No runtime error/fatal event was retained.
 [RUNTIME] EVENT TIMELINE
-[RUNTIME] [1797069008337] #0 [INFO] DexLoader: DEX load started (8373864 bytes)
-[RUNTIME] [1797069010711] #1 [INFO] DexLoader: DEX load completed (6064 classes)
-[RUNTIME] [1797069010711] #2 [INFO] Launcher: APK launch started | manifest bytes=9988, step budget=200000
-[RUNTIME] [1797069010711] #3 [INFO] Display: MANIFEST_ORIENTATION_APPLIED | Android screenOrientation=1 resolved to Portrait (1242x2688)
-[RUNTIME] [1797069010719] #4 [INFO] Lifecycle: Activity created | Lcom/serwylo/lexica/MainMenuActivity;
-[RUNTIME] [1797069010720] #5 [MISSING_API] MethodResolver: Invocation of unresolved method: Ljava/lang/Object;->getClass()Ljava/lang/Class;
-[RUNTIME] [1797069010720] #6 [MISSING_API] MethodResolver [INVOKE_TARGET_UNRESOLVED]: DEX method reference could not be resolved to app code or a registered framework/JNI bridge | dex_method_index=38868 target=Ljava/lang/Object;->getClass()Ljava/lang/Class; caller=Landroidx/appcompat/app/AppCompatDelegateImpl;-><init>(Landroid/content/Context;Landroid/view/Window;Landroidx/appcompat/app/AppCompatCallback;Ljava/lang/Object;)V pc=56 | Recovery: Resolve the DEX method_ids entry to a loaded class method or implement the exact framework/JNI signature
-[RUNTIME] [1797069010720] #7 [ERROR] ART [INTERPRETER_EXECUTION_FAILED]: Dalvik method execution failed | Lcom/serwylo/lexica/MainMenuActivity;->onCreate(Landroid/os/Bundle;)V: Call site Lcom/serwylo/lexica/MainMenuActivity;->onCreate(Landroid/os/Bundle;)V at PC 7: Call site Lcom/serwylo/lexica/ThemeManager;->applyTheme(Landroid/app/Activity;)Ljava/lang/String; at PC 4: Call site Landroidx/appcompat/app/AppCompatActivity;->setTheme(I)V at PC 3: Call site Landroidx/appcompat/app/AppCompatActivity;->getDelegate()Landroidx/appcompat/app/AppCompatDelegate; at PC 4: Call site Landroidx/appcompat/app/AppCompatDelegate;->create(Landroid/app/Activity;Landroidx/appcompat/app/AppCompatCallback;)Landroidx/appcompat/app/AppCompatDelegate; at PC 2: Call site Landroidx/appcompat/app/AppCompatDelegateImpl;-><init>(Landroid/app/Activity;Landroidx/appcompat/app/AppCompatCallback;)V at PC 1: Unresolved DEX method reference #38868: Ljava/lang/Object;->getClass()Ljava/lang/Class; (receiver Lcom/serwylo/lexica/MainMenuActivity;) | Recovery: Use the nested call-site/PC and opcode details to inspect DEX decoding, register use and unresolved framework calls
-[RUNTIME] [1797069010720] #8 [ERROR] ART [ONCREATE_INTERPRETER_ERROR]: ART interpreter failed while executing Activity onCreate | method_id=43481 error=Call site Lcom/serwylo/lexica/MainMenuActivity;->onCreate(Landroid/os/Bundle;)V at PC 7: Call site Lcom/serwylo/lexica/ThemeManager;->applyTheme(Landroid/app/Activity;)Ljava/lang/String; at PC 4: Call site Landroidx/appcompat/app/AppCompatActivity;->setTheme(I)V at PC 3: Call site Landroidx/appcompat/app/AppCompatActivity;->getDelegate()Landroidx/appcompat/app/AppCompatDelegate; at PC 4: Call site Landroidx/appcompat/app/AppCompatDelegate;->create(Landroid/app/Activity;Landroidx/appcompat/app/AppCompatCallback;)Landroidx/appcompat/app/AppCompatDelegate; at PC 2: Call site Landroidx/appcompat/app/AppCompatDelegateImpl;-><init>(Landroid/app/Activity;Landroidx/appcompat/app/AppCompatCallback;)V at PC 1: Unresolved DEX method reference #38868: Ljava/lang/Object;->getClass()Ljava/lang/Class; (receiver Lcom/serwylo/lexica/MainMenuActivity;) | Recovery: Inspect the failing opcode, register indices, method reference mapping and DEX code-item bounds
+[RUNTIME] [1797601260213] #0 [INFO] DexLoader: DEX load started (8373864 bytes)
+[RUNTIME] [1797601262575] #1 [INFO] DexLoader: DEX load completed (6064 classes)
+[RUNTIME] [1797601262575] #2 [INFO] Launcher: APK launch started | manifest bytes=9988, step budget=200000
+[RUNTIME] [1797601262575] #3 [INFO] Display: MANIFEST_ORIENTATION_APPLIED | Android screenOrientation=1 resolved to Portrait (1242x2688)
+[RUNTIME] [1797601262582] #4 [INFO] Lifecycle: Activity created | Lcom/serwylo/lexica/MainMenuActivity;
+[RUNTIME] [1797601262584] #5 [INFO] ART [ONCREATE_EXECUTED]: Activity onCreate execution returned | steps=352 stop=ReturnedVoid
+[RUNTIME] [1797601262584] #6 [INFO] Lifecycle: Activity started | Lcom/serwylo/lexica/MainMenuActivity;
+[RUNTIME] [1797601262584] #7 [INFO] Lifecycle: Activity resumed | Lcom/serwylo/lexica/MainMenuActivity;
+[RUNTIME] [1797601262584] #8 [INFO] ART [ONRESUME_EXECUTED]: Activity onResume execution returned | steps=24 stop=ReturnedVoid
+[RUNTIME] [1797601262584] #9 [INFO] Graphics: ACTIVITY_VIEW_TREE_EMPTY | Activity resumed without a managed setContentView(View) root
+[RUNTIME] [1797601262584] #10 [INFO] Launcher [LAUNCH_PIPELINE_RETURNED]: APK launch pipeline reached the resumed lifecycle state | instructions=376 classes=6064 heap_bytes=2336 missing_api_events=0 | Recovery: This confirms lifecycle dispatch only; it does not prove a persistent app session or rendered frames
 [RUNTIME] MISSING CLASSES
 [RUNTIME] MISSING METHODS
-[RUNTIME] Ljava/lang/Object;->getClass()Ljava/lang/Class;
-[INFO] Runtime returned status=UncaughtException[2], lifecycle=Created, classes=6064, instructions=0, missing APIs=2
-[CRASH] Runtime reported an uncaught Activity lifecycle exception
-[FATAL] Android application crashed with uncaught exception: Runtime reported uncaught exception during Activity lifecycle
+[INFO] Runtime returned status=LifecycleReady (guest loop inactive)[5], lifecycle=Resumed, classes=6064, instructions=376, missing APIs=0
+[INFO] Runtime handle retained after lifecycle dispatch
+[INFO] Runtime session retained; host display-link will pump queued guest input and refresh the guest surface
+Launch status code: 5
+Lifecycle state: Resumed
+DEX classes loaded: 6064
+Guest instructions executed at launch: 376
+Missing Android APIs: 0
+[FATAL] Guest event pump returned terminal status 2
+Final guest frame count: 0
+Final guest FPS: not reported
+Final runtime diagnostics snapshot:
+STRIDE SESSION DIAGNOSTICS
+SESSION SUMMARY
+Retained events: 19
+Dropped older events: 0
+Info: 11
+Warnings: 1
+Missing API events: 4
+Runtime errors: 3
+Fatal events: 0
+Missing classes: 0
+Missing methods: 2
+
+DIAGNOSTICS BY COMPONENT
+Component | Events | Warnings | Missing API | Errors/Fatal
+ART | 3 | 0 | 0 | 1
+ClassInitializer | 1 | 0 | 0 | 1
+Compatibility | 1 | 1 | 0 | 0
+DexLoader | 2 | 0 | 0 | 0
+Display | 1 | 0 | 0 | 0
+Graphics | 1 | 0 | 0 | 0
+Input | 1 | 0 | 0 | 1
+Launcher | 2 | 0 | 0 | 0
+Lifecycle | 3 | 0 | 0 | 0
+MethodResolver | 4 | 0 | 4 | 0
+
+FIRST FAILURE SIGNALS
+First runtime failure: [1797601262587] ClassInitializer [STATIC_INITIALIZER_FAILED] A class static initializer did not complete; its static state may be partial
+First missing API: [1797601262587] MethodResolver [NO_CODE] Invocation of unresolved method: Ljava/util/concurrent/Executors;->newFixedThreadPool(I)Ljava/util/concurrent/ExecutorService;
+
+EVENT TIMELINE
+[1797601260213] #0 [INFO] DexLoader: DEX load started (8373864 bytes)
+[1797601262575] #1 [INFO] DexLoader: DEX load completed (6064 classes)
+[1797601262575] #2 [INFO] Launcher: APK launch started | manifest bytes=9988, step budget=200000
+[1797601262575] #3 [INFO] Display: MANIFEST_ORIENTATION_APPLIED | Android screenOrientation=1 resolved to Portrait (1242x2688)
+[1797601262582] #4 [INFO] Lifecycle: Activity created | Lcom/serwylo/lexica/MainMenuActivity;
+[1797601262584] #5 [INFO] ART [ONCREATE_EXECUTED]: Activity onCreate execution returned | steps=352 stop=ReturnedVoid
+[1797601262584] #6 [INFO] Lifecycle: Activity started | Lcom/serwylo/lexica/MainMenuActivity;
+[1797601262584] #7 [INFO] Lifecycle: Activity resumed | Lcom/serwylo/lexica/MainMenuActivity;
+[1797601262584] #8 [INFO] ART [ONRESUME_EXECUTED]: Activity onResume execution returned | steps=24 stop=ReturnedVoid
+[1797601262584] #9 [INFO] Graphics: ACTIVITY_VIEW_TREE_EMPTY | Activity resumed without a managed setContentView(View) root
+[1797601262584] #10 [INFO] Launcher [LAUNCH_PIPELINE_RETURNED]: APK launch pipeline reached the resumed lifecycle state | instructions=376 classes=6064 heap_bytes=2336 missing_api_events=0 | Recovery: This confirms lifecycle dispatch only; it does not prove a persistent app session or rendered frames
+[1797601262587] #11 [MISSING_API] MethodResolver: Invocation of unresolved method: Ljava/util/concurrent/Executors;->newFixedThreadPool(I)Ljava/util/concurrent/ExecutorService;
+[1797601262587] #12 [MISSING_API] MethodResolver [INVOKE_TARGET_UNRESOLVED]: DEX method reference could not be resolved to app code or a registered framework/JNI bridge | dex_method_index=39759 target=Ljava/util/concurrent/Executors;->newFixedThreadPool(I)Ljava/util/concurrent/ExecutorService; caller=Lcom/serwylo/lexica/db/Database;-><clinit>()V pc=1 | Recovery: Resolve the DEX method_ids entry to a loaded class method or implement the exact framework/JNI signature
+[1797601262587] #13 [ERROR] ClassInitializer [STATIC_INITIALIZER_FAILED]: A class static initializer did not complete; its static state may be partial | Lcom/serwylo/lexica/db/Database;: Unresolved DEX method reference #39759: Ljava/util/concurrent/Executors;->newFixedThreadPool(I)Ljava/util/concurrent/ExecutorService; (receiver null) | Recovery: Implement the framework or runtime behaviour named in the failure
+[1797601262588] #14 [WARNING] Compatibility [COMPAT_VOID_NOOP]: Unresolved no-arg void method inherited from a stripped superclass completed as a no-op | target=Ljava/util/TreeMap;-><init>()V caller=Landroidx/room/RoomDatabase$MigrationContainer;->addMigration(Landroidx/room/migration/Migration;)V pc=20 | Recovery: The declaring superclass was lost during resolution (typical for obfuscated support-v7 bases); guest execution continues
+[1797601262588] #15 [MISSING_API] MethodResolver: Invocation of unresolved method: Ljava/util/TreeMap;->get(Ljava/lang/Object;)Ljava/lang/Object;
+[1797601262588] #16 [MISSING_API] MethodResolver [INVOKE_TARGET_UNRESOLVED]: DEX method reference could not be resolved to app code or a registered framework/JNI bridge | dex_method_index=39704 target=Ljava/util/TreeMap;->get(Ljava/lang/Object;)Ljava/lang/Object; caller=Landroidx/room/RoomDatabase$MigrationContainer;->addMigration(Landroidx/room/migration/Migration;)V pc=36 | Recovery: Resolve the DEX method_ids entry to a loaded class method or implement the exact framework/JNI signature
+[1797601262588] #17 [ERROR] ART [INTERPRETER_EXECUTION_FAILED]: Dalvik method execution failed | Lcom/serwylo/lexica/MainMenuActivity$$ExternalSyntheticLambda1;->run()V: Call site Lcom/serwylo/lexica/MainMenuActivity$$ExternalSyntheticLambda1;->run()V at PC 2: Call site Lcom/serwylo/lexica/MainMenuActivity;->lambda$load$10$com-serwylo-lexica-MainMenuActivity()V at PC 0: Call site Lcom/serwylo/lexica/db/Database;->get(Landroid/content/Context;)Lcom/serwylo/lexica/db/Database; at PC 34: Call site Landroidx/room/RoomDatabase$Builder;->addMigrations([Landroidx/room/migration/Migration;)Landroidx/room/RoomDatabase$Builder; at PC 44: Call site Landroidx/room/RoomDatabase$MigrationContainer;->addMigrations([Landroidx/room/migration/Migration;)V at PC 6: Unresolved DEX method reference #39704: Ljava/util/TreeMap;->get(Ljava/lang/Object;)Ljava/lang/Object; (receiver Ljava/util/TreeMap;) | Recovery: Use the nested call-site/PC and opcode details to inspect DEX decoding, register use and unresolved framework calls
+[1797601262588] #18 [ERROR] Input: GUEST_TOUCH_DISPATCH_FAILED | Handler Runnable Lcom/serwylo/lexica/MainMenuActivity$$ExternalSyntheticLambda1;.run interpreter error: Call site Lcom/serwylo/lexica/MainMenuActivity$$ExternalSyntheticLambda1;->run()V at PC 2: Call site Lcom/serwylo/lexica/MainMenuActivity;->lambda$load$10$com-serwylo-lexica-MainMenuActivity()V at PC 0: Call site Lcom/serwylo/lexica/db/Database;->get(Landroid/content/Context;)Lcom/serwylo/lexica/db/Database; at PC 34: Call site Landroidx/room/RoomDatabase$Builder;->addMigrations([Landroidx/room/migration/Migration;)Landroidx/room/RoomDatabase$Builder; at PC 44: Call site Landroidx/room/RoomDatabase$MigrationContainer;->addMigrations([Landroidx/room/migration/Migration;)V at PC 6: Unresolved DEX method reference #39704: Ljava/util/TreeMap;->get(Ljava/lang/Object;)Ljava/lang/Object; (receiver Ljava/util/TreeMap;)
+
+MISSING CLASSES
+
+MISSING METHODS
+Ljava/util/concurrent/Executors;->newFixedThreadPool(I)Ljava/util/concurrent/ExecutorService;
+Ljava/util/TreeMap;->get(Ljava/lang/Object;)Ljava/lang/Object;
+
+Observation ended: 2026-12-18T13:41:02Z
 RESULT: Blocked
-RUNTIME READINESS SCORE: 0%
+RUNTIME READINESS SCORE: 80%
 
 
 ----- APP RESULT: Open Sudoku -----
 ============================================================
 APK: Open Sudoku
 Package path: base.apk
-Started: 2026-12-12T09:50:10Z
+Started: 2026-12-18T13:41:02Z
 Package format: apk
 Split APK count: 0
 Native ABIs found by import inspection: arm64-v8a
@@ -621,17 +799,17 @@ Native ABIs found by import inspection: arm64-v8a
 [INFO] Native ELF image base.apk!lib/arm64-v8a/libopencv_java5.so materialized; guest entry points and JNI_OnLoad are not yet executed
 [INFO] Loading native library base.apk!lib/arm64-v8a/libtensorflowlite_jni.so (3549384 bytes)
 [INFO] Native ELF image base.apk!lib/arm64-v8a/libtensorflowlite_jni.so materialized; guest entry points and JNI_OnLoad are not yet executed
-[WARN] Native dependency scan found 1 module(s) with unloaded DT_NEEDED libraries
+[INFO] Native dependency scan completed with no unresolved DT_NEEDED entries. Per-library initialization/JNI results are in runtime diagnostics; native method invocation is not yet fully supported.
 [INFO] APK launcher screenOrientation enum=13
 [INFO] Dispatching launcher Activity; instruction budget=200000
 [RUNTIME] STRIDE SESSION DIAGNOSTICS
 [RUNTIME] SESSION SUMMARY
-[RUNTIME] Retained events: 22
+[RUNTIME] Retained events: 19
 [RUNTIME] Dropped older events: 0
-[RUNTIME] Info: 10
+[RUNTIME] Info: 11
 [RUNTIME] Warnings: 0
-[RUNTIME] Missing API events: 8
-[RUNTIME] Runtime errors: 4
+[RUNTIME] Missing API events: 3
+[RUNTIME] Runtime errors: 5
 [RUNTIME] Fatal events: 0
 [RUNTIME] Missing classes: 0
 [RUNTIME] Missing methods: 1
@@ -642,131 +820,36 @@ Native ABIs found by import inspection: arm64-v8a
 [RUNTIME] Launcher | 1 | 0 | 0 | 0
 [RUNTIME] Lifecycle | 1 | 0 | 0 | 1
 [RUNTIME] MethodResolver | 2 | 0 | 2 | 0
-[RUNTIME] NativeExecution | 9 | 0 | 4 | 2
-[RUNTIME] NativeLinker | 6 | 0 | 2 | 0
+[RUNTIME] NativeExecution | 7 | 0 | 0 | 3
+[RUNTIME] NativeLinker | 4 | 0 | 0 | 0
+[RUNTIME] Reflection | 1 | 0 | 1 | 0
 [RUNTIME] FIRST FAILURE SIGNALS
-[RUNTIME] First runtime failure: [1797069012690] NativeExecution [JNI_ONLOAD_FAILED] JNI_OnLoad execution failed for libandroidx.graphics.path.so: GuestMemory(MemoryOutOfBounds)
-[RUNTIME] First missing API: [1797069012687] NativeLinker [NATIVE_RELOCATIONS_INCOMPLETE] 45 distinct native relocation issue(s) found; module relocation remains transactional
+[RUNTIME] First runtime failure: [1797601264609] NativeExecution [SHARED_JNI_ONLOAD_FAILED] Shared JNI_OnLoad failed for libandroidx.graphics.path.so: GuestMemory(MemoryOutOfBounds) | MemoryOutOfBounds [MEMORY_OUT_OF_BOUNDS] at pc=0x7000000016dc insn=0xf9401688 region=[0x700000000000..0x700000001c40 r-x] | read of 8 byte(s) at 0x28: below every mapped range | x0=0x700002609000 x1=0x700002609100 x2=0x6 x3=0x0 x8=0x0 x29=0x0 lr=0x0 sp=0x700002607f60
+[RUNTIME] First missing API: [1797601264615] Reflection [REFLECT_FIELD_NOT_FOUND] A reflected field lookup found no linked DEX declaration
 [RUNTIME] EVENT TIMELINE
-[RUNTIME] [1797069010966] #0 [INFO] DexLoader: DEX load started (3120432 bytes)
-[RUNTIME] [1797069012570] #1 [INFO] DexLoader: DEX load completed (3355 classes)
-[RUNTIME] [1797069012571] #2 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libandroidx.graphics.path.so (Aarch64, 81920 bytes, 55 relocations, 3 dependencies) | JNI_OnLoad present: true; address: Some(123145302316744) | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
-[RUNTIME] [1797069012572] #3 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libc++_shared.so (Aarch64, 1392640 bytes, 4258 relocations, 3 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
-[RUNTIME] [1797069012650] #4 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libopencv_java5.so (Aarch64, 33357824 bytes, 78432 relocations, 8 dependencies) | JNI_OnLoad present: true; address: Some(123145312574000) | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
-[RUNTIME] [1797069012652] #5 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libtensorflowlite_jni.so (Aarch64, 3702784 bytes, 3381 relocations, 4 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
-[RUNTIME] [1797069012687] #6 [MISSING_API] NativeLinker [NATIVE_RELOCATIONS_INCOMPLETE]: 45 distinct native relocation issue(s) found; module relocation remains transactional | libopencv_java5.so: unresolved relocation symbol AMEDIAFORMAT_KEY_BIT_RATE (relocation type 1025 (Rela) at 0x1eee650, symbol index 346, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AMEDIAFORMAT_KEY_I_FRAME_INTERVAL (relocation type 1025 (Rela) at 0x1eee648, symbol index 345, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AMediaCodec_createEncoderByType (relocation type 1026 (PltRela) at 0x1ef3fa8, symbol index 347, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AMediaFormat_new (relocation type 1026 (PltRela) at 0x1ef3f88, symbol index 341, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AMediaFormat_setFloat (relocation type 1026 (PltRela) at 0x1ef3fa0, symbol index 344, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AMediaFormat_setString (relocation type 1026 (PltRela) at 0x1ef3f90, symbol index 342, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AMediaFormat_toString (relocation type 1026 (PltRela) at 0x1ef3ee0, symbol index 314, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AMediaMuxer_addTrack (relocation type 1026 (PltRela) at 0x1ef3fe0, symbol index 354, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AMediaMuxer_delete (relocation type 1026 (PltRela) at 0x1ef3fd0, symbol index 352, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AMediaMuxer_new (relocation type 1026 (PltRela) at 0x1ef3fb8, symbol index 349, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AMediaMuxer_setOrientationHint (relocation type 1026 (PltRela) at 0x1ef3fc0, symbol index 350, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AMediaMuxer_start (relocation type 1026 (PltRela) at 0x1ef3fe8, symbol index 355, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AMediaMuxer_stop (relocation type 1026 (PltRela) at 0x1ef3fc8, symbol index 351, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AMediaMuxer_writeSampleData (relocation type 1026 (PltRela) at 0x1ef3fd8, symbol index 353, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AndroidBitmap_getInfo (relocation type 1026 (PltRela) at 0x1ef1f50, symbol index 44, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AndroidBitmap_lockPixels (relocation type 1026 (PltRela) at 0x1ef1f58, symbol index 45, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol AndroidBitmap_unlockPixels (relocation type 1026 (PltRela) at 0x1ef1f60, symbol index 46, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol acoshf (relocation type 1026 (PltRela) at 0x1ef47f0, symbol index 364, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol asinhf (relocation type 1026 (PltRela) at 0x1ef47e8, symbol index 363, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol atanhf (relocation type 1026 (PltRela) at 0x1ef47f8, symbol index 365, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol coshf (relocation type 1026 (PltRela) at 0x1ef47d8, symbol index 361, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol deflateParams (relocation type 1026 (PltRela) at 0x1ef50e0, symbol index 479, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol erf (relocation type 1026 (PltRela) at 0x1ef2910, symbol index 146, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol erff (relocation type 1026 (PltRela) at 0x1ef2908, symbol index 145, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol expm1f (relocation type 1026 (PltRela) at 0x1ef4828, symbol index 371, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol fegetenv (relocation type 1026 (PltRela) at 0x1ef50c0, symbol index 475, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol fegetround (relocation type 1026 (PltRela) at 0x1ef4808, symbol index 367, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol fesetround (relocation type 1026 (PltRela) at 0x1ef4810, symbol index 368, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol gzclose (relocation type 1026 (PltRela) at 0x1ef32b8, symbol index 206, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol gzeof (relocation type 1026 (PltRela) at 0x1ef32a8, symbol index 204, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol gzgets (relocation type 1026 (PltRela) at 0x1ef3268, symbol index 200, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol gzopen (relocation type 1026 (PltRela) at 0x1ef31d8, symbol index 190, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol gzputs (relocation type 1026 (PltRela) at 0x1ef3298, symbol index 202, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol gzrewind (relocation type 1026 (PltRela) at 0x1ef32c8, symbol index 208, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol inflateReset2 (relocation type 1026 (PltRela) at 0x1ef50f0, symbol index 481, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol log1pf (relocation type 1026 (PltRela) at 0x1ef4820, symbol index 370, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol mkstemp (relocation type 1026 (PltRela) at 0x1ef3600, symbol index 220, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol nextafter (relocation type 1026 (PltRela) at 0x1ef47c0, symbol index 359, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol sinhf (relocation type 1026 (PltRela) at 0x1ef47d0, symbol index 360, addend Some(0))
-[RUNTIME] libopencv_java5.so: unresolved relocation symbol tanhf (relocation type 1026 (PltRela) at 0x1ef28f8, symbol index 143, addend Some(0))
-[RUNTIME] libtensorflowlite_jni.so: unresolved relocation symbol erfcf (relocation type 1026 (PltRela) at 0x35e148, symbol index 45, addend Some(0))
-[RUNTIME] libtensorflowlite_jni.so: unresolved relocation symbol expm1f (relocation type 1026 (PltRela) at 0x35e138, symbol index 43, addend Some(0))
-[RUNTIME] libtensorflowlite_jni.so: unresolved relocation symbol nanf (relocation type 1026 (PltRela) at 0x35e110, symbol index 38, addend Some(0))
-[RUNTIME] libtensorflowlite_jni.so: unresolved relocation symbol nextafterf (relocation type 1026 (PltRela) at 0x35e190, symbol index 53, addend Some(0))
-[RUNTIME] libtensorflowlite_jni.so: unresolved relocation symbol tanhf (relocation type 1026 (PltRela) at 0x35e140, symbol index 44, addend Some(0)) | Recovery: Implement the missing relocation kinds or load the required dependency libraries before native execution
-[RUNTIME] [1797069012687] #7 [MISSING_API] NativeLinker [NATIVE_DEPENDENCIES_MISSING]: libopencv_java5.so has 1 unloaded DT_NEEDED dependency/dependencies | libmediandk.so | Recovery: Load the matching ABI libraries or provide ABI-compatible system-library implementations
-[RUNTIME] [1797069012688] #8 [INFO] NativeExecution [ELF_MATERIALIZED]: Materialized guest image for libandroidx.graphics.path.so (stage: Relocations applied) | image_base=0x700000000000; size=81920; stack_base=0x700000014000
-[RUNTIME] [1797069012690] #9 [INFO] NativeExecution [ELF_MATERIALIZED]: Materialized guest image for libc++_shared.so (stage: Relocations applied) | image_base=0x700000030000; size=1392640; stack_base=0x700000184000
-[RUNTIME] [1797069012690] #10 [MISSING_API] NativeExecution [NATIVE_IMAGE_MATERIALIZATION_BLOCKED]: Skipping guest image materialization for libopencv_java5.so because linking is incomplete | unresolved relocation: unresolved relocation symbol AMEDIAFORMAT_KEY_BIT_RATE (relocation type 1025 (Rela) at 0x1eee650, symbol index 346, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AMEDIAFORMAT_KEY_I_FRAME_INTERVAL (relocation type 1025 (Rela) at 0x1eee648, symbol index 345, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AMediaCodec_createEncoderByType (relocation type 1026 (PltRela) at 0x1ef3fa8, symbol index 347, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AMediaFormat_new (relocation type 1026 (PltRela) at 0x1ef3f88, symbol index 341, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AMediaFormat_setFloat (relocation type 1026 (PltRela) at 0x1ef3fa0, symbol index 344, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AMediaFormat_setString (relocation type 1026 (PltRela) at 0x1ef3f90, symbol index 342, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AMediaFormat_toString (relocation type 1026 (PltRela) at 0x1ef3ee0, symbol index 314, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AMediaMuxer_addTrack (relocation type 1026 (PltRela) at 0x1ef3fe0, symbol index 354, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AMediaMuxer_delete (relocation type 1026 (PltRela) at 0x1ef3fd0, symbol index 352, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AMediaMuxer_new (relocation type 1026 (PltRela) at 0x1ef3fb8, symbol index 349, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AMediaMuxer_setOrientationHint (relocation type 1026 (PltRela) at 0x1ef3fc0, symbol index 350, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AMediaMuxer_start (relocation type 1026 (PltRela) at 0x1ef3fe8, symbol index 355, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AMediaMuxer_stop (relocation type 1026 (PltRela) at 0x1ef3fc8, symbol index 351, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AMediaMuxer_writeSampleData (relocation type 1026 (PltRela) at 0x1ef3fd8, symbol index 353, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AndroidBitmap_getInfo (relocation type 1026 (PltRela) at 0x1ef1f50, symbol index 44, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AndroidBitmap_lockPixels (relocation type 1026 (PltRela) at 0x1ef1f58, symbol index 45, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol AndroidBitmap_unlockPixels (relocation type 1026 (PltRela) at 0x1ef1f60, symbol index 46, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol acoshf (relocation type 1026 (PltRela) at 0x1ef47f0, symbol index 364, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol asinhf (relocation type 1026 (PltRela) at 0x1ef47e8, symbol index 363, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol atanhf (relocation type 1026 (PltRela) at 0x1ef47f8, symbol index 365, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol coshf (relocation type 1026 (PltRela) at 0x1ef47d8, symbol index 361, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol deflateParams (relocation type 1026 (PltRela) at 0x1ef50e0, symbol index 479, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol erf (relocation type 1026 (PltRela) at 0x1ef2910, symbol index 146, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol erff (relocation type 1026 (PltRela) at 0x1ef2908, symbol index 145, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol expm1f (relocation type 1026 (PltRela) at 0x1ef4828, symbol index 371, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol fegetenv (relocation type 1026 (PltRela) at 0x1ef50c0, symbol index 475, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol fegetround (relocation type 1026 (PltRela) at 0x1ef4808, symbol index 367, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol fesetround (relocation type 1026 (PltRela) at 0x1ef4810, symbol index 368, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol gzclose (relocation type 1026 (PltRela) at 0x1ef32b8, symbol index 206, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol gzeof (relocation type 1026 (PltRela) at 0x1ef32a8, symbol index 204, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol gzgets (relocation type 1026 (PltRela) at 0x1ef3268, symbol index 200, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol gzopen (relocation type 1026 (PltRela) at 0x1ef31d8, symbol index 190, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol gzputs (relocation type 1026 (PltRela) at 0x1ef3298, symbol index 202, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol gzrewind (relocation type 1026 (PltRela) at 0x1ef32c8, symbol index 208, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol inflateReset2 (relocation type 1026 (PltRela) at 0x1ef50f0, symbol index 481, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol log1pf (relocation type 1026 (PltRela) at 0x1ef4820, symbol index 370, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol mkstemp (relocation type 1026 (PltRela) at 0x1ef3600, symbol index 220, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol nextafter (relocation type 1026 (PltRela) at 0x1ef47c0, symbol index 359, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol sinhf (relocation type 1026 (PltRela) at 0x1ef47d0, symbol index 360, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol tanhf (relocation type 1026 (PltRela) at 0x1ef28f8, symbol index 143, addend Some(0))
-[RUNTIME] unloaded DT_NEEDED dependencies: libmediandk.so | Recovery: Resolve the module's relocation symbols and all DT_NEEDED dependencies before materialization
-[RUNTIME] [1797069012690] #11 [MISSING_API] NativeExecution [NATIVE_IMAGE_MATERIALIZATION_BLOCKED]: Skipping guest image materialization for libtensorflowlite_jni.so because linking is incomplete | unresolved relocation: unresolved relocation symbol erfcf (relocation type 1026 (PltRela) at 0x35e148, symbol index 45, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol expm1f (relocation type 1026 (PltRela) at 0x35e138, symbol index 43, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol nanf (relocation type 1026 (PltRela) at 0x35e110, symbol index 38, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol nextafterf (relocation type 1026 (PltRela) at 0x35e190, symbol index 53, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol tanhf (relocation type 1026 (PltRela) at 0x35e140, symbol index 44, addend Some(0)) | Recovery: Resolve the module's relocation symbols and all DT_NEEDED dependencies before materialization
-[RUNTIME] [1797069012690] #12 [INFO] NativeExecution [INITIALIZERS_EXECUTED]: Executed 0 static constructor(s) for libandroidx.graphics.path.so (stage: Initializers executed)
-[RUNTIME] [1797069012690] #13 [ERROR] NativeExecution [JNI_ONLOAD_FAILED]: JNI_OnLoad execution failed for libandroidx.graphics.path.so: GuestMemory(MemoryOutOfBounds) | JNI_OnLoad execution failed: GuestMemory(MemoryOutOfBounds) | Recovery: Verify JNI version return and JNIEnv interface call sequences
-[RUNTIME] [1797069012691] #14 [ERROR] NativeExecution [INITIALIZER_FAILED]: Constructor execution failed for libc++_shared.so: GuestMemory(MemoryOutOfBounds) | Initializer at 0x70000015e438 failed: GuestMemory(MemoryOutOfBounds) | Recovery: Initializers must not execute repeatedly; module marked Failed
-[RUNTIME] [1797069012691] #15 [MISSING_API] NativeExecution [NATIVE_INITIALIZATION_BLOCKED]: Skipping native initialization for libopencv_java5.so because its dependency closure is incomplete | libopencv_java5.so still requires unloaded dependencies: libmediandk.so | Recovery: Resolve every dependency and relocation in this module's dependency closure
-[RUNTIME] [1797069012691] #16 [MISSING_API] NativeExecution [NATIVE_INITIALIZATION_BLOCKED]: Skipping native initialization for libtensorflowlite_jni.so because its dependency closure is incomplete | libtensorflowlite_jni.so is not link-ready:
-[RUNTIME] unresolved relocation: unresolved relocation symbol erfcf (relocation type 1026 (PltRela) at 0x35e148, symbol index 45, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol expm1f (relocation type 1026 (PltRela) at 0x35e138, symbol index 43, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol nanf (relocation type 1026 (PltRela) at 0x35e110, symbol index 38, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol nextafterf (relocation type 1026 (PltRela) at 0x35e190, symbol index 53, addend Some(0))
-[RUNTIME] unresolved relocation: unresolved relocation symbol tanhf (relocation type 1026 (PltRela) at 0x35e140, symbol index 44, addend Some(0)) | Recovery: Resolve every dependency and relocation in this module's dependency closure
-[RUNTIME] [1797069012691] #17 [INFO] Launcher: APK launch started | manifest bytes=11416, step budget=200000
-[RUNTIME] [1797069012695] #18 [MISSING_API] MethodResolver: Invocation of unresolved method: Ljava/util/concurrent/atomic/AtomicReference;-><init>(Ljava/lang/Object;)V
-[RUNTIME] [1797069012695] #19 [MISSING_API] MethodResolver [INVOKE_TARGET_UNRESOLVED]: DEX method reference could not be resolved to app code or a registered framework/JNI bridge | dex_method_index=8144 target=Ljava/util/concurrent/atomic/AtomicReference;-><init>(Ljava/lang/Object;)V caller=Lxp0;-><init>(Lvp0;Z)V pc=6 | Recovery: Resolve the DEX method_ids entry to a loaded class method or implement the exact framework/JNI signature
-[RUNTIME] [1797069012695] #20 [ERROR] ART [INTERPRETER_EXECUTION_FAILED]: Dalvik method execution failed | Lorg/moire/opensudoku/MainActivity;-><init>()V: Call site Lorg/moire/opensudoku/MainActivity;-><init>()V at PC 0: Call site Lbp;-><init>()V at PC 0: Call site Lap;-><init>()V at PC 6: Unresolved DEX method reference #8144: Ljava/util/concurrent/atomic/AtomicReference;-><init>(Ljava/lang/Object;)V (receiver Ljava/util/concurrent/atomic/AtomicReference;) | Recovery: Use the nested call-site/PC and opcode details to inspect DEX decoding, register use and unresolved framework calls
-[RUNTIME] [1797069012695] #21 [ERROR] Lifecycle [ACTIVITY_CONSTRUCTOR_INTERPRETER_ERROR]: ART interpreter failed while executing the Activity constructor | Call site Lorg/moire/opensudoku/MainActivity;-><init>()V at PC 0: Call site Lbp;-><init>()V at PC 0: Call site Lap;-><init>()V at PC 6: Unresolved DEX method reference #8144: Ljava/util/concurrent/atomic/AtomicReference;-><init>(Ljava/lang/Object;)V (receiver Ljava/util/concurrent/atomic/AtomicReference;)
+[RUNTIME] [1797601262849] #0 [INFO] DexLoader: DEX load started (3120432 bytes)
+[RUNTIME] [1797601264458] #1 [INFO] DexLoader: DEX load completed (3355 classes)
+[RUNTIME] [1797601264458] #2 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libandroidx.graphics.path.so (Aarch64, 81920 bytes, 55 relocations, 3 dependencies) | JNI_OnLoad present: true; address: Some(123145302316744) | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1797601264460] #3 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libc++_shared.so (Aarch64, 1392640 bytes, 4258 relocations, 3 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1797601264547] #4 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libopencv_java5.so (Aarch64, 33357824 bytes, 78432 relocations, 8 dependencies) | JNI_OnLoad present: true; address: Some(123145312574000) | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1797601264549] #5 [INFO] NativeLinker [NATIVE_IMAGE_MATERIALIZED]: Materialized libtensorflowlite_jni.so (Aarch64, 3702784 bytes, 3381 relocations, 4 dependencies) | JNI_OnLoad present: false; address: None | Recovery: Resolve every reported dependency and apply supported relocations before native entry-point execution
+[RUNTIME] [1797601264608] #6 [INFO] NativeExecution [SHARED_NATIVE_PROCESS_READY]: Built one shared guest address space for the resolved ARM64 native dependency graph | modules=4; stack=0x700002508000..0x700002608000; shared Bionic heap enabled; guest_resident_bytes=48283648 (46.0 MiB) | Recovery: Native constructors and JNI_OnLoad will use this process memory; guest-callable JNI callbacks and pthread scheduling remain separately gated
+[RUNTIME] [1797601264609] #7 [INFO] NativeExecution [NATIVE_STAGING_IMAGES_RELEASED]: Dropped the linker's per-module staging images after the shared process was built | released_bytes=38535168 (36.8 MiB); remaining linker staging_bytes=0 | Recovery: Native images are now resident once inside the shared guest process; the guarded per-library isolated fallback is disabled for this package
+[RUNTIME] [1797601264609] #8 [INFO] NativeExecution [SHARED_INITIALIZERS_EXECUTED]: Executed 0 constructor(s) for libandroidx.graphics.path.so in shared process memory
+[RUNTIME] [1797601264609] #9 [ERROR] NativeExecution [SHARED_JNI_ONLOAD_FAILED]: Shared JNI_OnLoad failed for libandroidx.graphics.path.so: GuestMemory(MemoryOutOfBounds) | MemoryOutOfBounds [MEMORY_OUT_OF_BOUNDS] at pc=0x7000000016dc insn=0xf9401688 region=[0x700000000000..0x700000001c40 r-x] | read of 8 byte(s) at 0x28: below every mapped range | x0=0x700002609000 x1=0x700002609100 x2=0x6 x3=0x0 x8=0x0 x29=0x0 lr=0x0 sp=0x700002607f60 | Recovery: Verify JNI version return and the guest JNI interface calls used by this library
+[RUNTIME] [1797601264609] #10 [ERROR] NativeExecution [SHARED_INITIALIZER_FAILED]: Shared constructor execution failed for libc++_shared.so: GuestMemory(MemoryOutOfBounds) | MemoryOutOfBounds [MEMORY_OUT_OF_BOUNDS] at pc=0x14 insn=unreadable region=[below every mapped range; first range 0x700000000000..0x700000001c40 r-x] | fetch of 4 byte(s) at 0x14: below every mapped range | x0=0x4000000000000000 x1=0x700002607f90 x2=0x0 x3=0x0 x8=0x70000017e000 x29=0x0 lr=0x18 sp=0x700002608000 | Recovery: Do not continue this module's JNI startup after a constructor failure
+[RUNTIME] [1797601264609] #11 [ERROR] NativeExecution [SHARED_STARTUP_DEPENDENCY_FAILED]: Skipping libopencv_java5.so because dependency libc++_shared.so failed native startup
+[RUNTIME] [1797601264609] #12 [INFO] NativeExecution [SHARED_INITIALIZERS_EXECUTED]: Executed 2 constructor(s) for libtensorflowlite_jni.so in shared process memory
+[RUNTIME] [1797601264609] #13 [INFO] Launcher: APK launch started | manifest bytes=11416, step budget=200000
+[RUNTIME] [1797601264615] #14 [MISSING_API] Reflection [REFLECT_FIELD_NOT_FOUND]: A reflected field lookup found no linked DEX declaration | Landroid/os/Build$VERSION;->SDK_INT | Recovery: Check the reflected class and field name against the loaded DEX declarations
+[RUNTIME] [1797601264615] #15 [MISSING_API] MethodResolver: Invocation of unresolved method: Ljava/util/concurrent/ThreadLocalRandom;->current()Ljava/util/concurrent/ThreadLocalRandom;
+[RUNTIME] [1797601264615] #16 [MISSING_API] MethodResolver [INVOKE_TARGET_UNRESOLVED]: DEX method reference could not be resolved to app code or a registered framework/JNI bridge | dex_method_index=8105 target=Ljava/util/concurrent/ThreadLocalRandom;->current()Ljava/util/concurrent/ThreadLocalRandom; caller=Lt0;->a()Ljava/util/Random; pc=0 | Recovery: Resolve the DEX method_ids entry to a loaded class method or implement the exact framework/JNI signature
+[RUNTIME] [1797601264615] #17 [ERROR] ART [INTERPRETER_EXECUTION_FAILED]: Dalvik method execution failed | Lorg/moire/opensudoku/MainActivity;-><init>()V: Call site Lorg/moire/opensudoku/MainActivity;-><init>()V at PC 54: Call site Lzo;->c(Ljava/lang/String;)V at PC 38: Call site Lgc0;->hasNext()Z at PC 43: Call site Lgc0;->a()V at PC 13: Call site Lu2;->a()Ljava/lang/Object; at PC 210: Unresolved DEX method reference #8105: Ljava/util/concurrent/ThreadLocalRandom;->current()Ljava/util/concurrent/ThreadLocalRandom; (receiver null) | Recovery: Use the nested call-site/PC and opcode details to inspect DEX decoding, register use and unresolved framework calls
+[RUNTIME] [1797601264615] #18 [ERROR] Lifecycle [ACTIVITY_CONSTRUCTOR_INTERPRETER_ERROR]: ART interpreter failed while executing the Activity constructor | Call site Lorg/moire/opensudoku/MainActivity;-><init>()V at PC 54: Call site Lzo;->c(Ljava/lang/String;)V at PC 38: Call site Lgc0;->hasNext()Z at PC 43: Call site Lgc0;->a()V at PC 13: Call site Lu2;->a()Ljava/lang/Object; at PC 210: Unresolved DEX method reference #8105: Ljava/util/concurrent/ThreadLocalRandom;->current()Ljava/util/concurrent/ThreadLocalRandom; (receiver null)
 [RUNTIME] MISSING CLASSES
 [RUNTIME] MISSING METHODS
-[RUNTIME] Ljava/util/concurrent/atomic/AtomicReference;-><init>(Ljava/lang/Object;)V
-[INFO] Runtime returned status=UncaughtException[2], lifecycle=NotStarted, classes=3355, instructions=0, missing APIs=8
+[RUNTIME] Ljava/util/concurrent/ThreadLocalRandom;->current()Ljava/util/concurrent/ThreadLocalRandom;
+[INFO] Runtime returned status=UncaughtException[2], lifecycle=NotStarted, classes=3355, instructions=0, missing APIs=3
 [CRASH] Runtime reported an uncaught Activity lifecycle exception
 [FATAL] Android application crashed with uncaught exception: Runtime reported uncaught exception during Activity lifecycle
 RESULT: Blocked
@@ -777,7 +860,7 @@ RUNTIME READINESS SCORE: 0%
 ============================================================
 APK: Simple Solitaire Collection
 Package path: base.apk
-Started: 2026-12-12T09:50:12Z
+Started: 2026-12-18T13:41:04Z
 Package format: apk
 Split APK count: 0
 Native ABIs found by import inspection: none
@@ -804,10 +887,10 @@ Native ABIs found by import inspection: none
 [INFO] Dispatching launcher Activity; instruction budget=200000
 [RUNTIME] STRIDE SESSION DIAGNOSTICS
 [RUNTIME] SESSION SUMMARY
-[RUNTIME] Retained events: 8
+[RUNTIME] Retained events: 9
 [RUNTIME] Dropped older events: 0
 [RUNTIME] Info: 4
-[RUNTIME] Warnings: 0
+[RUNTIME] Warnings: 1
 [RUNTIME] Missing API events: 2
 [RUNTIME] Runtime errors: 2
 [RUNTIME] Fatal events: 0
@@ -816,25 +899,27 @@ Native ABIs found by import inspection: none
 [RUNTIME] DIAGNOSTICS BY COMPONENT
 [RUNTIME] Component | Events | Warnings | Missing API | Errors/Fatal
 [RUNTIME] ART | 2 | 0 | 0 | 2
+[RUNTIME] Compatibility | 1 | 1 | 0 | 0
 [RUNTIME] DexLoader | 2 | 0 | 0 | 0
 [RUNTIME] Launcher | 1 | 0 | 0 | 0
 [RUNTIME] Lifecycle | 1 | 0 | 0 | 0
 [RUNTIME] MethodResolver | 2 | 0 | 2 | 0
 [RUNTIME] FIRST FAILURE SIGNALS
-[RUNTIME] First runtime failure: [1797069015428] ART [INTERPRETER_EXECUTION_FAILED] Dalvik method execution failed
-[RUNTIME] First missing API: [1797069015428] MethodResolver [NO_CODE] Invocation of unresolved method: Landroid/support/v7/app/g;->i()V
+[RUNTIME] First runtime failure: [1797601267364] ART [INTERPRETER_EXECUTION_FAILED] Dalvik method execution failed
+[RUNTIME] First missing API: [1797601267364] MethodResolver [NO_CODE] Invocation of unresolved method: Landroid/support/v7/app/g;->a(Landroid/os/Bundle;)V
 [RUNTIME] EVENT TIMELINE
-[RUNTIME] [1797069015211] #0 [INFO] DexLoader: DEX load started (1350316 bytes)
-[RUNTIME] [1797069015426] #1 [INFO] DexLoader: DEX load completed (1279 classes)
-[RUNTIME] [1797069015426] #2 [INFO] Launcher: APK launch started | manifest bytes=3592, step budget=200000
-[RUNTIME] [1797069015428] #3 [INFO] Lifecycle: Activity created | Lde/tobiasbielefeld/solitaire/ui/GameSelector;
-[RUNTIME] [1797069015428] #4 [MISSING_API] MethodResolver: Invocation of unresolved method: Landroid/support/v7/app/g;->i()V
-[RUNTIME] [1797069015428] #5 [MISSING_API] MethodResolver [INVOKE_TARGET_UNRESOLVED]: DEX method reference could not be resolved to app code or a registered framework/JNI bridge | dex_method_index=5907 target=Landroid/support/v7/app/g;->i()V caller=Landroid/support/v7/app/e;->onCreate(Landroid/os/Bundle;)V pc=4 | Recovery: Resolve the DEX method_ids entry to a loaded class method or implement the exact framework/JNI signature
-[RUNTIME] [1797069015428] #6 [ERROR] ART [INTERPRETER_EXECUTION_FAILED]: Dalvik method execution failed | Lde/tobiasbielefeld/solitaire/ui/GameSelector;->onCreate(Landroid/os/Bundle;)V: Call site Lde/tobiasbielefeld/solitaire/ui/GameSelector;->onCreate(Landroid/os/Bundle;)V at PC 3: Call site Lde/tobiasbielefeld/solitaire/classes/c;->onCreate(Landroid/os/Bundle;)V at PC 0: Unresolved DEX method reference #5907: Landroid/support/v7/app/g;->i()V (receiver Lde/tobiasbielefeld/solitaire/b/b;) | Recovery: Use the nested call-site/PC and opcode details to inspect DEX decoding, register use and unresolved framework calls
-[RUNTIME] [1797069015428] #7 [ERROR] ART [ONCREATE_INTERPRETER_ERROR]: ART interpreter failed while executing Activity onCreate | method_id=10002 error=Call site Lde/tobiasbielefeld/solitaire/ui/GameSelector;->onCreate(Landroid/os/Bundle;)V at PC 3: Call site Lde/tobiasbielefeld/solitaire/classes/c;->onCreate(Landroid/os/Bundle;)V at PC 0: Unresolved DEX method reference #5907: Landroid/support/v7/app/g;->i()V (receiver Lde/tobiasbielefeld/solitaire/b/b;) | Recovery: Inspect the failing opcode, register indices, method reference mapping and DEX code-item bounds
+[RUNTIME] [1797601267145] #0 [INFO] DexLoader: DEX load started (1350316 bytes)
+[RUNTIME] [1797601267362] #1 [INFO] DexLoader: DEX load completed (1279 classes)
+[RUNTIME] [1797601267362] #2 [INFO] Launcher: APK launch started | manifest bytes=3592, step budget=200000
+[RUNTIME] [1797601267364] #3 [INFO] Lifecycle: Activity created | Lde/tobiasbielefeld/solitaire/ui/GameSelector;
+[RUNTIME] [1797601267364] #4 [WARNING] Compatibility [COMPAT_VOID_NOOP]: Unresolved no-arg void method with no declaration in the receiver's chain completed as a no-op | target=Landroid/support/v7/app/g;->i()V caller=Landroid/support/v7/app/e;->onCreate(Landroid/os/Bundle;)V pc=4 | Recovery: Typical for R8 dead-code references that real Android never executes; guest execution continues
+[RUNTIME] [1797601267364] #5 [MISSING_API] MethodResolver: Invocation of unresolved method: Landroid/support/v7/app/g;->a(Landroid/os/Bundle;)V
+[RUNTIME] [1797601267364] #6 [MISSING_API] MethodResolver [INVOKE_TARGET_UNRESOLVED]: DEX method reference could not be resolved to app code or a registered framework/JNI bridge | dex_method_index=5890 target=Landroid/support/v7/app/g;->a(Landroid/os/Bundle;)V caller=Landroid/support/v7/app/e;->onCreate(Landroid/os/Bundle;)V pc=7 | Recovery: Resolve the DEX method_ids entry to a loaded class method or implement the exact framework/JNI signature
+[RUNTIME] [1797601267364] #7 [ERROR] ART [INTERPRETER_EXECUTION_FAILED]: Dalvik method execution failed | Lde/tobiasbielefeld/solitaire/ui/GameSelector;->onCreate(Landroid/os/Bundle;)V: Call site Lde/tobiasbielefeld/solitaire/ui/GameSelector;->onCreate(Landroid/os/Bundle;)V at PC 3: Call site Lde/tobiasbielefeld/solitaire/classes/c;->onCreate(Landroid/os/Bundle;)V at PC 0: Unresolved DEX method reference #5890: Landroid/support/v7/app/g;->a(Landroid/os/Bundle;)V (receiver Lde/tobiasbielefeld/solitaire/b/b;) | Recovery: Use the nested call-site/PC and opcode details to inspect DEX decoding, register use and unresolved framework calls
+[RUNTIME] [1797601267364] #8 [ERROR] ART [ONCREATE_INTERPRETER_ERROR]: ART interpreter failed while executing Activity onCreate | method_id=10002 error=Call site Lde/tobiasbielefeld/solitaire/ui/GameSelector;->onCreate(Landroid/os/Bundle;)V at PC 3: Call site Lde/tobiasbielefeld/solitaire/classes/c;->onCreate(Landroid/os/Bundle;)V at PC 0: Unresolved DEX method reference #5890: Landroid/support/v7/app/g;->a(Landroid/os/Bundle;)V (receiver Lde/tobiasbielefeld/solitaire/b/b;) | Recovery: Inspect the failing opcode, register indices, method reference mapping and DEX code-item bounds
 [RUNTIME] MISSING CLASSES
 [RUNTIME] MISSING METHODS
-[RUNTIME] Landroid/support/v7/app/g;->i()V
+[RUNTIME] Landroid/support/v7/app/g;->a(Landroid/os/Bundle;)V
 [INFO] Runtime returned status=UncaughtException[2], lifecycle=Created, classes=1279, instructions=0, missing APIs=2
 [CRASH] Runtime reported an uncaught Activity lifecycle exception
 [FATAL] Android application crashed with uncaught exception: Runtime reported uncaught exception during Activity lifecycle
