@@ -83,16 +83,49 @@ fn should_force_registered_framework_bridge(class: &str, name: &str, prototype: 
             && prototype == "(Landroid/content/Context;)Lcom/google/android/gms/auth/api/signin/GoogleSignInAccount;")
 }
 
+fn is_obfuscated_fragment_activity(hierarchy: &ClassHierarchy, owner: &str) -> bool {
+    // R8 can rename FragmentActivity itself (for example androidx.fragment.app.j).
+    // Restrict this fallback to the fragment package and prove the inheritance
+    // chain reaches ComponentActivity; ordinary Fragment subclasses must not match.
+    if !owner.starts_with("Landroidx/fragment/app/")
+        || owner == "Landroidx/fragment/app/FragmentActivity;"
+        || owner == "Landroidx/fragment/app/Fragment;"
+    {
+        return false;
+    }
+
+    let mut current = owner;
+    for _ in 0..24 {
+        let Some(superclass) = hierarchy.get_class(current)
+            .and_then(|class| class.superclass_descriptor.as_deref())
+            .or_else(|| crate::framework_core::framework_superclass(current))
+        else {
+            return false;
+        };
+        if superclass == "Landroidx/activity/ComponentActivity;"
+            || superclass == "Landroidx/core/app/ComponentActivity;"
+        {
+            return true;
+        }
+        if superclass == "Ljava/lang/Object;" {
+            return false;
+        }
+        current = superclass;
+    }
+    false
+}
+
 fn dispatch_appcompat_activity_shim(
     heap: &mut ManagedHeap,
     jni: &JniNativeRegistry,
+    hierarchy: &ClassHierarchy,
     owner: &str,
     name: &str,
     prototype: &str,
     args: &[Value],
 ) -> Result<Option<Option<Value>>, String> {
     let support_v7_owner = owner.starts_with("Landroid/support/v7/app/");
-    let compat_owner = support_v7_owner || matches!(
+    let compat_owner = support_v7_owner || is_obfuscated_fragment_activity(hierarchy, owner) || matches!(
         owner,
         "Landroidx/appcompat/app/AppCompatActivity;"
             | "Landroidx/fragment/app/FragmentActivity;"
@@ -2954,7 +2987,7 @@ impl<'a> ArtVm<'a> {
                         .map(|method| method.class_descriptor.as_str())
                         .unwrap_or(target_class);
                     if let Some(result) = dispatch_appcompat_activity_shim(
-                        self.heap, self.jni, resolved_owner, target_name, target_proto, &args,
+                        self.heap, self.jni, self.hierarchy, resolved_owner, target_name, target_proto, &args,
                     )? {
                         pending_result = result;
                         pc += 3;
@@ -6370,7 +6403,7 @@ mod tests {
         let activity = heap.allocate_instance("Lcom/tpcstld/twozerogame/MainActivity;").unwrap();
         let view = heap.allocate_instance("Lcom/tpcstld/twozerogame/MainView;").unwrap();
         let lifecycle = dispatch_appcompat_activity_shim(
-            &mut heap, &jni, "Landroidx/fragment/app/FragmentActivity;",
+            &mut heap, &jni, &ClassHierarchy::new(), "Landroidx/fragment/app/FragmentActivity;",
             "onCreate", "(Landroid/os/Bundle;)V",
             &[Value::Object(activity), Value::Null],
         ).unwrap();
@@ -6385,6 +6418,29 @@ mod tests {
             heap.get_instance_field(activity, "mContentView").unwrap(),
             Value::Object(view),
         );
+    }
+
+    #[test]
+    fn obfuscated_fragment_activity_lifecycle_is_detected_by_superclass_chain() {
+        let mut hierarchy = ClassHierarchy::new();
+        hierarchy.register_class(crate::hierarchy::RuntimeClass::new(
+            "Landroidx/fragment/app/j;",
+            Some("Landroidx/activity/ComponentActivity;"),
+        ));
+        hierarchy.register_class(crate::hierarchy::RuntimeClass::new(
+            "Landroidx/fragment/app/SomeFragment;",
+            Some("Ljava/lang/Object;"),
+        ));
+
+        assert!(is_obfuscated_fragment_activity(&hierarchy, "Landroidx/fragment/app/j;"));
+        assert!(!is_obfuscated_fragment_activity(
+            &hierarchy,
+            "Landroidx/fragment/app/SomeFragment;",
+        ));
+        assert!(!is_obfuscated_fragment_activity(
+            &hierarchy,
+            "Landroidx/fragment/app/FragmentActivity;",
+        ));
     }
 
     #[test]
