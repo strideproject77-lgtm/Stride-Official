@@ -411,7 +411,6 @@ fn register_executor_jni(registry: &mut JniNativeRegistry, runnables: RunnableQu
             Ok(None)
         });
 
-        let queue = runnables.clone();
         registry.register(owner, "shutdown", "()V", |env, args| {
             let executor = args.first().and_then(Value::as_object).filter(|id| *id != 0)
                 .ok_or("Executor.shutdown receiver is null")?;

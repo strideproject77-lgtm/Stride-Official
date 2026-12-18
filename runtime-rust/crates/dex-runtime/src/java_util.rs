@@ -519,6 +519,30 @@ mod tests {
     }
 
     #[test]
+    fn thread_local_random_returns_stable_instance_and_bounded_values() {
+        let (jni, mut heap) = (registry(), ManagedHeap::default());
+        let current = call(
+            &jni, &mut heap, "Ljava/util/concurrent/ThreadLocalRandom;", "current", "()Ljava/util/concurrent/ThreadLocalRandom;", &[]
+        ).unwrap().unwrap().as_object().unwrap();
+        let again = call(
+            &jni, &mut heap, "Ljava/util/concurrent/ThreadLocalRandom;", "current", "()Ljava/util/concurrent/ThreadLocalRandom;", &[]
+        ).unwrap().unwrap().as_object().unwrap();
+        assert_eq!(current, again);
+        for _ in 0..64 {
+            let value = call(
+                &jni, &mut heap, "Ljava/util/concurrent/ThreadLocalRandom;", "nextInt", "(I)I",
+                &[Value::Object(current), Value::Int(17)]
+            ).unwrap().unwrap().as_int();
+            assert!((0..17).contains(&value));
+        }
+        let value = call(
+            &jni, &mut heap, "Ljava/util/concurrent/ThreadLocalRandom;", "nextDouble", "()D",
+            &[Value::Object(current)]
+        ).unwrap().unwrap().as_double();
+        assert!((0.0..1.0).contains(&value));
+    }
+
+    #[test]
     fn char_sequence_interface_dispatch_supports_string_utf16_and_subsequence() {
         let (jni, mut heap) = (registry(), ManagedHeap::default());
         let text = heap.allocate_string("A😀Z").unwrap();
