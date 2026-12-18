@@ -338,7 +338,106 @@ fn get_or_create_looper_thread(
 
 /// Registers correctly typed Looper object-returning methods and Handler
 /// constructors. Scheduling remains owned by the runtime event pump.
+/// Creates a managed executor object. Work is scheduled as guest Runnable callbacks
+/// on the runtime pump, preserving DEX execution on the owning interpreter thread.
+fn allocate_guest_executor(
+    env: &mut crate::jni::JniEnv<'_>,
+    workers: i32,
+) -> Result<u32, String> {
+    if workers <= 0 {
+        return Err("java.lang.IllegalArgumentException: pool size must be positive".into());
+    }
+    let executor = env.heap.allocate_instance("Ljava/util/concurrent/ThreadPoolExecutor;")
+        .map_err(|error| format!("ThreadPoolExecutor allocation failed: {error:?}"))?;
+    env.set_object_field(executor, "__stride_executor_shutdown", Value::Int(0))?;
+    env.set_object_field(executor, "__stride_executor_workers", Value::Int(workers.min(256)))?;
+    Ok(executor)
+}
+
+fn register_executor_jni(registry: &mut JniNativeRegistry, runnables: RunnableQueue) {
+    registry.register(
+        "Ljava/util/concurrent/Executors;",
+        "newFixedThreadPool",
+        "(I)Ljava/util/concurrent/ExecutorService;",
+        |env, args| {
+            let workers = args.first().copied().unwrap_or(Value::Int(0)).as_int();
+            Ok(Some(Value::Object(allocate_guest_executor(env, workers)?)))
+        },
+    );
+    registry.register(
+        "Ljava/util/concurrent/Executors;",
+        "newSingleThreadExecutor",
+        "()Ljava/util/concurrent/ExecutorService;",
+        |env, _args| Ok(Some(Value::Object(allocate_guest_executor(env, 1)?))),
+    );
+    registry.register(
+        "Ljava/util/concurrent/Executors;",
+        "newCachedThreadPool",
+        "()Ljava/util/concurrent/ExecutorService;",
+        |env, _args| Ok(Some(Value::Object(allocate_guest_executor(env, 8)?))),
+    );
+    registry.register(
+        "Ljava/util/concurrent/Executors;",
+        "newScheduledThreadPool",
+        "(I)Ljava/util/concurrent/ScheduledExecutorService;",
+        |env, args| {
+            let workers = args.first().copied().unwrap_or(Value::Int(0)).as_int();
+            Ok(Some(Value::Object(allocate_guest_executor(env, workers)?)))
+        },
+    );
+
+    for owner in [
+        "Ljava/util/concurrent/Executor;",
+        "Ljava/util/concurrent/ExecutorService;",
+        "Ljava/util/concurrent/ThreadPoolExecutor;",
+    ] {
+        let queue = runnables.clone();
+        registry.register(owner, "execute", "(Ljava/lang/Runnable;)V", move |env, args| {
+            let executor = args.first().and_then(Value::as_object).filter(|id| *id != 0)
+                .ok_or("Executor.execute receiver is null")?;
+            let runnable = args.get(1).and_then(Value::as_object).filter(|id| *id != 0)
+                .ok_or("Executor.execute Runnable is null")?;
+            if !env.heap.contains(executor) || !env.heap.contains(runnable) {
+                return Err("Executor.execute received an invalid managed object".into());
+            }
+            if env.get_object_field(executor, "__stride_executor_shutdown")?.as_int() != 0 {
+                return Err("java.util.concurrent.RejectedExecutionException: executor is shut down".into());
+            }
+            queue.lock().map_err(|_| "Executor queue lock poisoned")?.push(PendingRunnable {
+                handler_id: executor,
+                runnable_id: runnable,
+                delivery_at: Instant::now(),
+            });
+            Ok(None)
+        });
+
+        let queue = runnables.clone();
+        registry.register(owner, "shutdown", "()V", |env, args| {
+            let executor = args.first().and_then(Value::as_object).filter(|id| *id != 0)
+                .ok_or("Executor.shutdown receiver is null")?;
+            env.set_object_field(executor, "__stride_executor_shutdown", Value::Int(1))?;
+            Ok(None)
+        });
+        registry.register(owner, "isShutdown", "()Z", |env, args| {
+            let executor = args.first().and_then(Value::as_object).filter(|id| *id != 0)
+                .ok_or("Executor.isShutdown receiver is null")?;
+            Ok(Some(Value::Int(i32::from(
+                env.get_object_field(executor, "__stride_executor_shutdown")?.as_int() != 0
+            ))))
+        });
+        registry.register(owner, "isTerminated", "()Z", move |env, args| {
+            let executor = args.first().and_then(Value::as_object).filter(|id| *id != 0)
+                .ok_or("Executor.isTerminated receiver is null")?;
+            let shutdown = env.get_object_field(executor, "__stride_executor_shutdown")?.as_int() != 0;
+            let pending = queue.lock().map_err(|_| "Executor queue lock poisoned")?
+                .iter().any(|item| item.handler_id == executor);
+            Ok(Some(Value::Int(i32::from(shutdown && !pending))))
+        });
+    }
+}
+
 pub fn register_looper_jni(registry: &mut JniNativeRegistry, main: MainLooperRef, runnables: RunnableQueue) {
+    register_executor_jni(registry, runnables.clone());
     for name in ["getMainLooper", "myLooper"] {
         let shared = main.clone();
         registry.register(
@@ -494,6 +593,29 @@ mod tests {
     use super::*;
     use crate::heap::ManagedHeap;
     use crate::jni::JniEnv;
+
+    #[test]
+    fn executor_service_queues_real_guest_runnable_for_runtime_pump() {
+        let queue: RunnableQueue = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = JniNativeRegistry::new();
+        register_looper_jni(&mut registry, Arc::new(Mutex::new(None)), queue.clone());
+        let mut heap = ManagedHeap::default();
+        let factory = registry.find(
+            "Ljava/util/concurrent/Executors;", "newFixedThreadPool",
+            "(I)Ljava/util/concurrent/ExecutorService;",
+        ).unwrap().clone();
+        let executor = factory(&mut JniEnv::new(&mut heap), &[Value::Int(2)])
+            .unwrap().unwrap().as_object().unwrap();
+        let runnable = heap.allocate_instance("Ltest/Runnable;").unwrap();
+        let execute = registry.find(
+            "Ljava/util/concurrent/ExecutorService;", "execute", "(Ljava/lang/Runnable;)V",
+        ).unwrap().clone();
+        execute(&mut JniEnv::new(&mut heap), &[Value::Object(executor), Value::Object(runnable)]).unwrap();
+        let pending = queue.lock().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].handler_id, executor);
+        assert_eq!(pending[0].runnable_id, runnable);
+    }
 
     #[test]
     fn main_looper_jni_returns_a_stable_object_reference() {
