@@ -15,7 +15,7 @@ use stride_native_loader::{
 };
 use crate::bionic::{BionicEnvironment, LoadedNativeModule, NativeLinker};
 use crate::arm64_guest::{
-    run_aarch64, run_aarch64_with_trap_handler, Arm64Cpu, Arm64Error, Arm64RunReport, GuestMemory, MemoryProtection, MAX_GUEST_MEMORY,
+    run_aarch64, run_aarch64_with_trap_handler, run_aarch64_with_return_trap, Arm64Cpu, Arm64Error, Arm64RunReport, GuestMemory, MemoryProtection, MAX_GUEST_MEMORY,
 };
 
 pub const DEFAULT_GUEST_LOAD_BIAS: u64 = 0x0000_0001_0000_0000;
@@ -953,7 +953,9 @@ impl NativeGuestProcess {
         cpu.halted = false;
         cpu.pc = target;
         cpu.sp = self.stack_top;
-        cpu.x[30] = 0;
+        let return_address = self.memory.base().checked_add(self.memory.len() as u64)
+            .ok_or(NativeExecutionError::EntryAddressOverflow)?;
+        cpu.x[30] = return_address;
         NativeGuestImage::prepare_aapcs64_arguments(cpu, arguments)?;
         let bionic = self.bionic.clone();
         let executable_ranges = self.executable_ranges.clone();
@@ -962,8 +964,8 @@ impl NativeGuestProcess {
         let threads = &mut self.guest_threads;
         let next_thread_id = &mut self.next_guest_thread_id;
         let jni_state = &mut self.jni_state;
-        run_aarch64_with_trap_handler(
-            cpu, &mut self.memory, target, instruction_budget,
+        run_aarch64_with_return_trap(
+            cpu, &mut self.memory, target, return_address, instruction_budget,
             |call_id, guest_cpu, guest_memory| {
                 if crate::jni_guest::is_jni_svc(call_id) {
                     jni_state.dispatch(call_id, guest_cpu, guest_memory).map_err(|reason| {

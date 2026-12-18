@@ -666,7 +666,36 @@ pub fn run_aarch64_with_trap_handler<F>(
 where
     F: FnMut(u16, &mut Arm64Cpu, &mut GuestMemory) -> Result<(), Arm64Error>,
 {
-    let result = run_aarch64_with_trap_handler_inner(cpu, memory, code_start, instruction_budget, trap_handler);
+    let result = run_aarch64_with_trap_handler_inner(cpu, memory, code_start, instruction_budget, None, trap_handler);
+    if let Err(error) = &result {
+        let pc = cpu.pc.wrapping_sub(4);
+        let word = memory.fetch_instruction(pc).map(|w| format!("{:#010x}", w)).unwrap_or_else(|_| "unreadable".into());
+        let region = memory.describe_region_of(pc).unwrap_or_else(|| "no mapped region contains pc".into());
+        let detail = memory.peek_fault().unwrap_or_else(|| "no memory fault recorded".into());
+        memory.record_fault(format!(
+            "{:?} [{}] at pc={:#x} insn={} region=[{}] | {} | x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x29={:#x} lr={:#x} sp={:#x}",
+            error, error.label(), pc, word, region, detail, cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[8], cpu.x[29], cpu.x[30], cpu.sp
+        ));
+    }
+    result
+}
+
+/// Execute a native function with an explicit top-level return address.
+/// The address is checked before instruction fetch and may be one-past-end.
+pub fn run_aarch64_with_return_trap<F>(
+    cpu: &mut Arm64Cpu,
+    memory: &mut GuestMemory,
+    code_start: u64,
+    return_address: u64,
+    instruction_budget: u64,
+    trap_handler: F,
+) -> Result<Arm64RunReport, Arm64Error>
+where
+    F: FnMut(u16, &mut Arm64Cpu, &mut GuestMemory) -> Result<(), Arm64Error>,
+{
+    let result = run_aarch64_with_trap_handler_inner(
+        cpu, memory, code_start, instruction_budget, Some(return_address), trap_handler,
+    );
     if let Err(error) = &result {
         let pc = cpu.pc.wrapping_sub(4);
         let word = memory.fetch_instruction(pc).map(|w| format!("{:#010x}", w)).unwrap_or_else(|_| "unreadable".into());
@@ -685,6 +714,7 @@ fn run_aarch64_with_trap_handler_inner<F>(
     memory: &mut GuestMemory,
     code_start: u64,
     instruction_budget: u64,
+    return_address: Option<u64>,
     mut trap_handler: F,
 ) -> Result<Arm64RunReport, Arm64Error>
 where
@@ -703,6 +733,14 @@ where
     let mut executed_this_run = 0u64;
 
     while executed_this_run < instruction_budget {
+        if return_address == Some(cpu.pc) {
+            cpu.halted = true;
+            return Ok(Arm64RunReport {
+                stop_reason: Arm64StopReason::Halted,
+                instructions_executed: executed_this_run,
+                final_pc: cpu.pc,
+            });
+        }
         if cpu.pc & 3 != 0 { return Err(Arm64Error::MisalignedProgramCounter); }
         let instruction = memory.fetch_instruction(cpu.pc)?;
         let current_pc = cpu.pc;
@@ -1479,6 +1517,20 @@ mod tests {
     fn words(base: u64, code: &[u32]) -> GuestMemory {
         let bytes = code.iter().flat_map(|word| word.to_le_bytes()).collect();
         GuestMemory::from_bytes(base, bytes).unwrap()
+    }
+
+    #[test]
+    fn top_level_return_trap_stops_before_fetching_one_past_end() {
+        let mut memory = words(0x1000, &[0xD65F_03C0]); // RET X30
+        let mut cpu = Arm64Cpu::default();
+        cpu.pc = 0x1000;
+        cpu.x[30] = 0x1004;
+        let report = run_aarch64_with_return_trap(
+            &mut cpu, &mut memory, 0x1000, 0x1004, 8, |_id, _, _| Ok(()),
+        ).unwrap();
+        assert_eq!(report.stop_reason, Arm64StopReason::Halted);
+        assert_eq!(report.instructions_executed, 1);
+        assert_eq!(report.final_pc, 0x1004);
     }
 
     #[test]
