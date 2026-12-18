@@ -6409,7 +6409,7 @@ mod tests {
         ).unwrap();
         assert_eq!(lifecycle, Some(None));
         let content = dispatch_appcompat_activity_shim(
-            &mut heap, &jni, "Landroidx/activity/ComponentActivity;",
+            &mut heap, &jni, &ClassHierarchy::new(), "Landroidx/activity/ComponentActivity;",
             "setContentView", "(Landroid/view/View;)V",
             &[Value::Object(activity), Value::Object(view)],
         ).unwrap();
@@ -6441,6 +6441,20 @@ mod tests {
             &hierarchy,
             "Landroidx/fragment/app/FragmentActivity;",
         ));
+
+        let mut heap = ManagedHeap::default();
+        let jni = JniNativeRegistry::new();
+        let activity = heap.allocate_instance("Ltest/ChessActivity;").unwrap();
+        let lifecycle = dispatch_appcompat_activity_shim(
+            &mut heap,
+            &jni,
+            &hierarchy,
+            "Landroidx/fragment/app/j;",
+            "onCreate",
+            "(Landroid/os/Bundle;)V",
+            &[Value::Object(activity), Value::Null],
+        ).unwrap();
+        assert_eq!(lifecycle, Some(None));
     }
 
     #[test]
