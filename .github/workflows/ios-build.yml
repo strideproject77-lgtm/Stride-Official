@@ -46,6 +46,12 @@ jobs:
     steps:
       - name: Checkout Stride source
         uses: actions/checkout@v4
+      - name: Normalize permanent Stride app icon for asset catalog
+        run: |
+          set -euo pipefail
+          ICON="Assets.xcassets/AppIcon.appiconset/2A0F30DD-B713-4CC0-B16C-3B6B69596D74.png"
+          test -s "$ICON"
+          sips -z 1024 1024 "$ICON" >/dev/null
       - name: Select stable Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
@@ -134,21 +140,26 @@ jobs:
           test -s runtime-rust/target/StrideDexFFI.xcframework/Info.plist
           plutil -lint runtime-rust/target/StrideDexFFI.xcframework/Info.plist
 
-      - name: Generate Stride Home Screen icon
+      - name: Validate and normalize permanent Stride app icon
         run: |
           set -euo pipefail
-          swift Scripts/generate-app-icon.swift
-          ICON="Assets.xcassets/AppIcon.appiconset/StrideAppIcon.png"
+          ICON="Assets.xcassets/AppIcon.appiconset/2A0F30DD-B713-4CC0-B16C-3B6B69596D74.png"
           CONTENTS="Assets.xcassets/AppIcon.appiconset/Contents.json"
           test -s "$ICON"
           test -s "$CONTENTS"
-          plutil -lint -s -r "$CONTENTS" >/dev/null 2>&1 || python3 -m json.tool "$CONTENTS" >/dev/null
+          python3 - "$CONTENTS" "$ICON" <<'PY'
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          names = [entry.get("filename") for entry in data.get("images", [])]
+          if pathlib.Path(sys.argv[2]).name not in names:
+              raise SystemExit("App icon asset catalog does not reference the uploaded PNG")
+          PY
+          sips -z 1024 1024 "$ICON" >/dev/null
           WIDTH=$(sips -g pixelWidth "$ICON" | awk '/pixelWidth/ {print $2}')
           HEIGHT=$(sips -g pixelHeight "$ICON" | awk '/pixelHeight/ {print $2}')
           test "$WIDTH" = "1024"
           test "$HEIGHT" = "1024"
-          file "$ICON"
-          echo "Verified app icon: ${WIDTH}x${HEIGHT}";
+          echo "Verified permanent Stride icon: ${WIDTH}x${HEIGHT}"
 
       - name: Generate Xcode project
         run: |

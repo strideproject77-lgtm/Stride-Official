@@ -182,7 +182,24 @@ workflows:
           xcodegen --version
           xcodebuild -version
 
-          swift Scripts/generate-app-icon.swift
+          ICON="$ROOT/Assets.xcassets/AppIcon.appiconset/2A0F30DD-B713-4CC0-B16C-3B6B69596D74.png"
+          CONTENTS="$ROOT/Assets.xcassets/AppIcon.appiconset/Contents.json"
+          test -s "$ICON"
+          test -s "$CONTENTS"
+          python3 - "$CONTENTS" "$ICON" <<'PY'
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          names = [entry.get("filename") for entry in data.get("images", [])]
+          if pathlib.Path(sys.argv[2]).name not in names:
+              raise SystemExit("App icon asset catalog does not reference the uploaded PNG")
+          PY
+          sips -z 1024 1024 "$ICON" >/dev/null
+          WIDTH=$(sips -g pixelWidth "$ICON" | awk '/pixelWidth/ {print $2}')
+          HEIGHT=$(sips -g pixelHeight "$ICON" | awk '/pixelHeight/ {print $2}')
+          test "$WIDTH" = "1024"
+          test "$HEIGHT" = "1024"
+          echo "Verified permanent Stride icon: ${WIDTH}x${HEIGHT}"
+
 
           cargo test --manifest-path runtime-rust/Cargo.toml 2>&1 | tee "$LOG_DIR/rust-tests.log"
           cargo build --manifest-path runtime-rust/Cargo.toml -p stride-dex-ffi --release --target aarch64-apple-ios 2>&1 | tee "$LOG_DIR/rust-ios-build.log"
