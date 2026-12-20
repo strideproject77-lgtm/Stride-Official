@@ -2317,3 +2317,31 @@ Evidence (reproducible):
   (3 new: idle-skip, text anchor, flush).
 - cargo check --target aarch64-apple-ios: 0 errors.
 - Nothing device-verified; all ladder rows remain `unverified` by rule.
+
+## Update 33 (runtime) — W3 GLSL ES/GLES2/EGL software pipeline, W4 PCM audio mixer, W6 ARM64/Dalvik JIT foundations
+
+Direct-target groundwork on `main` (unit-test-only; NO device session logs or APKs were supplied in this session, so Step 0 APK inventories and `COMPATIBILITY.md` states are intentionally unchanged).
+
+Added / changed in `stride-dex-runtime`:
+- **W3 — `glsl_es.rs` (new):** self-contained GLSL ES 1.00 preprocessor (`#ifdef/#ifndef/#if defined/#else/#endif`, object-like `#define`), lexer, parser, validator, and evaluator supporting `bool`/`int`/`float`/`vec2`/`vec3`/`vec4`/`mat3`/`mat4`/`sampler2D`, swizzles, `if/else`, bounded `for` loops, `discard`, `texture2D`, and common math builtins. Unsupported constructs fail explicitly with line numbers.
+- **W3 — `gles_raster.rs` (new):** software GLES 2.0 rasterizer with RGBA8 color, `f32` depth, `u8` stencil targets; viewport, scissor, face culling, depth test/mask, color mask, alpha blending (separate RGB/A factors & equations), perspective-correct varying interpolation, `POINTS`/`LINES`/`LINE_STRIP`/`LINE_LOOP`/`TRIANGLES`/`TRIANGLE_STRIP`/`TRIANGLE_FAN`, uncompressed texture decoding (`RGBA8`, `RGB8`, `ALPHA8`, `LUMINANCE8`, `LUMINANCE_ALPHA`, `RGB565`, `RGBA4444`, `RGBA5551`), filtering/wrapping, and deterministic FNV-1a framebuffer hashing.
+- **W3 — `gles_api.rs` (updated):** wired to `glsl_es` + `gles_raster` for real `glCompileShader`/`glLinkProgram`/reflection/uniform uploads/VBO+client `glDrawArrays`/`glDrawElements`/offscreen FBO rendering/`glReadPixels`. Added bounds guards on `glViewport` (`<= 4096`), `glReadPixels` (`<= 4096`, `MAX_STORED_BYTES`), and draw vertex/index counts (`<= 1_000_000`) to prevent unbounded allocations. Compressed formats (ETC1/ETC2/ASTC/PVRTC) and `glShaderBinary` continue to fail closed with `GL_INVALID_ENUM`.
+- **W3 — `egl_api.rs` (updated):** real EGL 1.4 state machine (`eglGetDisplay` -> `eglInitialize` -> `eglChooseConfig` -> `eglGetConfigAttrib` -> `eglCreateContext` -> `eglCreatePbufferSurface`/`eglCreateWindowSurface` -> `eglMakeCurrent` -> `eglQuerySurface` -> `eglSwapBuffers` -> `eglDestroy*` -> `eglTerminate`), capturing swapped RGBA8 frames in `EglState::last_swapped_rgba`. Fixed `EGL_ABI` signature for `eglChooseConfig` to 5 arguments. Invalid display/context/surface handles fail closed with spec error codes.
+- **W4 — `audio_mixer.rs` (new):** bounded 32-voice stereo PCM mixer with L/R gain, linear resampling playback rate, looping, pause/resume/stop, priority stealing, clipping protection, final-frame voice retirement, and uncompressed 8/16-bit PCM RIFF/WAVE decoding. Compressed codecs (OGG/MP3/AAC) and OpenSL ES object graphs are NOT implemented here.
+- **W6 — `arm64_jit.rs` (new):** structured launch-time `JitProbeReport` / `JitProbeStage` model, bounded W^X `CodeCache` (explicit RW -> RX seal, guard-byte accounting, FIFO eviction, SMC guest-range invalidation, session abandon), `TieringController` (hot-path promotion + permanent per-block quarantine on fault), `Arm64BlockState` flat ABI, and AArch64-guest basic-block compiler (`NOP`, `MOVZ/MOVK/MOVN`, `ADD/SUB` imm/reg, `AND/ORR/EOR`, `B/BL`, `RET`, explicit `DeoptUnsupported` exit at exact PC + instruction word). Differential tests execute emitted AArch64 blocks inside `arm64_guest` under strict W^X protections and verify bit-for-bit equality against interpreting the original guest block.
+- **W6 — `jit.rs` (updated):** expanded baseline Dalvik -> AArch64 compiler (`nop`, `move`, `move/from16`, `neg-int`, `not-int`, `add/sub/mul/and/or/xor/shl/shr/ushr-int` 23x/2addr/lit8, `goto`, `goto/16`, `if-eq..le`, `if-eqz..lez` with branch fixups, `return`/`return-void`) with `arm64_guest` oracle execution tests including a looping sum. Calls/objects/arrays/exceptions still return `UnsupportedOpcode` for clean interpreter fallback. `mode::BLOCK_JIT_IMPLEMENTED` intentionally remains `false` until guest memory-access/flag lowering, runtime integration, and device verification exist.
+
+Evidence (reproducible, Windows x86_64 GNU `rustc 1.100.1`):
+- `cargo test --offline --manifest-path runtime-rust/Cargo.toml --workspace`:
+  787 passed / 0 failed / 6 ignored
+  (`stride-axml`: 12, `stride-dex-ffi`: 6, `stride-dex-inspector`: 77,
+   `stride-dex-runtime`: 670 + 6 ignored, `stride-elf-inspector`: 6,
+   `stride-native-loader`: 16).
+
+Honest limits — NOT device-verified:
+- No real APKs (Hill Climb Racing, Beach Buggy Racing 2, Subway Surfers, Temple Run) were supplied; Step 0 APK inspection and W1/W2 device-fault fixes are still blocked on APKs and device logs.
+- No Swift/Xcode/iOS/Codemagic build was run (Windows host). Host Swift presentation of `EglState::last_swapped_rgba` and `AudioMixer::render_i16` via `dex-ffi` is not wired yet.
+- GLSL ES subset does not yet cover user-defined functions, structs, arrays, `mat2` uniforms, or GLES 3.0 features; compressed texture formats fail closed.
+- OpenSL ES / AAudio / OGG / MP3 / AAC decoding and sensors (accelerometer/gyro) are not implemented yet.
+- JIT is NOT device-verified and NOT enabled in `mode.rs` (`BLOCK_JIT_IMPLEMENTED = false`). On non-arm64 CI, emitted AArch64 blocks were verified via the `arm64_guest` interpreter oracle, not native hardware execution.
+- `COMPATIBILITY.md` was NOT edited because no new device session log exists.

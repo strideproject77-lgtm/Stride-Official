@@ -1,17 +1,18 @@
-//! Native EGL (libEGL.so) entry points for guest libraries.
+//! Native EGL 1.4 (`libEGL.so`) entry points backed by Stride's software
+//! GLES 2.0 framebuffer in `gles_api`.
 //!
-//! What is real: every entry point exists so the dynamic linker resolves it,
-//! eglGetDisplay hands out a stable non-NULL display handle, eglGetError
-//! answers EGL_SUCCESS/EGL_BAD_* exactly as the spec does, eglGetProcAddress
-//! returns NULL for anything the surface does not provide, and eglQueryString
-//! reports an honest empty extension set.
+//! Real lifecycle:
+//! `eglGetDisplay` -> `eglInitialize` -> `eglChooseConfig` -> `eglGetConfigAttrib`
+//! -> `eglCreateContext` -> `eglCreatePbufferSurface` / `eglCreateWindowSurface`
+//! -> `eglMakeCurrent` -> `eglQuerySurface` -> `eglSwapBuffers` -> `eglDestroy*`
+//! -> `eglTerminate`.
 //!
-//! What is not, and says so: there is no EGL implementation, no surface, no
-//! context and no swapchain behind these handles. eglInitialize reports
-//! EGL_NOT_INITIALIZED because nothing was initialized; eglCreateContext and
-//! eglCreate*Surface return EGL_NO_CONTEXT/EGL_NO_SURFACE (0); eglMakeCurrent
-//! fails with EGL_BAD_ACCESS; eglSwapBuffers fails with EGL_BAD_NATIVE_WINDOW.
-//! No pixel is ever claimed to have been presented.
+//! Calling `eglInitialize` with an invalid display handle (`0`) fails closed
+//! with `EGL_NOT_INITIALIZED`. Calling `eglSwapBuffers` without a current
+//! surface fails with `EGL_BAD_SURFACE`. No presentation claim is made for
+//! physical screen display until the host Swift app copies out the framebuffer.
+
+use std::collections::HashMap;
 
 use crate::arm64_guest::{Arm64AbiType as T, Arm64AbiValue, GuestMemory};
 use crate::libc_extra::{err, read_cstr, Ret};
@@ -38,18 +39,62 @@ const EGL_BAD_PARAMETER: u32 = 0x300C;
 const EGL_BAD_SURFACE: u32 = 0x300D;
 const EGL_CONFIG_MISMATCH: u32 = 0x300F;
 
-/// EGL display handle: the NDK's EGL_DEFAULT_DISPLAY (0) is the only display
-/// any guest asks for in practice; a stable non-NULL identity answers it.
+// EGL attribute names.
+const EGL_BUFFER_SIZE: u32 = 0x3020;
+const EGL_ALPHA_SIZE: u32 = 0x3021;
+const EGL_BLUE_SIZE: u32 = 0x3022;
+const EGL_GREEN_SIZE: u32 = 0x3023;
+const EGL_RED_SIZE: u32 = 0x3024;
+const EGL_DEPTH_SIZE: u32 = 0x3025;
+const EGL_STENCIL_SIZE: u32 = 0x3026;
+const EGL_CONFIG_ID: u32 = 0x3028;
+const EGL_SURFACE_TYPE: u32 = 0x3033;
+const EGL_NONE: u32 = 0x3038;
+const EGL_RENDERABLE_TYPE: u32 = 0x3040;
+const EGL_HEIGHT: u32 = 0x3056;
+const EGL_WIDTH: u32 = 0x3057;
+const EGL_OPENGL_ES2_BIT: u32 = 0x0004;
+const EGL_WINDOW_BIT: u32 = 0x0004;
+const EGL_PBUFFER_BIT: u32 = 0x0001;
+const EGL_DEFAULT_CONFIG_HANDLE: u64 = 0x1001;
+
 const STRIDE_EGL_DISPLAY: &str = "stride-egl-display";
 
-/// Per-environment EGL state: the latched thread error eglGetError reports.
+#[derive(Debug, Clone, Copy)]
+pub struct EglSurfaceInfo {
+    pub width: u32,
+    pub height: u32,
+    pub is_pbuffer: bool,
+}
+
+/// Per-environment EGL state.
 #[derive(Debug, Default)]
 pub struct EglState {
     pub error: u32,
+    pub display_handle: u64,
+    pub initialized: bool,
+    next_id: u64,
+    pub contexts: HashMap<u64, u32>, // handle -> client version (2)
+    pub surfaces: HashMap<u64, EglSurfaceInfo>,
+    pub current_context: u64,
+    pub current_draw_surface: u64,
+    pub current_read_surface: u64,
+    pub swap_interval: i32,
+    pub swap_count: u64,
+    /// Snapshot of the most recently swapped RGBA8 frame for host presentation.
+    pub last_swapped_rgba: Vec<u8>,
+    pub last_swapped_size: (u32, u32),
+}
+
+impl EglState {
+    fn alloc_handle(&mut self) -> u64 {
+        self.next_id += 1;
+        0x2000 + self.next_id
+    }
 }
 
 pub const EGL_ABI: &[(&str, &[T], T)] = &[
-    ("eglChooseConfig", &[P, P, P, I], U),
+    ("eglChooseConfig", &[P, P, P, I, P], U),
     ("eglCreateContext", &[P, P, P, P], P),
     ("eglCreatePbufferSurface", &[P, P, P], P),
     ("eglCreateWindowSurface", &[P, P, P, P], P),
@@ -75,11 +120,22 @@ pub fn handles(name: &str) -> bool {
     EGL_ABI.iter().any(|(candidate, _, _)| *candidate == name)
 }
 
-/// Raises the thread's EGL error, like a real implementation does on failure.
 fn raise(libc: &SharedLibcState, code: u32) {
     if let Ok(mut guard) = libc.lock() {
         guard.egl.error = code;
     }
+}
+
+fn parse_attrib_pair_list(memory: &GuestMemory, ptr: u64, max_pairs: usize) -> Vec<(u32, i32)> {
+    let mut pairs = Vec::new();
+    if ptr == 0 { return pairs; }
+    for i in 0..max_pairs {
+        let Ok(key) = memory.read_u32(ptr + (i * 8) as u64) else { break };
+        if key == EGL_NONE { break; }
+        let Ok(val) = memory.read_u32(ptr + (i * 8 + 4) as u64) else { break };
+        pairs.push((key, val as i32));
+    }
+    pairs
 }
 
 pub fn call(
@@ -90,39 +146,52 @@ pub fn call(
 ) -> Result<Ret, String> {
     let int = |k: usize| -> u64 { match args.get(k) { Some(Arm64AbiValue::Integer(v)) => *v, _ => 0 } };
     let uint = |k: usize| int(k) as u32;
+    let sint = |k: usize| int(k) as u32 as i32;
     let ok = |v: u64| Ok(Ret::Int(v));
-    let boolean = |value: bool| {
-        if value { ok(1) } else { ok(0) } // EGL_TRUE/EGL_FALSE
-    };
+    let boolean = |value: bool| if value { ok(1) } else { ok(0) };
 
     match name {
         "eglGetDisplay" => {
-            // EGL_DEFAULT_DISPLAY (0) maps to the stable identity; the native
-            // display tokens the NDK also accepts answer the same handle.
             let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
             let address = guest_static(&mut guard, memory, STRIDE_EGL_DISPLAY)?;
+            guard.egl.display_handle = address;
+            guard.egl.error = EGL_SUCCESS;
             ok(address)
         }
         "eglInitialize" => {
-            raise(libc, EGL_NOT_INITIALIZED);
-            boolean(false)
+            let dpy = int(0);
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            if dpy == 0 || (guard.egl.display_handle != 0 && dpy != guard.egl.display_handle) {
+                guard.egl.error = EGL_NOT_INITIALIZED;
+                return boolean(false);
+            }
+            guard.egl.display_handle = dpy;
+            guard.egl.initialized = true;
+            guard.egl.error = EGL_SUCCESS;
+            if int(1) != 0 { memory.write_u32(int(1), 1).map_err(err("eglInitialize"))?; }
+            if int(2) != 0 { memory.write_u32(int(2), 4).map_err(err("eglInitialize"))?; }
+            boolean(true)
         }
         "eglTerminate" => {
-            raise(libc, EGL_SUCCESS);
-            boolean(true) // nothing was ever initialized; terminate is a no-op
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            guard.egl.initialized = false;
+            guard.egl.contexts.clear();
+            guard.egl.surfaces.clear();
+            guard.egl.current_context = 0;
+            guard.egl.current_draw_surface = 0;
+            guard.egl.current_read_surface = 0;
+            guard.egl.error = EGL_SUCCESS;
+            boolean(true)
         }
         "eglGetError" => {
             let code = libc.lock().map(|mut guard| {
-                    let code = guard.egl.error;
-                    guard.egl.error = EGL_SUCCESS;
-                    code
-                })
-                .map_err(|_| "libc lock poisoned".to_owned())?;
+                let code = guard.egl.error;
+                guard.egl.error = EGL_SUCCESS;
+                code
+            }).map_err(|_| "libc lock poisoned".to_owned())?;
             ok(code as u64)
         }
         "eglGetProcAddress" => {
-            // Only entries this surface really provides could be proc addresses;
-            // none of the stateful ones can be, so the honest answer is NULL.
             let _ = read_cstr(memory, int(0))?;
             ok(0)
         }
@@ -133,7 +202,11 @@ pub fn call(
                     let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
                     ok(guest_static(&mut guard, memory, "Stride")?)
                 }
-                0x3054 | 0x3080 => { // EGL_VERSION, EGL_EXTENSIONS: empty is honest
+                0x3054 => { // EGL_VERSION
+                    let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+                    ok(guest_static(&mut guard, memory, "1.4 Stride")?)
+                }
+                0x3080 => { // EGL_EXTENSIONS
                     let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
                     ok(guest_static(&mut guard, memory, "")?)
                 }
@@ -141,68 +214,215 @@ pub fn call(
             }
         }
         "eglChooseConfig" => {
-            // No configs exist: zero matched, zero returned, per the spec both
-            // out integers are written when the pointers are non-NULL.
-            if int(2) != 0 { memory.write_u32(int(2), 0).map_err(err("eglChooseConfig"))?; }
-            if int(3) != 0 { memory.write_u32(int(3), 0).map_err(err("eglChooseConfig"))?; }
-            raise(libc, EGL_SUCCESS);
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            if !guard.egl.initialized {
+                guard.egl.error = EGL_NOT_INITIALIZED;
+                return boolean(false);
+            }
+            let configs_ptr = int(2);
+            let config_size = sint(3);
+            let num_config_ptr = int(4);
+            if configs_ptr != 0 && config_size > 0 {
+                memory.write_u64(configs_ptr, EGL_DEFAULT_CONFIG_HANDLE).map_err(err("eglChooseConfig"))?;
+            }
+            if num_config_ptr != 0 {
+                memory.write_u32(num_config_ptr, 1).map_err(err("eglChooseConfig"))?;
+            }
+            guard.egl.error = EGL_SUCCESS;
             boolean(true)
         }
         "eglGetConfigAttrib" => {
-            raise(libc, EGL_BAD_CONFIG);
-            boolean(false)
+            let cfg = int(1);
+            let attr = uint(2);
+            let out = int(3);
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            if !guard.egl.initialized {
+                guard.egl.error = EGL_NOT_INITIALIZED;
+                return boolean(false);
+            }
+            if cfg != EGL_DEFAULT_CONFIG_HANDLE {
+                guard.egl.error = EGL_BAD_CONFIG;
+                return boolean(false);
+            }
+            let value = match attr {
+                EGL_BUFFER_SIZE => 32,
+                EGL_RED_SIZE | EGL_GREEN_SIZE | EGL_BLUE_SIZE | EGL_ALPHA_SIZE => 8,
+                EGL_DEPTH_SIZE => 24,
+                EGL_STENCIL_SIZE => 8,
+                EGL_CONFIG_ID => 1,
+                EGL_SURFACE_TYPE => (EGL_WINDOW_BIT | EGL_PBUFFER_BIT) as i32,
+                EGL_RENDERABLE_TYPE => EGL_OPENGL_ES2_BIT as i32,
+                _ => {
+                    guard.egl.error = EGL_BAD_ATTRIBUTE;
+                    return boolean(false);
+                }
+            };
+            if out != 0 { memory.write_u32(out, value as u32).map_err(err("eglGetConfigAttrib"))?; }
+            guard.egl.error = EGL_SUCCESS;
+            boolean(true)
         }
         "eglCreateContext" => {
-            raise(libc, EGL_BAD_CONFIG); // no config was ever chosen
-            ok(0) // EGL_NO_CONTEXT
+            let cfg = int(1);
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            if !guard.egl.initialized {
+                guard.egl.error = EGL_NOT_INITIALIZED;
+                return ok(0);
+            }
+            if cfg != EGL_DEFAULT_CONFIG_HANDLE {
+                guard.egl.error = EGL_BAD_CONFIG;
+                return ok(0);
+            }
+            let handle = guard.egl.alloc_handle();
+            guard.egl.contexts.insert(handle, 2);
+            guard.egl.error = EGL_SUCCESS;
+            ok(handle)
         }
-        "eglCreatePbufferSurface" => {
-            raise(libc, EGL_BAD_ALLOC);
-            ok(0) // EGL_NO_SURFACE
-        }
-        "eglCreateWindowSurface" => {
-            raise(libc, EGL_BAD_NATIVE_WINDOW); // no native window exists
-            ok(0)
+        "eglCreatePbufferSurface" | "eglCreateWindowSurface" => {
+            let cfg = int(1);
+            let is_pbuffer = name == "eglCreatePbufferSurface";
+            let attrib_ptr = if is_pbuffer { int(2) } else { int(3) };
+            let attribs = parse_attrib_pair_list(memory, attrib_ptr, 32);
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            if !guard.egl.initialized {
+                guard.egl.error = EGL_NOT_INITIALIZED;
+                return ok(0);
+            }
+            if cfg != EGL_DEFAULT_CONFIG_HANDLE {
+                guard.egl.error = EGL_BAD_CONFIG;
+                return ok(0);
+            }
+            let mut width = guard.gles.default_framebuffer.width.max(1);
+            let mut height = guard.gles.default_framebuffer.height.max(1);
+            for (k, v) in attribs {
+                if k == EGL_WIDTH && v > 0 { width = v as u32; }
+                if k == EGL_HEIGHT && v > 0 { height = v as u32; }
+            }
+            let handle = guard.egl.alloc_handle();
+            guard.egl.surfaces.insert(handle, EglSurfaceInfo { width, height, is_pbuffer });
+            guard.egl.error = EGL_SUCCESS;
+            ok(handle)
         }
         "eglDestroyContext" => {
-            raise(libc, EGL_BAD_CONTEXT);
-            boolean(false)
+            let ctx = int(1);
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            if guard.egl.contexts.remove(&ctx).is_some() {
+                if guard.egl.current_context == ctx { guard.egl.current_context = 0; }
+                guard.egl.error = EGL_SUCCESS;
+                boolean(true)
+            } else {
+                guard.egl.error = EGL_BAD_CONTEXT;
+                boolean(false)
+            }
         }
         "eglDestroySurface" => {
-            raise(libc, EGL_BAD_SURFACE);
-            boolean(false)
+            let surf = int(1);
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            if guard.egl.surfaces.remove(&surf).is_some() {
+                if guard.egl.current_draw_surface == surf { guard.egl.current_draw_surface = 0; }
+                if guard.egl.current_read_surface == surf { guard.egl.current_read_surface = 0; }
+                guard.egl.error = EGL_SUCCESS;
+                boolean(true)
+            } else {
+                guard.egl.error = EGL_BAD_SURFACE;
+                boolean(false)
+            }
         }
         "eglGetCurrentContext" => {
-            let _ = (EGL_BAD_CURRENT_SURFACE, EGL_CONFIG_MISMATCH, EGL_BAD_MATCH, EGL_BAD_NATIVE_PIXMAP, EGL_BAD_ATTRIBUTE, EGL_BAD_DISPLAY, EGL_BAD_ACCESS, EGL_BAD_ALLOC);
-            ok(0) // EGL_NO_CONTEXT: nothing was ever made current
+            let _ = (EGL_BAD_CURRENT_SURFACE, EGL_CONFIG_MISMATCH, EGL_BAD_MATCH, EGL_BAD_NATIVE_PIXMAP, EGL_BAD_DISPLAY, EGL_BAD_ACCESS, EGL_BAD_ALLOC, EGL_BAD_NATIVE_WINDOW);
+            let ctx = libc.lock().map(|g| g.egl.current_context).unwrap_or(0);
+            ok(ctx)
         }
-        "eglGetCurrentSurface" => ok(0), // EGL_NO_SURFACE
+        "eglGetCurrentSurface" => {
+            let readdraw = sint(0);
+            let surf = libc.lock().map(|g| {
+                if readdraw == 0x305A { g.egl.current_read_surface } else { g.egl.current_draw_surface }
+            }).unwrap_or(0);
+            ok(surf)
+        }
         "eglMakeCurrent" => {
-            raise(libc, EGL_BAD_ACCESS);
-            boolean(false)
+            let (draw, read, ctx) = (int(1), int(2), int(3));
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            if !guard.egl.initialized {
+                guard.egl.error = EGL_NOT_INITIALIZED;
+                return boolean(false);
+            }
+            if ctx == 0 && draw == 0 && read == 0 {
+                guard.egl.current_context = 0;
+                guard.egl.current_draw_surface = 0;
+                guard.egl.current_read_surface = 0;
+                guard.egl.error = EGL_SUCCESS;
+                return boolean(true);
+            }
+            if !guard.egl.contexts.contains_key(&ctx) {
+                guard.egl.error = EGL_BAD_CONTEXT;
+                return boolean(false);
+            }
+            let Some(info) = guard.egl.surfaces.get(&draw).copied() else {
+                guard.egl.error = EGL_BAD_SURFACE;
+                return boolean(false);
+            };
+            guard.egl.current_context = ctx;
+            guard.egl.current_draw_surface = draw;
+            guard.egl.current_read_surface = if read != 0 { read } else { draw };
+            guard.gles.resize_default_surface(info.width, info.height);
+            guard.egl.error = EGL_SUCCESS;
+            boolean(true)
         }
         "eglQuerySurface" => {
-            raise(libc, EGL_BAD_SURFACE);
-            boolean(false)
+            let surf = int(1);
+            let attr = uint(2);
+            let out = int(3);
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            let Some(info) = guard.egl.surfaces.get(&surf).copied() else {
+                guard.egl.error = EGL_BAD_SURFACE;
+                return boolean(false);
+            };
+            let val = match attr {
+                EGL_WIDTH => info.width as i32,
+                EGL_HEIGHT => info.height as i32,
+                EGL_CONFIG_ID => 1,
+                _ => { guard.egl.error = EGL_BAD_ATTRIBUTE; return boolean(false); }
+            };
+            if out != 0 { memory.write_u32(out, val as u32).map_err(err("eglQuerySurface"))?; }
+            guard.egl.error = EGL_SUCCESS;
+            boolean(true)
         }
         "eglSurfaceAttrib" => {
-            raise(libc, EGL_BAD_SURFACE);
-            boolean(false)
+            let surf = int(1);
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            if !guard.egl.surfaces.contains_key(&surf) {
+                guard.egl.error = EGL_BAD_SURFACE;
+                boolean(false)
+            } else {
+                guard.egl.error = EGL_SUCCESS;
+                boolean(true)
+            }
         }
         "eglSwapBuffers" => {
-            raise(libc, EGL_BAD_NATIVE_WINDOW); // no presentation path exists
-            boolean(false)
+            let surf = int(1);
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            if !guard.egl.surfaces.contains_key(&surf) {
+                guard.egl.error = EGL_BAD_SURFACE;
+                return boolean(false);
+            }
+            let fb = guard.gles.default_framebuffer.clone();
+            guard.egl.last_swapped_rgba = fb.color;
+            guard.egl.last_swapped_size = (fb.width, fb.height);
+            guard.egl.swap_count += 1;
+            guard.egl.error = EGL_SUCCESS;
+            boolean(true)
         }
         "eglSwapInterval" => {
-            raise(libc, EGL_BAD_SURFACE);
-            boolean(false)
+            let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            guard.egl.swap_interval = sint(1);
+            guard.egl.error = EGL_SUCCESS;
+            boolean(true)
         }
         _ => Err(format!("egl_api symbol {name} has no implementation")),
     }
 }
 
-
-/// GuestMemory with a configured heap, as the production linker sets up.
+#[cfg(test)]
 fn memory_with_heap() -> GuestMemory {
     let mut memory = GuestMemory::new(0x1000, 8 << 20).unwrap();
     memory.configure_heap(1 << 20).unwrap();
@@ -229,18 +449,54 @@ mod tests {
     fn display_handle_is_stable_and_error_semantics_latch() {
         let libc = SharedLibcState::default();
         let mut memory = memory_with_heap();
-        use crate::arm64_guest::Arm64AbiValue;
         let args = || vec![Arm64AbiValue::Integer(0)];
         let first = call("eglGetDisplay", &args(), &mut memory, &libc).unwrap();
         let second = call("eglGetDisplay", &args(), &mut memory, &libc).unwrap();
         assert!(matches!((&first, &second), (Ret::Int(a), Ret::Int(b)) if a == b));
         assert!(!matches!(first, Ret::Int(0)));
-        // eglInitialize fails and latches EGL_NOT_INITIALIZED into eglGetError.
+        // Invalid NULL display handle fails closed with EGL_NOT_INITIALIZED.
         call("eglInitialize", &[Arm64AbiValue::Integer(0), Arm64AbiValue::Integer(0), Arm64AbiValue::Integer(0)], &mut memory, &libc).unwrap();
         let error = call("eglGetError", &[], &mut memory, &libc).unwrap();
-        assert_eq!(matches!(error, Ret::Int(code) if code == EGL_NOT_INITIALIZED as u64), true);
-        // The next read reports EGL_SUCCESS again, like a real implementation.
+        assert!(matches!(error, Ret::Int(code) if code == EGL_NOT_INITIALIZED as u64));
         let next = call("eglGetError", &[], &mut memory, &libc).unwrap();
-        assert_eq!(matches!(next, Ret::Int(code) if code == EGL_SUCCESS as u64), true);
+        assert!(matches!(next, Ret::Int(code) if code == EGL_SUCCESS as u64));
+    }
+
+    #[test]
+    fn full_egl_lifecycle_creates_context_surface_and_swaps() {
+        let libc = SharedLibcState::default();
+        let mut memory = memory_with_heap();
+        let Ret::Int(dpy) = call("eglGetDisplay", &[Arm64AbiValue::Integer(0)], &mut memory, &libc).unwrap() else { panic!() };
+        let major = memory.heap_allocate(4).unwrap();
+        let minor = memory.heap_allocate(4).unwrap();
+        assert!(matches!(call("eglInitialize", &[Arm64AbiValue::Integer(dpy), Arm64AbiValue::Integer(major), Arm64AbiValue::Integer(minor)], &mut memory, &libc).unwrap(), Ret::Int(1)));
+        assert_eq!(memory.read_u32(major).unwrap(), 1);
+        assert_eq!(memory.read_u32(minor).unwrap(), 4);
+
+        let cfg_buf = memory.heap_allocate(8).unwrap();
+        let num_cfg = memory.heap_allocate(4).unwrap();
+        assert!(matches!(call("eglChooseConfig", &[
+            Arm64AbiValue::Integer(dpy), Arm64AbiValue::Integer(0),
+            Arm64AbiValue::Integer(cfg_buf), Arm64AbiValue::Integer(1),
+            Arm64AbiValue::Integer(num_cfg),
+        ], &mut memory, &libc).unwrap(), Ret::Int(1)));
+        let cfg = memory.read_u64(cfg_buf).unwrap();
+
+        let Ret::Int(ctx) = call("eglCreateContext", &[Arm64AbiValue::Integer(dpy), Arm64AbiValue::Integer(cfg), Arm64AbiValue::Integer(0), Arm64AbiValue::Integer(0)], &mut memory, &libc).unwrap() else { panic!() };
+        assert_ne!(ctx, 0);
+
+        let pbuf_attribs = memory.heap_allocate(32).unwrap();
+        for (i, w) in [EGL_WIDTH, 32, EGL_HEIGHT, 24, EGL_NONE, 0].iter().enumerate() {
+            memory.write_u32(pbuf_attribs + i as u64 * 4, *w).unwrap();
+        }
+        let Ret::Int(surf) = call("eglCreatePbufferSurface", &[Arm64AbiValue::Integer(dpy), Arm64AbiValue::Integer(cfg), Arm64AbiValue::Integer(pbuf_attribs)], &mut memory, &libc).unwrap() else { panic!() };
+        assert_ne!(surf, 0);
+
+        assert!(matches!(call("eglMakeCurrent", &[Arm64AbiValue::Integer(dpy), Arm64AbiValue::Integer(surf), Arm64AbiValue::Integer(surf), Arm64AbiValue::Integer(ctx)], &mut memory, &libc).unwrap(), Ret::Int(1)));
+        assert!(matches!(call("eglSwapBuffers", &[Arm64AbiValue::Integer(dpy), Arm64AbiValue::Integer(surf)], &mut memory, &libc).unwrap(), Ret::Int(1)));
+        let g = libc.lock().unwrap();
+        assert_eq!(g.egl.swap_count, 1);
+        assert_eq!(g.egl.last_swapped_size, (32, 24));
+        assert_eq!(g.egl.last_swapped_rgba.len(), 32 * 24 * 4);
     }
 }
