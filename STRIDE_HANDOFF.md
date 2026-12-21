@@ -2345,3 +2345,40 @@ Honest limits — NOT device-verified:
 - OpenSL ES / AAudio / OGG / MP3 / AAC decoding and sensors (accelerometer/gyro) are not implemented yet.
 - JIT is NOT device-verified and NOT enabled in `mode.rs` (`BLOCK_JIT_IMPLEMENTED = false`). On non-arm64 CI, emitted AArch64 blocks were verified via the `arm64_guest` interpreter oracle, not native hardware execution.
 - `COMPATIBILITY.md` was NOT edited because no new device session log exists.
+
+## Update 34 (runtime) — W6 ARM64 block JIT: flags, bitfield/mul/div/select, ADR/ADRP, conditional and indirect branches; interpreter SP/XZR fixes
+
+Unit-test-only; NOT device-verified; JIT is still NOT wired into the runtime and `BLOCK_JIT_IMPLEMENTED` stays `false`.
+
+Changed in `stride-dex-runtime`:
+- `arm64_jit.rs`: the block compiler now also covers ADD/SUB immediate and shifted-register (flag-setting and not, LSL/LSR/ASR any amount), logical shifted-register (all shift types, N bit, ANDS/BICS), logical immediate, SBFM/BFM/UBFM, MADD/MSUB/SMADDL/UMADDL/SMULH/UMULH, UDIV/SDIV/LSLV/LSRV/ASRV/RORV, RBIT/REV/CLZ-class, CSEL/CSINC/CSINV/CSNEG (flags loaded into host NZCV), ADR/ADRP (folded to compile-time constants), B.cond / CBZ / CBNZ / TBZ / TBNZ (taken + fall-through exit stubs, budget accounted on both) and BR/BLR (dynamic-target exit). Data-processing words are re-encoded onto host scratch registers (`remap_regs`), so semantics come from the hardware/oracle instruction itself. Loads/stores, FP/NEON, SVC and everything else still exit with `DeoptUnsupported` at the exact PC.
+- `arm64_guest.rs`: added TBZ/TBNZ, `MRS Xt, NZCV` and `MSR NZCV, Xt`. Fixed two interpreter bugs found by the new differential tests: (1) ADDS/SUBS (immediate) with Rn=31 reads SP (only Rd=31 is XZR); (2) ADD/SUB (shifted register) treats register 31 as XZR for Rd and Rn in every form (it previously used SP for non-flag forms).
+- Tests: five new randomized differential tests (seeded xorshift; every case compares X0..X29, SP and NZCV of the JIT block run in the `arm64_guest` oracle against the guest interpreter; branch tests compare taken/not-taken path for all condition codes, CBZ/CBNZ 32/64-bit and all 64 TBZ/TBNZ bit positions). Cases whose guest word the interpreter itself does not implement are skipped, with minimum-checked-case assertions.
+
+Evidence: `cargo test --offline --workspace` (dex-ffi excluded in the Linux sandbox because the `zip` crate is not available offline): axml 12, dex-inspector 77, dex-runtime 675 passed / 6 ignored, elf-inspector 6, native-loader 16; 0 failed.
+
+Honest limits:
+- Differential tests run both sides in the Rust interpreter; no native arm64 execution of emitted code has happened. No device log exists for the JIT.
+- Still missing before any speed benefit: inline guest memory access (needs a host-visible `GuestMemory` base + permission table or runtime-assisted loads/stores), FP/NEON lowering, runtime integration (hot-block dispatch from the interpreter loop), the real iOS `JitAvailabilityProbe` (`probe_host_jit_capability` still reports unavailable), and the Dalvik→host path integration.
+- `COMPATIBILITY.md` unchanged (no new device logs).
+
+## Update 35 (runtime + ffi) — render path: native EGL frames reach the host; `ANativeWindow_*` stops returning NULL/-1
+
+Unit-test-only; NOT device-verified. Goal: the "render" milestone for native games (Hill Climb / Dr. Driving / BB2 / Subway Surfers / Temple Run). Found by reading the code, not by a device log:
+- `ANativeWindow_fromSurface` returned NULL and `ANativeWindow_getWidth/Height/Format` returned -1, so SDL/Cocos2d-x/Unity-style init that asks the Java `Surface` for a native window would give up before creating an EGL window surface.
+- `eglCreateWindowSurface` without attributes produced a 1x1 surface (default framebuffer size), and `eglSwapBuffers` only stored the frame in `EglState`; nothing handed it to Swift.
+- Swift only copies the framebuffer when `stride_runtime_guest_frame_count` increases, and native swaps never increased it.
+
+Changes:
+- `present.rs` (new): host window size registry, GL-frame publication (`publish_gl_frame`: GL bottom-left RGBA8 -> top-left ARGB8888, bounds-checked), `frame_generation`, `host_frame_dimensions`, `copy_host_frame` (falls back to the Java/Canvas `Surface` when no GL frame exists), `clear_gl_frame`. Process-global (one runtime per iOS process).
+- `launcher.rs`: registers the 1080x1920 host window and clears any stale GL frame when a runtime is created.
+- `egl_api.rs`: window surfaces take the host window size when no attributes are given; `eglSwapBuffers` on a window surface publishes the frame (pbuffer swaps stay off-screen).
+- `libc_more.rs`: `ANativeWindow_fromSurface` returns a stable non-NULL handle once the host window is registered (NULL otherwise); `getWidth/getHeight` report the host window; `getFormat` = RGBA_8888 (1); `setBuffersGeometry` = 0; added `ANativeWindow_acquire`.
+- `dex-ffi/src/lib.rs`: `stride_runtime_copy_framebuffer` returns the latest native GL frame (else the Canvas surface); `stride_runtime_guest_frame_count` also counts native GL frames. No Swift change needed (Swift already queries width/height each copy).
+- Tests: 3 `present` unit tests, an EGL end-to-end test (window surface size from host, swap publishes a vertically flipped ARGB frame, pbuffer swap does not), and an `ANativeWindow_*` test. `cargo test --offline --workspace` (dex-ffi `zip` dev-dependency/example removed only in a scratch copy because the crate is unavailable offline): axml 12, dex-ffi 6, dex-inspector 77, dex-runtime 680 / 6 ignored, elf-inspector 6, native-loader 16; 0 failed.
+
+Honest limits (what is still needed for pixels to appear on the phone):
+- The renderer is the CPU software GLES2 pipeline; real games will be slow and only a GLSL subset is supported (no user functions/structs/arrays); compressed textures (ETC1 etc.) fail closed; GLES3 missing.
+- `ANativeWindow_lock/unlockAndPost` (software window drawing) and Java `SurfaceView` -> `Surface` handle plumbing are not implemented; apps that need them will still fail with an explicit missing-symbol log.
+- Whether Hill Climb/BB2/Subway reach `eglSwapBuffers` at all depends on the unresolved constructor `MemoryOutOfBounds`/loader issues; no device log was available.
+- Swift/iOS/Codemagic builds not run.

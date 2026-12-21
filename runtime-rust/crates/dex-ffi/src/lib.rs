@@ -664,7 +664,10 @@ pub unsafe extern "C" fn stride_runtime_guest_fps(runtime: *const AndroidRuntime
 pub unsafe extern "C" fn stride_runtime_guest_frame_count(runtime: *const AndroidRuntime) -> u64 {
     if runtime.is_null() { return 0; }
     let rt = unsafe { &*runtime };
-    rt.guest_frame_count.saturating_add(rt.managed_frame_count)
+    // Native EGL swaps (eglSwapBuffers) also count, so the host copies each newly presented GL frame.
+    rt.guest_frame_count
+        .saturating_add(rt.managed_frame_count)
+        .saturating_add(stride_dex_runtime::present::frame_generation())
 }
 
 /// Sets the OpenGL ES viewport.
@@ -707,10 +710,13 @@ pub unsafe extern "C" fn stride_runtime_gl_clear(
 pub unsafe extern "C" fn stride_runtime_copy_framebuffer(runtime:*const AndroidRuntime,out_width:*mut u32,out_height:*mut u32,out_pixels:*mut u32,capacity_pixels:usize)->i32{
  if runtime.is_null()||out_width.is_null()||out_height.is_null(){return 1;}
  let surface=&unsafe{&*runtime}.surface;
- let Some(required)=(surface.width as usize).checked_mul(surface.height as usize)else{return 2;};
- unsafe{out_width.write(surface.width);out_height.write(surface.height);}
+ // Native GL frames (eglSwapBuffers) take precedence over the Java/Canvas surface once one exists.
+ let (width,height)=stride_dex_runtime::present::host_frame_dimensions(surface.width,surface.height);
+ let Some(required)=(width as usize).checked_mul(height as usize)else{return 2;};
+ unsafe{out_width.write(width);out_height.write(height);}
  if out_pixels.is_null()||capacity_pixels<required{return 3;}
- unsafe{std::ptr::copy_nonoverlapping(surface.pixels.as_ptr(),out_pixels,required);}0
+ let out=unsafe{std::slice::from_raw_parts_mut(out_pixels,capacity_pixels)};
+ match stride_dex_runtime::present::copy_host_frame(surface.width,surface.height,&surface.pixels,out){Ok(_)=>0,Err(_)=>3}
 }
 
 /// Copies the current diagnostic report into a caller-owned UTF-8 buffer.

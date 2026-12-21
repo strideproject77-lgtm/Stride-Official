@@ -8,7 +8,7 @@
 //! - Signals are recorded by `signal()` but never delivered; `kill` only accepts signal 0.
 //! - `usleep`/`sleep` sleep for real but at most 5 ms per call, so one interpreter thread cannot stall
 //!   the app; the guest still observes the call returning 0.
-//! - No window, sensor or audio device exists: `ANativeWindow_fromSurface` returns NULL,
+//! - No window, sensor or audio device exists: `ANativeWindow_fromSurface` returns NULL until the host registers a window (see present.rs),
 //!   `ASensorManager_getInstance` returns NULL, `slCreateEngine` returns SL_RESULT_FEATURE_UNSUPPORTED.
 //! - File modes, times and the working directory are not tracked: `chmod`/`utimensat` only validate
 //!   that the path exists, `chdir` fails with ENOSYS.
@@ -74,7 +74,7 @@ pub const MORE_ABI: &[(&str, &[T], T)] = &[
     ("feholdexcept", &[P], I), ("fesetenv", &[P], I),
     // NDK
     ("ALooper_prepare", &[I], P), ("ALooper_pollOnce", &[I, P, P, P], I), ("ALooper_wake", &[P], U),
-    ("ANativeWindow_fromSurface", &[P, P], P), ("ANativeWindow_release", &[P], U),
+    ("ANativeWindow_fromSurface", &[P, P], P), ("ANativeWindow_release", &[P], U), ("ANativeWindow_acquire", &[P], U),
     ("ANativeWindow_getWidth", &[P], I), ("ANativeWindow_getHeight", &[P], I), ("ANativeWindow_getFormat", &[P], I),
     ("ANativeWindow_setBuffersGeometry", &[P, I, I, I], I),
     ("ASensorManager_getInstance", &[], P), ("ASensorManager_getSensorList", &[P, P], I),
@@ -448,10 +448,18 @@ pub fn call(
         }
         "ALooper_pollOnce" => ok(-3i64 as u64), // ALOOPER_POLL_TIMEOUT: no fds are ever ready
         "ALooper_wake" => ok(0),
-        "ANativeWindow_fromSurface" => ok(0),
-        "ANativeWindow_release" => ok(0),
-        "ANativeWindow_getWidth" | "ANativeWindow_getHeight" | "ANativeWindow_getFormat" => ok(NEG1),
-        "ANativeWindow_setBuffersGeometry" => ok(NEG1),
+        "ANativeWindow_fromSurface" => {
+            // One host window exists; hand out a stable non-NULL handle only when the host registered it.
+            if crate::present::host_window_size().is_none() { return ok(0); }
+            let mut state = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+            ok(guest_static(&mut state, memory, "stride-anativewindow")?)
+        }
+        "ANativeWindow_release" | "ANativeWindow_acquire" => ok(0),
+        "ANativeWindow_getWidth" => ok(crate::present::host_window_size().map(|(w, _)| w as u64).unwrap_or(NEG1)),
+        "ANativeWindow_getHeight" => ok(crate::present::host_window_size().map(|(_, h)| h as u64).unwrap_or(NEG1)),
+        "ANativeWindow_getFormat" => ok(1), // WINDOW_FORMAT_RGBA_8888
+        // The window keeps the host size; accepting the request is what Android does for 0/0 (use window size).
+        "ANativeWindow_setBuffersGeometry" => ok(0),
         "ASensorManager_getInstance" => ok(0),
         "ASensorManager_getSensorList" => {
             if int(1) != 0 { memory.write_u64(int(1), 0).map_err(err("ASensorManager_getSensorList"))?; }
@@ -765,5 +773,27 @@ mod tests {
         assert_eq!(io(&mut memory, "feof", &[stream]), 1);
         assert_eq!(io(&mut memory, "fclose", &[stream]), 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_window_reports_the_host_window_and_is_null_without_one() {
+        let _guard = crate::present::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let libc = SharedLibcState::default();
+        let mut memory = GuestMemory::new(0x1000, 8 << 20).unwrap();
+        memory.configure_heap(1 << 20).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        crate::present::set_host_window_size(0, 0);
+        assert!(matches!(call("ANativeWindow_fromSurface", &mut cpu, &[], &mut memory, &libc).unwrap(), Ret::Int(0)));
+        assert!(matches!(call("ANativeWindow_getWidth", &mut cpu, &[], &mut memory, &libc).unwrap(), Ret::Int(v) if v == u64::MAX));
+        crate::present::set_host_window_size(1080, 1920);
+        let Ret::Int(win) = call("ANativeWindow_fromSurface", &mut cpu, &[], &mut memory, &libc).unwrap() else { panic!() };
+        assert_ne!(win, 0);
+        let Ret::Int(win2) = call("ANativeWindow_fromSurface", &mut cpu, &[], &mut memory, &libc).unwrap() else { panic!() };
+        assert_eq!(win, win2, "the window handle must be stable");
+        assert!(matches!(call("ANativeWindow_getWidth", &mut cpu, &[], &mut memory, &libc).unwrap(), Ret::Int(1080)));
+        assert!(matches!(call("ANativeWindow_getHeight", &mut cpu, &[], &mut memory, &libc).unwrap(), Ret::Int(1920)));
+        assert!(matches!(call("ANativeWindow_getFormat", &mut cpu, &[], &mut memory, &libc).unwrap(), Ret::Int(1)));
+        assert!(matches!(call("ANativeWindow_setBuffersGeometry", &mut cpu, &[], &mut memory, &libc).unwrap(), Ret::Int(0)));
+        crate::present::set_host_window_size(0, 0);
     }
 }

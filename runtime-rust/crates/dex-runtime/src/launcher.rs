@@ -1098,7 +1098,7 @@ impl AndroidRuntime {
             shared_assets,
             jni,
             environment: AndroidEnvironment::new(package_name),
-            surface: Surface::new(1080, 1920),
+            surface: { crate::present::set_host_window_size(1080, 1920); crate::present::clear_gl_frame(); Surface::new(1080, 1920) },
             input_queue: Arc::new(InputQueue::new()),
             last_touch_processing_ms: None,
             guest_frame_count: 0,

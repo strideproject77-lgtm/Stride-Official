@@ -293,6 +293,10 @@ pub fn call(
             }
             let mut width = guard.gles.default_framebuffer.width.max(1);
             let mut height = guard.gles.default_framebuffer.height.max(1);
+            if !is_pbuffer {
+                // A window surface takes the size of the host window (ANativeWindow), not 1x1.
+                if let Some((w, h)) = crate::present::host_window_size() { width = w; height = h; }
+            }
             for (k, v) in attribs {
                 if k == EGL_WIDTH && v > 0 { width = v as u32; }
                 if k == EGL_HEIGHT && v > 0 { height = v as u32; }
@@ -406,6 +410,9 @@ pub fn call(
                 return boolean(false);
             }
             let fb = guard.gles.default_framebuffer.clone();
+            if !guard.egl.surfaces.get(&surf).map(|s| s.is_pbuffer).unwrap_or(true) {
+                crate::present::publish_gl_frame(fb.width, fb.height, &fb.color);
+            }
             guard.egl.last_swapped_rgba = fb.color;
             guard.egl.last_swapped_size = (fb.width, fb.height);
             guard.egl.swap_count += 1;
@@ -498,5 +505,47 @@ mod tests {
         assert_eq!(g.egl.swap_count, 1);
         assert_eq!(g.egl.last_swapped_size, (32, 24));
         assert_eq!(g.egl.last_swapped_rgba.len(), 32 * 24 * 4);
+    }
+
+    #[test]
+    fn window_surface_takes_host_window_size_and_swap_publishes_a_flipped_argb_frame() {
+        let _guard = crate::present::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        crate::present::clear_gl_frame();
+        crate::present::set_host_window_size(8, 6);
+        let libc = SharedLibcState::default();
+        let mut memory = memory_with_heap();
+        let a = |v: u64| Arm64AbiValue::Integer(v);
+        let Ret::Int(dpy) = call("eglGetDisplay", &[a(0)], &mut memory, &libc).unwrap() else { panic!() };
+        call("eglInitialize", &[a(dpy), a(0), a(0)], &mut memory, &libc).unwrap();
+        let Ret::Int(ctx) = call("eglCreateContext", &[a(dpy), a(0x1001), a(0), a(0)], &mut memory, &libc).unwrap() else { panic!() };
+        // Window surface with no attribute list: size must come from the host window, not 1x1.
+        let Ret::Int(surf) = call("eglCreateWindowSurface", &[a(dpy), a(0x1001), a(0x1234), a(0)], &mut memory, &libc).unwrap() else { panic!() };
+        assert_ne!(surf, 0);
+        assert!(matches!(call("eglMakeCurrent", &[a(dpy), a(surf), a(surf), a(ctx)], &mut memory, &libc).unwrap(), Ret::Int(1)));
+        {
+            let mut g = libc.lock().unwrap();
+            assert_eq!((g.gles.default_framebuffer.width, g.gles.default_framebuffer.height), (8, 6));
+            // Bottom-left GL pixel (row 0, col 0) = opaque red, everything else opaque blue.
+            let fb = &mut g.gles.default_framebuffer;
+            for px in fb.color.chunks_exact_mut(4) { px.copy_from_slice(&[0, 0, 255, 255]); }
+            fb.color[0..4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+        let before = crate::present::frame_generation();
+        assert!(matches!(call("eglSwapBuffers", &[a(dpy), a(surf)], &mut memory, &libc).unwrap(), Ret::Int(1)));
+        assert_eq!(crate::present::frame_generation(), before + 1);
+        assert_eq!(crate::present::host_frame_dimensions(1, 1), (8, 6));
+        let mut out = vec![0u32; 48];
+        assert_eq!(crate::present::copy_host_frame(1, 1, &[], &mut out), Ok((8, 6)));
+        assert_eq!(out[5 * 8], 0xFFFF_0000, "GL bottom-left must appear at the host's bottom-left row");
+        assert_eq!(out[0], 0xFF00_00FF);
+        // Pbuffer swaps are off-screen and must not replace the presented frame.
+        let pb = memory.heap_allocate(32).unwrap();
+        for (i, w) in [EGL_WIDTH, 4, EGL_HEIGHT, 4, EGL_NONE, 0].iter().enumerate() { memory.write_u32(pb + i as u64 * 4, *w).unwrap(); }
+        let Ret::Int(pbuf) = call("eglCreatePbufferSurface", &[a(dpy), a(0x1001), a(pb)], &mut memory, &libc).unwrap() else { panic!() };
+        let gen = crate::present::frame_generation();
+        call("eglSwapBuffers", &[a(dpy), a(pbuf)], &mut memory, &libc).unwrap();
+        assert_eq!(crate::present::frame_generation(), gen);
+        crate::present::clear_gl_frame();
+        crate::present::set_host_window_size(0, 0);
     }
 }

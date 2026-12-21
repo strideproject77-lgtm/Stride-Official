@@ -80,6 +80,7 @@ pub mod gles_api;
 pub mod glsl_es;
 pub mod gles_raster;
 pub mod egl_api;
+pub mod present;
 pub mod ndk_media;
 pub mod libc_fs;
 pub mod view;
