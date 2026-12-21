@@ -76,6 +76,7 @@ pub mod libc_sys;
 pub mod libc_data;
 pub mod libc_stdio;
 pub mod libc_posix;
+pub mod etc1;
 pub mod gles_api;
 pub mod glsl_es;
 pub mod gles_raster;

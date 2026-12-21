@@ -2382,3 +2382,9 @@ Honest limits (what is still needed for pixels to appear on the phone):
 - `ANativeWindow_lock/unlockAndPost` (software window drawing) and Java `SurfaceView` -> `Surface` handle plumbing are not implemented; apps that need them will still fail with an explicit missing-symbol log.
 - Whether Hill Climb/BB2/Subway reach `eglSwapBuffers` at all depends on the unresolved constructor `MemoryOutOfBounds`/loader issues; no device log was available.
 - Swift/iOS/Codemagic builds not run.
+
+## Update 36 — ETC1 compressed textures
+- New `dex-runtime/src/etc1.rs`: ETC1 decoder (individual/differential modes, flip, 8 modifier tables, partial-block cropping), written from the Khronos OES_compressed_ETC1_RGB8_texture spec.
+- `glCompressedTexImage2D` now decodes `GL_ETC1_RGB8_OES` (0x8D64) into the bound texture (level 0); validates imageSize/border/size; every other compressed format still raises GL_INVALID_ENUM. `glGetString(GL_EXTENSIONS)` advertises `GL_OES_compressed_ETC1_RGB8_texture`.
+- Tests: 4 decoder tests (hand-derived expectations) + 1 GLES integration test. Workspace tests all pass. Unit-tested only; no device log, Swift/iOS/CI builds not run.
+- Still open: ETC2/ASTC/PVRTC/DXT, ANativeWindow_lock/unlockAndPost, OpenSL ES, audio decode, JIT integration.

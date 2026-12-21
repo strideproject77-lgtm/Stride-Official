@@ -531,7 +531,7 @@ pub fn call(name: &str, args: &[Arm64AbiValue], memory: &mut GuestMemory, libc: 
             0x1F01 => "Stride GLES2 Software Rasterizer (GLSL ES 1.00 subset)",
             0x1F02 => "OpenGL ES 2.0 Stride",
             0x8B8C => "OpenGL ES GLSL ES 1.00",
-            0x1F03 => "",
+            0x1F03 => "GL_OES_compressed_ETC1_RGB8_texture",
             _ => { state.gles.raise(GL_INVALID_ENUM); return ok(0); }
         };
         return ok(guest_static(state, memory, text)?);
@@ -1103,8 +1103,39 @@ pub fn call(name: &str, args: &[Arm64AbiValue], memory: &mut GuestMemory, libc: 
             write_text(memory, int(6), sint(2), int(3), &entry_name)?;
             ok(0)
         }
-        "glShaderBinary" | "glCompressedTexImage2D" => {
+        "glShaderBinary" => {
             gl.raise(GL_INVALID_ENUM);
+            ok(0)
+        }
+        "glCompressedTexImage2D" => {
+            // Only GL_ETC1_RGB8_OES is decoded; every other compressed format fails closed.
+            let (level, internal, width, height, border, size, data) = (sint(1), uint(2), sint(3), sint(4), sint(5), sint(6), int(7));
+            if uint(0) != GL_TEXTURE_2D || internal != 0x8D64 { gl.raise(GL_INVALID_ENUM); return ok(0); }
+            let tid = gl.bound_texture();
+            if tid == 0 { gl.raise(GL_INVALID_OPERATION); return ok(0); }
+            if border != 0 || level < 0 || width < 0 || height < 0 || width > 4096 || height > 4096 || size < 0 {
+                gl.raise(GL_INVALID_VALUE);
+                return ok(0);
+            }
+            let expected = (width as usize).div_ceil(4) * (height as usize).div_ceil(4) * 8;
+            if size as usize != expected { gl.raise(GL_INVALID_VALUE); return ok(0); }
+            if level == 0 {
+                let rgba = if data != 0 && expected > 0 {
+                    let raw = memory.read_bytes(data, expected).map_err(err("glCompressedTexImage2D"))?;
+                    match crate::etc1::decode_image(width as usize, height as usize, &raw) {
+                        Some(v) => v,
+                        None => { gl.raise(GL_INVALID_VALUE); return ok(0); }
+                    }
+                } else {
+                    vec![0u8; width as usize * height as usize * 4]
+                };
+                let texture = gl.textures.entry(tid).or_default();
+                gl.stored_bytes = gl.stored_bytes.saturating_sub(texture.rgba.len()) + rgba.len();
+                texture.width = width;
+                texture.height = height;
+                texture.format = 0x1907;
+                texture.rgba = rgba;
+            }
             ok(0)
         }
         "glUniform1i" | "glUniform1f" | "glUniform2f" | "glUniform3f" | "glUniform4f"
@@ -1252,6 +1283,35 @@ mod tests {
         assert_eq!(gl("glGetError", &[], &mut memory, &libc), 0, "reading clears the error");
         gl("glDeleteTextures", &[1, names], &mut memory, &libc);
         assert_eq!(gl("glIsTexture", &[a as u64], &mut memory, &libc), 0);
+    }
+
+    #[test]
+    fn etc1_compressed_texture_is_decoded_and_other_formats_fail_closed() {
+        let (mut memory, libc) = setup();
+        let names = memory.heap_allocate(8).unwrap();
+        gl("glGenTextures", &[1, names], &mut memory, &libc);
+        let tex = memory.read_u32(names).unwrap() as u64;
+        gl("glBindTexture", &[GL_TEXTURE_2D as u64, tex], &mut memory, &libc);
+        // one 4x4 block: individual mode, all bases 0x88, tables 0, indices 0 => +2 everywhere
+        let word: u32 = (0x8 << 28) | (0x8 << 24) | (0x8 << 20) | (0x8 << 16) | (0x8 << 12) | (0x8 << 8);
+        let data = memory.heap_allocate(8).unwrap();
+        let mut block = [0u8; 8];
+        block[..4].copy_from_slice(&word.to_be_bytes());
+        memory.write_bytes(data, &block).unwrap();
+        gl("glCompressedTexImage2D", &[GL_TEXTURE_2D as u64, 0, 0x8D64, 4, 4, 0, 8, data], &mut memory, &libc);
+        assert_eq!(gl("glGetError", &[], &mut memory, &libc), 0);
+        {
+            let state = libc.lock().unwrap();
+            let t = &state.gles.textures[&(tex as u32)];
+            assert_eq!((t.width, t.height, t.rgba.len()), (4, 4, 64));
+            assert_eq!(&t.rgba[0..4], &[0x88 + 2, 0x88 + 2, 0x88 + 2, 255]);
+        }
+        // wrong imageSize
+        gl("glCompressedTexImage2D", &[GL_TEXTURE_2D as u64, 0, 0x8D64, 4, 4, 0, 4, data], &mut memory, &libc);
+        assert_eq!(gl("glGetError", &[], &mut memory, &libc), GL_INVALID_VALUE as u64);
+        // unsupported format (ETC2 RGB8)
+        gl("glCompressedTexImage2D", &[GL_TEXTURE_2D as u64, 0, 0x9274, 4, 4, 0, 8, data], &mut memory, &libc);
+        assert_eq!(gl("glGetError", &[], &mut memory, &libc), GL_INVALID_ENUM as u64);
     }
 
     #[test]
