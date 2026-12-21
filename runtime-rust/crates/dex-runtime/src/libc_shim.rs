@@ -104,7 +104,7 @@ pub struct LibcState {
     pub zlib: crate::zlib::ZlibState,
     pub abort_message: Option<String>,
     /// Guest-heap copies of static strings handed out by `strerror`/`setlocale`.
-    guest_strings: std::collections::HashMap<String, u64>,
+    pub(crate) guest_strings: std::collections::HashMap<String, u64>,
     /// Current thread locale handle (`LC_GLOBAL_LOCALE` until `uselocale` changes it).
     locale: u64,
     /// Bounded native log (logcat + stdout lines) for runtime diagnostics.

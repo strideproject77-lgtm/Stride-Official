@@ -2388,3 +2388,8 @@ Honest limits (what is still needed for pixels to appear on the phone):
 - `glCompressedTexImage2D` now decodes `GL_ETC1_RGB8_OES` (0x8D64) into the bound texture (level 0); validates imageSize/border/size; every other compressed format still raises GL_INVALID_ENUM. `glGetString(GL_EXTENSIONS)` advertises `GL_OES_compressed_ETC1_RGB8_texture`.
 - Tests: 4 decoder tests (hand-derived expectations) + 1 GLES integration test. Workspace tests all pass. Unit-tested only; no device log, Swift/iOS/CI builds not run.
 - Still open: ETC2/ASTC/PVRTC/DXT, ANativeWindow_lock/unlockAndPost, OpenSL ES, audio decode, JIT integration.
+
+## Update 37 — ANativeWindow_lock / unlockAndPost
+- `libc_more.rs`: `ANativeWindow_lock` fills `ANativeWindow_Buffer` (width,height,stride,format=RGBA8888,bits) over a persistent guest pixel buffer of the host window size (-1 when no host window); `ANativeWindow_unlockAndPost` publishes it via new `present::publish_top_down_rgba` (alpha forced opaque). Dirty rect ignored (full-frame post).
+- Test: lock → draw pixel → unlock → frame generation increments and pixel appears. Unit-tested only; no device log, Swift/iOS/CI builds not run.
+- Open: Java Surface→native window plumbing, OpenSL ES, audio decode, sensors, JIT integration.

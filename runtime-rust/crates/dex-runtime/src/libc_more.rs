@@ -77,6 +77,7 @@ pub const MORE_ABI: &[(&str, &[T], T)] = &[
     ("ANativeWindow_fromSurface", &[P, P], P), ("ANativeWindow_release", &[P], U), ("ANativeWindow_acquire", &[P], U),
     ("ANativeWindow_getWidth", &[P], I), ("ANativeWindow_getHeight", &[P], I), ("ANativeWindow_getFormat", &[P], I),
     ("ANativeWindow_setBuffersGeometry", &[P, I, I, I], I),
+    ("ANativeWindow_lock", &[P, P, P], I), ("ANativeWindow_unlockAndPost", &[P], I),
     ("ASensorManager_getInstance", &[], P), ("ASensorManager_getSensorList", &[P, P], I),
     ("ASensorManager_createEventQueue", &[P, P, I, P, P], P), ("ASensorManager_destroyEventQueue", &[P, P], I),
     ("ASensorEventQueue_enableSensor", &[P, P], I), ("ASensorEventQueue_disableSensor", &[P, P], I),
@@ -460,6 +461,38 @@ pub fn call(
         "ANativeWindow_getFormat" => ok(1), // WINDOW_FORMAT_RGBA_8888
         // The window keeps the host size; accepting the request is what Android does for 0/0 (use window size).
         "ANativeWindow_setBuffersGeometry" => ok(0),
+        "ANativeWindow_lock" => {
+            // Software drawing: hand the guest a persistent RGBA8888 pixel buffer of the host window size.
+            // struct ANativeWindow_Buffer { i32 width, height, stride, format; void* bits; u32 reserved[6]; }
+            let Some((w, h)) = crate::present::host_window_size() else { return ok(NEG1); };
+            if int(0) == 0 || int(1) == 0 { return ok(NEG1); }
+            let bytes = (w as usize) * (h as usize) * 4;
+            let key = "\u{0}stride-window-pixels";
+            let existing = { let state = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?; state.guest_strings.get(key).copied() };
+            let bits = match existing.filter(|a| memory.read_u8(*a).is_ok()) {
+                Some(a) => a,
+                None => {
+                    let a = memory.heap_allocate(bytes).map_err(err("ANativeWindow_lock"))?;
+                    let mut state = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
+                    state.guest_strings.insert(key.to_string(), a);
+                    a
+                }
+            };
+            let out = int(1);
+            memory.write_u32(out, w).map_err(err("ANativeWindow_lock"))?;
+            memory.write_u32(out + 4, h).map_err(err("ANativeWindow_lock"))?;
+            memory.write_u32(out + 8, w).map_err(err("ANativeWindow_lock"))?; // stride in pixels
+            memory.write_u32(out + 12, 1).map_err(err("ANativeWindow_lock"))?; // WINDOW_FORMAT_RGBA_8888
+            memory.write_u64(out + 16, bits).map_err(err("ANativeWindow_lock"))?;
+            ok(0)
+        }
+        "ANativeWindow_unlockAndPost" => {
+            let Some((w, h)) = crate::present::host_window_size() else { return ok(NEG1); };
+            let bits = { let state = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?; state.guest_strings.get("\u{0}stride-window-pixels").copied() };
+            let Some(bits) = bits else { return ok(NEG1); }; // unlock without a preceding lock
+            let raw = memory.read_bytes(bits, (w as usize) * (h as usize) * 4).map_err(err("ANativeWindow_unlockAndPost"))?;
+            match crate::present::publish_top_down_rgba(w, h, &raw) { Some(_) => ok(0), None => ok(NEG1) }
+        }
         "ASensorManager_getInstance" => ok(0),
         "ASensorManager_getSensorList" => {
             if int(1) != 0 { memory.write_u64(int(1), 0).map_err(err("ASensorManager_getSensorList"))?; }
@@ -794,6 +827,35 @@ mod tests {
         assert!(matches!(call("ANativeWindow_getHeight", &mut cpu, &[], &mut memory, &libc).unwrap(), Ret::Int(1920)));
         assert!(matches!(call("ANativeWindow_getFormat", &mut cpu, &[], &mut memory, &libc).unwrap(), Ret::Int(1)));
         assert!(matches!(call("ANativeWindow_setBuffersGeometry", &mut cpu, &[], &mut memory, &libc).unwrap(), Ret::Int(0)));
+        crate::present::set_host_window_size(0, 0);
+    }
+
+    #[test]
+    fn native_window_lock_draws_into_a_buffer_that_unlock_publishes() {
+        let _guard = crate::present::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let libc = SharedLibcState::default();
+        let mut memory = GuestMemory::new(0x1000, 8 << 20).unwrap();
+        memory.configure_heap(1 << 20).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        crate::present::set_host_window_size(0, 0);
+        let buffer = memory.heap_allocate(48).unwrap();
+        let args = [Arm64AbiValue::Integer(0x1234), Arm64AbiValue::Integer(buffer), Arm64AbiValue::Integer(0)];
+        assert!(matches!(call("ANativeWindow_lock", &mut cpu, &args, &mut memory, &libc).unwrap(), Ret::Int(v) if v == u64::MAX));
+        crate::present::set_host_window_size(8, 4);
+        assert!(matches!(call("ANativeWindow_lock", &mut cpu, &args, &mut memory, &libc).unwrap(), Ret::Int(0)));
+        assert_eq!((memory.read_u32(buffer).unwrap(), memory.read_u32(buffer + 4).unwrap(), memory.read_u32(buffer + 8).unwrap()), (8, 4, 8));
+        let bits = memory.read_u64(buffer + 16).unwrap();
+        // pixel (x=2,y=1): R=10 G=20 B=30
+        memory.write_bytes(bits + ((1 * 8 + 2) * 4) as u64, &[10, 20, 30, 0]).unwrap();
+        let before = crate::present::frame_generation();
+        let win = [Arm64AbiValue::Integer(0x1234)];
+        assert!(matches!(call("ANativeWindow_unlockAndPost", &mut cpu, &win, &mut memory, &libc).unwrap(), Ret::Int(0)));
+        assert_eq!(crate::present::frame_generation(), before + 1);
+        let mut out = vec![0u32; 32];
+        let dims = crate::present::copy_host_frame(8, 4, &[], &mut out).unwrap();
+        assert_eq!(dims, (8, 4));
+        assert_eq!(out[1 * 8 + 2], 0xFF0A141E);
+        assert_eq!(out[0], 0xFF000000);
         crate::present::set_host_window_size(0, 0);
     }
 }

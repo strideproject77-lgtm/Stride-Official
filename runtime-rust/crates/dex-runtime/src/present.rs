@@ -56,6 +56,22 @@ pub fn publish_gl_frame(width: u32, height: u32, rgba_bottom_up: &[u8]) -> Optio
     Some(GENERATION.fetch_add(1, Ordering::SeqCst) + 1)
 }
 
+/// Publishes a top-left-origin RGBA8 frame (e.g. an `ANativeWindow_lock` buffer; alpha is forced opaque
+/// because Android RGBX/RGBA window contents are displayed without blending against the host).
+pub fn publish_top_down_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<u64> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || rgba.len() != w.checked_mul(h)?.checked_mul(4)? {
+        return None;
+    }
+    let argb: Vec<u32> = rgba
+        .chunks_exact(4)
+        .map(|px| 0xFF00_0000 | ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | px[2] as u32)
+        .collect();
+    let mut slot = FRAME.lock().unwrap_or_else(|p| p.into_inner());
+    *slot = Some(PresentedFrame { width, height, argb });
+    Some(GENERATION.fetch_add(1, Ordering::SeqCst) + 1)
+}
+
 /// Number of frames published since process start (0 = nothing was ever presented by native GL).
 pub fn frame_generation() -> u64 {
     GENERATION.load(Ordering::SeqCst)
