@@ -245,10 +245,7 @@ pub fn call(
             let mut guard = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
             ok(crate::libc_shim::guest_static(&mut guard, memory, "stride-alooper")?)
         }
-        "ASensorEventQueue_hasEvents" => ok(0), // no events were ever queued
-        "ASensorManager_getDefaultSensor" => ok(0), // NULL: no sensor device exists
-        "ASensor_getResolution" => Ok(Ret::F32(0.0)), // no sensor: the honest zero, like getName's NULL
-        "ASensor_getVendor" => ok(0),
+        n if crate::sensors::handles(n) => crate::sensors::call(n, args, memory, libc),
         _ => Err(format!("ndk_media symbol {name} has no implementation")),
     }
 }

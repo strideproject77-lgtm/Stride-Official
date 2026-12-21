@@ -192,6 +192,8 @@ final class APKRuntimeSession: @unchecked Sendable {
         defer { lock.unlock() }
         guard let runtime else { return }
         self.runtime = nil
+        GuestSensorFeed.shared.stop()
+        GuestAudioOutput.shared.stop()
         stride_runtime_destroy(runtime)
     }
 
@@ -501,6 +503,9 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
             onLog("[FATAL] Rust runtime creation returned null")
             throw RuntimeExecutionError.runtimeInitializationFailed
         }
+        // Host devices the guest may use: accelerometer feed (must be declared before guest code runs) and audio output.
+        GuestSensorFeed.shared.start()
+        GuestAudioOutput.shared.start()
         var runtimeOwnershipTransferred = false
         defer {
             if !runtimeOwnershipTransferred {

@@ -173,6 +173,13 @@ float stride_runtime_last_touch_processing_ms(const AndroidRuntime *runtime);
 /* Successful guest OpenGL swaps observed in this runtime session. */
 uint64_t stride_runtime_guest_frame_count(const AndroidRuntime *runtime);
 
+/* Pulls interleaved stereo 44.1 kHz int16 guest audio (OpenSL ES output); returns real frames written, rest is silence. */
+uint32_t stride_runtime_pull_audio(int16_t *out, uint32_t frames);
+
+/* Host sensor feed: enable before launching the guest, then push accelerometer samples (Android axes, m/s^2). */
+void stride_runtime_set_sensor_support(uint8_t supported);
+void stride_runtime_set_accelerometer(float x, float y, float z, int64_t timestamp_ns);
+
 /* Guest-only rolling FPS; negative until at least two guest frames are observed. */
 float stride_runtime_guest_fps(const AndroidRuntime *runtime);
 

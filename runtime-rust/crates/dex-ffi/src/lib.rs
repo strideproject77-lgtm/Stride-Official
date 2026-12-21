@@ -670,6 +670,33 @@ pub unsafe extern "C" fn stride_runtime_guest_frame_count(runtime: *const Androi
         .saturating_add(stride_dex_runtime::present::frame_generation())
 }
 
+/// Pulls up to `frames` interleaved stereo 44.1 kHz `i16` frames of guest audio (OpenSL ES output)
+/// into `out`; the remainder is filled with silence. Returns the number of real frames written.
+/// The first call tells the runtime a host audio device is consuming audio.
+///
+/// # Safety
+/// `out` must be valid for writing `frames * 2` `i16` values.
+#[no_mangle]
+pub unsafe extern "C" fn stride_runtime_pull_audio(out: *mut i16, frames: u32) -> u32 {
+    if out.is_null() || frames == 0 || frames > 1 << 20 { return 0; }
+    let slice = unsafe { std::slice::from_raw_parts_mut(out, frames as usize * 2) };
+    stride_dex_runtime::audio_out::pull(slice) as u32
+}
+
+/// Declares whether the host provides an accelerometer (CoreMotion). Call before launching the guest.
+#[no_mangle]
+pub extern "C" fn stride_runtime_set_sensor_support(supported: u8) {
+    stride_dex_runtime::sensors::set_supported(supported != 0);
+}
+
+/// Feeds one accelerometer sample in Android axes/units (m/s^2; device at rest face-up: z = +9.81).
+#[no_mangle]
+pub extern "C" fn stride_runtime_set_accelerometer(x: f32, y: f32, z: f32, timestamp_ns: i64) {
+    if x.is_finite() && y.is_finite() && z.is_finite() {
+        stride_dex_runtime::sensors::set_accelerometer(x, y, z, timestamp_ns);
+    }
+}
+
 /// Sets the OpenGL ES viewport.
 #[no_mangle]
 pub unsafe extern "C" fn stride_runtime_gl_viewport(

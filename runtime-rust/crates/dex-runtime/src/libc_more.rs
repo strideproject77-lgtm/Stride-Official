@@ -9,7 +9,7 @@
 //! - `usleep`/`sleep` sleep for real but at most 5 ms per call, so one interpreter thread cannot stall
 //!   the app; the guest still observes the call returning 0.
 //! - No window, sensor or audio device exists: `ANativeWindow_fromSurface` returns NULL until the host registers a window (see present.rs),
-//!   `ASensorManager_getInstance` returns NULL, `slCreateEngine` returns SL_RESULT_FEATURE_UNSUPPORTED.
+//!   `ASensorManager_getInstance` returns NULL, OpenSL ES lives in opensl.rs.
 //! - File modes, times and the working directory are not tracked: `chmod`/`utimensat` only validate
 //!   that the path exists, `chdir` fails with ENOSYS.
 
@@ -83,7 +83,6 @@ pub const MORE_ABI: &[(&str, &[T], T)] = &[
     ("ASensorEventQueue_enableSensor", &[P, P], I), ("ASensorEventQueue_disableSensor", &[P, P], I),
     ("ASensorEventQueue_setEventRate", &[P, P, I], I), ("ASensorEventQueue_getEvents", &[P, P, U], L),
     ("ASensor_getName", &[P], P), ("ASensor_getType", &[P], I), ("ASensor_getMinDelay", &[P], I),
-    ("slCreateEngine", &[P, T::U32, P, T::U32, P, P], T::U32),
     // E2b/E2c additions: remaining libc imports from the 2026-12-03 device probe.
     // libm
     ("hypot", &[D, D], D), ("logb", &[D], D), ("log2", &[D], D),
@@ -447,7 +446,15 @@ pub fn call(
             let mut state = libc.lock().map_err(|_| "libc lock poisoned".to_owned())?;
             ok(guest_static(&mut state, memory, "stride-alooper")?)
         }
-        "ALooper_pollOnce" => ok(-3i64 as u64), // ALOOPER_POLL_TIMEOUT: no fds are ever ready
+        "ALooper_pollOnce" => {
+            // A guest sensor queue with unread host-fed samples is the only event source that exists.
+            if let Some((ident, data)) = crate::sensors::poll_ready() {
+                if int(1) != 0 { memory.write_u32(int(1), 0).map_err(err("ALooper_pollOnce"))?; }
+                if int(2) != 0 { memory.write_u32(int(2), 1).map_err(err("ALooper_pollOnce"))?; }
+                if int(3) != 0 { memory.write_u64(int(3), data).map_err(err("ALooper_pollOnce"))?; }
+                ok(ident as u32 as u64)
+            } else { ok(-3i64 as u64) } // ALOOPER_POLL_TIMEOUT: nothing is ready
+        }
         "ALooper_wake" => ok(0),
         "ANativeWindow_fromSurface" => {
             // One host window exists; hand out a stable non-NULL handle only when the host registered it.
@@ -493,20 +500,7 @@ pub fn call(
             let raw = memory.read_bytes(bits, (w as usize) * (h as usize) * 4).map_err(err("ANativeWindow_unlockAndPost"))?;
             match crate::present::publish_top_down_rgba(w, h, &raw) { Some(_) => ok(0), None => ok(NEG1) }
         }
-        "ASensorManager_getInstance" => ok(0),
-        "ASensorManager_getSensorList" => {
-            if int(1) != 0 { memory.write_u64(int(1), 0).map_err(err("ASensorManager_getSensorList"))?; }
-            ok(0)
-        }
-        "ASensorManager_createEventQueue" => ok(0),
-        "ASensorManager_destroyEventQueue" | "ASensorEventQueue_enableSensor" | "ASensorEventQueue_disableSensor"
-        | "ASensorEventQueue_setEventRate" | "ASensorEventQueue_getEvents" => ok(NEG1),
-        "ASensor_getName" => ok(0),
-        "ASensor_getType" | "ASensor_getMinDelay" => ok(NEG1),
-        "slCreateEngine" => {
-            if int(0) != 0 { memory.write_u64(int(0), 0).map_err(err("slCreateEngine"))?; }
-            ok(12) // SL_RESULT_FEATURE_UNSUPPORTED
-        }
+        n if crate::sensors::handles(n) => crate::sensors::call(n, args, memory, libc),
 
         // ---------------- E2b/E2c: remaining device-probe libc imports ----------------
         // libm: Rust's f64 methods are correctly rounded like glibc/bionic.

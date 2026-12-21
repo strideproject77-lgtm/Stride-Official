@@ -133,6 +133,8 @@ pub struct LibcState {
     pub egl: crate::egl_api::EglState,
     /// AMediaFormat key/value state for `libandroid_media.so` imports.
     pub media: crate::ndk_media::MediaState,
+    /// OpenSL ES object graph (engine/output mix/players).
+    pub sl: crate::opensl::SlState,
 }
 
 impl LibcState {

@@ -426,6 +426,23 @@ impl BionicEnvironment {
         }
     }
 
+    /// Runs due OpenSL ES buffer-queue callbacks in guest context between guest calls. Callbacks that
+    /// themselves call into the runtime (e.g. `Enqueue`) never trigger a nested service pass.
+    fn service_opensl(&self, cpu: &Arm64Cpu, guest_memory: &mut GuestMemory) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static IN_CALLBACK: AtomicBool = AtomicBool::new(false);
+        if !crate::opensl::service_needed() || IN_CALLBACK.load(Ordering::Relaxed) { return; }
+        let due = crate::opensl::take_ready_work(&self.libc, guest_memory);
+        if due.is_empty() { return; }
+        if IN_CALLBACK.swap(true, Ordering::Acquire) { return; }
+        for callback in due {
+            if self.call_guest(cpu, guest_memory, callback.function, &[callback.interface, callback.context], 2_000_000).is_err() {
+                break; // the fault is recorded in guest memory diagnostics by the nested run
+            }
+        }
+        IN_CALLBACK.store(false, Ordering::Release);
+    }
+
     /// Dispatch a runtime-owned SVC ID using AAPCS64 marshalling. Pointer-based
     /// memory functions operate on the active guest image, never host pointers.
     pub fn invoke_abi(
@@ -434,6 +451,7 @@ impl BionicEnvironment {
         cpu: &mut Arm64Cpu,
         guest_memory: &mut GuestMemory,
     ) -> Result<(), String> {
+        self.service_opensl(cpu, guest_memory);
         let (name, argument_types, return_type) = self.abi_calls.get(&id)
             .ok_or_else(|| format!("unknown Bionic ABI call ID {}", id))?;
         let raw_arguments = read_aapcs64_arguments(cpu, guest_memory, argument_types)
@@ -524,6 +542,17 @@ impl BionicEnvironment {
 
         if crate::egl_api::handles(name) {
             let result = crate::egl_api::call(name, &raw_arguments, guest_memory, &self.libc)?;
+            let value = match result {
+                crate::libc_extra::Ret::Int(v) => Arm64AbiValue::Integer(v),
+                crate::libc_extra::Ret::F32(v) => Arm64AbiValue::Float32(v),
+                crate::libc_extra::Ret::F64(v) => Arm64AbiValue::Float64(v),
+            };
+            return write_aapcs64_return(cpu, *return_type, value)
+                .map_err(|error| format!("{} return marshalling failed: {:?}", name, error));
+        }
+
+        if crate::opensl::handles(name) {
+            let result = crate::opensl::call(name, &raw_arguments, guest_memory, &self.libc)?;
             let value = match result {
                 crate::libc_extra::Ret::Int(v) => Arm64AbiValue::Integer(v),
                 crate::libc_extra::Ret::F32(v) => Arm64AbiValue::Float32(v),
@@ -1604,6 +1633,9 @@ impl BionicEnvironment {
         for (name, arguments, returns) in crate::ndk_media::NDK_MEDIA_ABI {
             self.register_guest_memory_abi(name, arguments, *returns).expect("static NDK media ABI table fits");
         }
+        for (name, arguments, returns) in crate::opensl::SL_ABI {
+            self.register_guest_memory_abi(name, arguments, *returns).expect("static OpenSL ABI table fits");
+        }
 
         self.register_guest_memory_abi("__cxa_atexit",
             &[Arm64AbiType::Pointer, Arm64AbiType::Pointer, Arm64AbiType::Pointer],
@@ -2026,6 +2058,13 @@ impl NativeLinker {
                 libc.stdio.std_base = base;
             }
             self.data_symbols = new_data_symbols;
+        }
+        if let Ok(mut libc) = self.bionic.libc.lock() {
+            for (name, address) in &module_thunks {
+                if name.starts_with("stride_sl_") || name == "slCreateEngine" {
+                    libc.sl.thunks.entry(name.clone()).or_insert(*address);
+                }
+            }
         }
         self.bionic_thunks.extend(module_thunks.into_iter().map(|(name, address)| ((soname.to_owned(), name), address)));
         self.modules.insert(soname.to_string(), module);
