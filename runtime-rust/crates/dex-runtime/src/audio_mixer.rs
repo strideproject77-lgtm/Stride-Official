@@ -53,6 +53,24 @@ impl PcmClip {
         Ok(Self { sample_rate, stereo_frames })
     }
 
+    /// Decodes WAV (PCM) or Ogg Vorbis by sniffing the header. MP3/AAC are not decodable yet and
+    /// return an explicit error.
+    pub fn decode_auto(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.starts_with(b"RIFF") {
+            Self::decode_wav(bytes)
+        } else if bytes.starts_with(b"OggS") {
+            let audio = crate::vorbis::decode_ogg(bytes)?;
+            if audio.channels > 2 {
+                return Err(format!("Vorbis stream has {} channels; only mono/stereo are mixed", audio.channels));
+            }
+            Self::from_i16(audio.sample_rate, audio.channels, &audio.samples)
+        } else if bytes.starts_with(b"ID3") || (bytes.len() > 2 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0) {
+            Err("MP3 decoding is not implemented".into())
+        } else {
+            Err("unrecognized audio container".into())
+        }
+    }
+
     /// Parse a standard uncompressed PCM RIFF/WAVE buffer (8-bit unsigned or 16-bit signed).
     pub fn decode_wav(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
@@ -298,6 +316,16 @@ impl AudioMixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_auto_decodes_ogg_vorbis_and_rejects_unsupported_containers() {
+        let ogg = std::fs::read(format!("{}/tests/fixtures/audio/music_stereo.ogg", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let clip = PcmClip::decode_auto(&ogg).unwrap();
+        assert_eq!(clip.sample_rate, 22050);
+        assert_eq!(clip.frame_count(), 13230);
+        assert!(PcmClip::decode_auto(b"ID3\x04\0\0\0\0\0\0").unwrap_err().contains("MP3"));
+        assert!(PcmClip::decode_auto(b"????").is_err());
+    }
 
     fn make_wav_16bit_mono(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
         let data_len = (samples.len() * 2) as u32;

@@ -56,6 +56,7 @@ pub mod audio_mixer;
 pub mod audio_out;
 pub mod opensl;
 pub mod sensors;
+pub mod vorbis;
 pub mod handler;
 pub mod native_activity;
 pub mod arm64_guest;
