@@ -792,6 +792,19 @@ where
             continue;
         }
 
+        // Test bit and branch: TBZ / TBNZ.
+        if instruction & 0x7E00_0000 == 0x3600_0000 {
+            let nonzero = instruction & 0x0100_0000 != 0;
+            let bit = (((instruction >> 31) & 1) << 5) | ((instruction >> 19) & 0x1F);
+            let rt = instruction & 0x1F;
+            let value = read_reg(cpu, rt, true, false)?;
+            if (((value >> bit) & 1) != 0) == nonzero {
+                let delta = sign_extend(((instruction >> 5) & 0x3FFF) as u64, 14) << 2;
+                cpu.pc = current_pc.checked_add_signed(delta).ok_or(Arm64Error::AddressOverflow)?;
+            }
+            continue;
+        }
+
         // MOVZ / MOVK wide-immediate instructions.
         if instruction & 0x7F80_0000 == 0x5280_0000 || instruction & 0x7F80_0000 == 0x7280_0000 {
             let is_64 = instruction >> 31 != 0;
@@ -818,7 +831,7 @@ where
             let imm = (((instruction >> 10) & 0xFFF) as u64) << shift;
             let rn = (instruction >> 5) & 0x1F;
             let rd = instruction & 0x1F;
-            let a = read_reg(cpu, rn, is_64, !set_flags)?;
+            let a = read_reg(cpu, rn, is_64, true)?; // Rn=31 is SP even for ADDS/SUBS (only Rd=31 is XZR there)
             let result = if subtract { a.wrapping_sub(imm) } else { a.wrapping_add(imm) };
             if set_flags {
                 cpu.flags = if subtract { sub_flags(a, imm, result, is_64) }
@@ -862,12 +875,12 @@ where
                 2 => if is_64 { ((source as i64) >> amount) as u64 } else { ((source as u32 as i32) >> amount) as u32 as u64 },
                 _ => unreachable!(),
             };
-            let lhs = read_reg(cpu, rn, is_64, !set_flags)?;
+            let lhs = read_reg(cpu, rn, is_64, false)?; // shifted-register form: register 31 is always XZR
             let result = if subtract { lhs.wrapping_sub(rhs) } else { lhs.wrapping_add(rhs) };
             if set_flags {
                 cpu.flags = if subtract { sub_flags(lhs, rhs, result, is_64) } else { add_flags(lhs, rhs, result, is_64) };
                 write_reg(cpu, rd, result, is_64, false)?;
-            } else { write_reg(cpu, rd, result, is_64, true)?; }
+            } else { write_reg(cpu, rd, result, is_64, false)?; }
             continue;
         }
 
@@ -1224,6 +1237,26 @@ where
                 }
             }
             write_reg(cpu, rs, if success { 0 } else { 1 }, false, false)?;
+            continue;
+        }
+
+        // MRS Xt, NZCV / MSR NZCV, Xt (condition flags in bits 31..28).
+        if instruction & 0xFFFF_FFE0 == 0xD53B_4200 {
+            let rt = instruction & 0x1F;
+            let f = cpu.flags;
+            let value = ((f.negative as u64) << 31) | ((f.zero as u64) << 30) | ((f.carry as u64) << 29) | ((f.overflow as u64) << 28);
+            write_reg(cpu, rt, value, true, false)?;
+            continue;
+        }
+        if instruction & 0xFFFF_FFE0 == 0xD51B_4200 {
+            let rt = instruction & 0x1F;
+            let value = read_reg(cpu, rt, true, false)?;
+            cpu.flags = Arm64Flags {
+                negative: (value >> 31) & 1 != 0,
+                zero: (value >> 30) & 1 != 0,
+                carry: (value >> 29) & 1 != 0,
+                overflow: (value >> 28) & 1 != 0,
+            };
             continue;
         }
 

@@ -646,6 +646,47 @@ fn emit_save_exit_dynamic_pc(code: &mut Vec<u8>, pc_host_reg: u32, reason: Block
     emit(code, 0xD65F_03C0); // RET
 }
 
+
+/// Replace register fields of a data-processing word so it can be executed on host scratch
+/// registers (`Rd` bits 0-4, `Rn` bits 5-9, `Ra` bits 10-14, `Rm` bits 16-20).
+fn remap_regs(word: u32, rd: Option<u32>, rn: Option<u32>, ra: Option<u32>, rm: Option<u32>) -> u32 {
+    let mut w = word;
+    if let Some(r) = rd { w = (w & !0x1F) | r; }
+    if let Some(r) = rn { w = (w & !(0x1F << 5)) | (r << 5); }
+    if let Some(r) = ra { w = (w & !(0x1F << 10)) | (r << 10); }
+    if let Some(r) = rm { w = (w & !(0x1F << 16)) | (r << 16); }
+    w
+}
+
+/// Load the guest NZCV from the state block into the host condition flags.
+fn emit_flags_load(code: &mut Vec<u8>) {
+    emit_ldr_u64_imm(code, 12, 9, STATE_OFF_NZCV);
+    emit(code, 0xD51B_420C); // MSR NZCV, X12
+}
+
+/// Save the host condition flags into the guest NZCV slot of the state block.
+fn emit_flags_store(code: &mut Vec<u8>) {
+    emit(code, 0xD53B_420C); // MRS X12, NZCV
+    emit_str_u64_imm(code, 12, 9, STATE_OFF_NZCV);
+}
+
+/// Emit `host_branch(skip)` followed by a "taken" exit stub, then a fall-through exit stub.
+/// `host_branch` receives the number of instructions from the branch to just past the taken stub.
+fn emit_conditional_exit(
+    code: &mut Vec<u8>,
+    host_branch: impl Fn(u32) -> u32,
+    taken_pc: u64,
+    fall_pc: u64,
+    insns_executed: u64,
+) {
+    let mut taken = Vec::new();
+    emit_save_exit(&mut taken, taken_pc, BlockExitReason::NormalBranch, 0, insns_executed);
+    let skip = (taken.len() / 4) as u32 + 1;
+    emit(code, host_branch(skip));
+    code.extend_from_slice(&taken);
+    emit_save_exit(code, fall_pc, BlockExitReason::NormalBranch, 0, insns_executed);
+}
+
 fn sign_extend(val: u64, bits: u32) -> i64 {
     let shift = 64 - bits;
     ((val << shift) as i64) >> shift
@@ -793,6 +834,215 @@ pub fn compile_arm64_block(guest_pc: u64, words: &[u32]) -> CompiledArm64Block {
                 pc = next_pc;
                 continue;
             }
+        }
+
+        // ---- Extended data-processing coverage (all executed on host scratch registers) ----
+
+        // ADD/SUB immediate, flag-setting (ADDS/SUBS/CMP/CMN).
+        if word & 0x1F00_0000 == 0x1100_0000 && (word >> 29) & 1 == 1 && ((word >> 22) & 0x3) < 2 {
+            let rn = (word >> 5) & 0x1F;
+            let rd = word & 0x1F;
+            emit_load_guest_reg(&mut code, 10, rn, true);
+            emit(&mut code, remap_regs(word, Some(10), Some(10), None, None));
+            emit_flags_store(&mut code);
+            emit_store_guest_reg(&mut code, 10, rd, false);
+            insns_executed += 1;
+            pc = next_pc;
+            continue;
+        }
+
+        // ADD/SUB shifted register (LSL/LSR/ASR, any amount, flag-setting or not).
+        if word & 0x1F20_0000 == 0x0B00_0000 && (word >> 22) & 0x3 != 3 {
+            let set_flags = (word >> 29) & 1 == 1;
+            let (rm, rn, rd) = ((word >> 16) & 0x1F, (word >> 5) & 0x1F, word & 0x1F);
+            emit_load_guest_reg(&mut code, 10, rn, false);
+            emit_load_guest_reg(&mut code, 11, rm, false);
+            emit(&mut code, remap_regs(word, Some(10), Some(10), None, Some(11)));
+            if set_flags { emit_flags_store(&mut code); }
+            emit_store_guest_reg(&mut code, 10, rd, false);
+            insns_executed += 1;
+            pc = next_pc;
+            continue;
+        }
+
+        // Logical shifted register: AND/ORR/EOR/ANDS/BIC/ORN/EON/BICS, all shift types.
+        if word & 0x1F00_0000 == 0x0A00_0000 {
+            let set_flags = (word >> 29) & 3 == 3;
+            let (rm, rn, rd) = ((word >> 16) & 0x1F, (word >> 5) & 0x1F, word & 0x1F);
+            emit_load_guest_reg(&mut code, 10, rn, false);
+            emit_load_guest_reg(&mut code, 11, rm, false);
+            emit(&mut code, remap_regs(word, Some(10), Some(10), None, Some(11)));
+            if set_flags { emit_flags_store(&mut code); }
+            emit_store_guest_reg(&mut code, 10, rd, false);
+            insns_executed += 1;
+            pc = next_pc;
+            continue;
+        }
+
+        // Logical immediate: AND/ORR/EOR (Rd may be SP) and ANDS/TST.
+        if word & 0x1F80_0000 == 0x1200_0000 && !((word >> 31) & 1 == 0 && (word >> 22) & 1 == 1) {
+            let opc = (word >> 29) & 3;
+            let (rn, rd) = ((word >> 5) & 0x1F, word & 0x1F);
+            emit_load_guest_reg(&mut code, 10, rn, false);
+            emit(&mut code, remap_regs(word, Some(10), Some(10), None, None));
+            if opc == 3 { emit_flags_store(&mut code); }
+            emit_store_guest_reg(&mut code, 10, rd, opc != 3);
+            insns_executed += 1;
+            pc = next_pc;
+            continue;
+        }
+
+        // Bitfield move: SBFM/BFM/UBFM (LSL/LSR/ASR/UXT*/SXT*/BFI/UBFX aliases).
+        if word & 0x1F80_0000 == 0x1300_0000 && (word >> 29) & 3 != 3 {
+            let opc = (word >> 29) & 3;
+            let (rn, rd) = ((word >> 5) & 0x1F, word & 0x1F);
+            if opc == 1 { emit_load_guest_reg(&mut code, 10, rd, false); }
+            emit_load_guest_reg(&mut code, 11, rn, false);
+            emit(&mut code, remap_regs(word, Some(10), Some(11), None, None));
+            emit_store_guest_reg(&mut code, 10, rd, false);
+            insns_executed += 1;
+            pc = next_pc;
+            continue;
+        }
+
+        // Data-processing (3 source): MADD/MSUB/SMADDL/UMADDL/SMULH/UMULH...
+        if word & 0x1F00_0000 == 0x1B00_0000 {
+            let (rm, rn, ra, rd) = ((word >> 16) & 0x1F, (word >> 5) & 0x1F, (word >> 10) & 0x1F, word & 0x1F);
+            emit_load_guest_reg(&mut code, 10, rn, false);
+            emit_load_guest_reg(&mut code, 11, rm, false);
+            emit_load_guest_reg(&mut code, 12, ra, false);
+            emit(&mut code, remap_regs(word, Some(10), Some(10), Some(12), Some(11)));
+            emit_store_guest_reg(&mut code, 10, rd, false);
+            insns_executed += 1;
+            pc = next_pc;
+            continue;
+        }
+
+        // Data-processing (2 source): UDIV/SDIV/LSLV/LSRV/ASRV/RORV.
+        if word & 0x7FE0_0000 == 0x1AC0_0000 && ((word >> 10) & 0x3F) < 0x0C {
+            let (rm, rn, rd) = ((word >> 16) & 0x1F, (word >> 5) & 0x1F, word & 0x1F);
+            emit_load_guest_reg(&mut code, 10, rn, false);
+            emit_load_guest_reg(&mut code, 11, rm, false);
+            emit(&mut code, remap_regs(word, Some(10), Some(10), None, Some(11)));
+            emit_store_guest_reg(&mut code, 10, rd, false);
+            insns_executed += 1;
+            pc = next_pc;
+            continue;
+        }
+
+        // Data-processing (1 source): RBIT/REV16/REV/REV32/CLZ/CLS.
+        if word & 0x5FE0_0000 == 0x5AC0_0000 && ((word >> 10) & 0x3F) < 0x08 {
+            let (rn, rd) = ((word >> 5) & 0x1F, word & 0x1F);
+            emit_load_guest_reg(&mut code, 10, rn, false);
+            emit(&mut code, remap_regs(word, Some(10), Some(10), None, None));
+            emit_store_guest_reg(&mut code, 10, rd, false);
+            insns_executed += 1;
+            pc = next_pc;
+            continue;
+        }
+
+        // Conditional select: CSEL/CSINC/CSINV/CSNEG (CSET/CSETM/CINC/CNEG aliases).
+        if word & 0x1FE0_0000 == 0x1A80_0000 && (word >> 29) & 1 == 0 && (word >> 11) & 1 == 0 {
+            let (rm, rn, rd) = ((word >> 16) & 0x1F, (word >> 5) & 0x1F, word & 0x1F);
+            emit_load_guest_reg(&mut code, 10, rn, false);
+            emit_load_guest_reg(&mut code, 11, rm, false);
+            emit_flags_load(&mut code);
+            emit(&mut code, remap_regs(word, Some(10), Some(10), None, Some(11)));
+            emit_store_guest_reg(&mut code, 10, rd, false);
+            insns_executed += 1;
+            pc = next_pc;
+            continue;
+        }
+
+        // ADR / ADRP: the result is a compile-time constant for this guest address.
+        if word & 0x1F00_0000 == 0x1000_0000 {
+            let is_page = (word >> 31) & 1 == 1;
+            let imm = (((word >> 5) & 0x7FFFF) << 2) | ((word >> 29) & 3);
+            let imm = sign_extend(imm as u64, 21);
+            let value = if is_page {
+                (pc & !0xFFF).wrapping_add_signed(imm << 12)
+            } else {
+                pc.wrapping_add_signed(imm)
+            };
+            emit_mov_u64(&mut code, 10, value);
+            emit_store_guest_reg(&mut code, 10, word & 0x1F, false);
+            insns_executed += 1;
+            pc = next_pc;
+            continue;
+        }
+
+        // Conditional branch B.cond: ends the block with taken / fall-through exits.
+        if word & 0xFF00_0010 == 0x5400_0000 {
+            let cond = word & 0xF;
+            let delta = sign_extend(((word >> 5) & 0x7FFFF) as u64, 19) << 2;
+            let target = pc.wrapping_add_signed(delta);
+            insns_executed += 1;
+            if cond >= 14 {
+                // AL / NV encodings behave as unconditional.
+                exit_target_pc = Some(target);
+                emit_save_exit(&mut code, target, BlockExitReason::NormalBranch, 0, insns_executed);
+            } else {
+                emit_flags_load(&mut code);
+                let inv = cond ^ 1;
+                emit_conditional_exit(&mut code, |skip| 0x5400_0000 | (skip << 5) | inv, target, next_pc, insns_executed);
+            }
+            return CompiledArm64Block { guest_pc, guest_instructions: insns_executed as usize, code, terminates_with_deopt, exit_target_pc };
+        }
+
+        // CBZ / CBNZ.
+        if word & 0x7E00_0000 == 0x3400_0000 {
+            let sf = (word >> 31) & 1;
+            let nonzero = (word >> 24) & 1 == 1;
+            let rt = word & 0x1F;
+            let delta = sign_extend(((word >> 5) & 0x7FFFF) as u64, 19) << 2;
+            let target = pc.wrapping_add_signed(delta);
+            insns_executed += 1;
+            emit_load_guest_reg(&mut code, 10, rt, false);
+            // Skip the taken stub when the condition is NOT met, i.e. use the inverse test.
+            let inverse_op = if nonzero { 0u32 } else { 1u32 };
+            emit_conditional_exit(
+                &mut code,
+                |skip| (sf << 31) | 0x3400_0000 | (inverse_op << 24) | (skip << 5) | 10,
+                target,
+                next_pc,
+                insns_executed,
+            );
+            return CompiledArm64Block { guest_pc, guest_instructions: insns_executed as usize, code, terminates_with_deopt, exit_target_pc };
+        }
+
+        // TBZ / TBNZ.
+        if word & 0x7E00_0000 == 0x3600_0000 {
+            let b5 = (word >> 31) & 1;
+            let b40 = (word >> 19) & 0x1F;
+            let nonzero = (word >> 24) & 1 == 1;
+            let rt = word & 0x1F;
+            let delta = sign_extend(((word >> 5) & 0x3FFF) as u64, 14) << 2;
+            let target = pc.wrapping_add_signed(delta);
+            insns_executed += 1;
+            emit_load_guest_reg(&mut code, 10, rt, false);
+            let inverse_op = if nonzero { 0u32 } else { 1u32 };
+            emit_conditional_exit(
+                &mut code,
+                |skip| (b5 << 31) | 0x3600_0000 | (inverse_op << 24) | (b40 << 19) | ((skip & 0x3FFF) << 5) | 10,
+                target,
+                next_pc,
+                insns_executed,
+            );
+            return CompiledArm64Block { guest_pc, guest_instructions: insns_executed as usize, code, terminates_with_deopt, exit_target_pc };
+        }
+
+        // BR Xn / BLR Xn: indirect branch exits with the dynamic target.
+        if word & 0xFFFF_FC1F == 0xD61F_0000 || word & 0xFFFF_FC1F == 0xD63F_0000 {
+            let rn = (word >> 5) & 0x1F;
+            let link = word & 0xFFFF_FC1F == 0xD63F_0000;
+            emit_load_guest_reg(&mut code, 12, rn, false);
+            if link {
+                emit_mov_u64(&mut code, 10, next_pc);
+                emit_store_guest_reg(&mut code, 10, 30, false);
+            }
+            insns_executed += 1;
+            emit_save_exit_dynamic_pc(&mut code, 12, BlockExitReason::NormalBranch, insns_executed);
+            return CompiledArm64Block { guest_pc, guest_instructions: insns_executed as usize, code, terminates_with_deopt, exit_target_pc };
         }
 
         // Unconditional branch B / BL
@@ -995,5 +1245,225 @@ mod tests {
         let r = probe_host_jit_capability();
         assert_eq!(r.status, JitProbeStatus::Unavailable);
         assert!(r.log_line().contains("[MODE] JIT probe: status=unavailable"));
+    }
+
+    // ---- Differential tests: JIT-compiled block (run in the oracle) vs the guest interpreter ----
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u32 { (self.next() % n) as u32 }
+        fn interesting(&mut self) -> u64 {
+            match self.next() % 8 {
+                0 => 0,
+                1 => u64::MAX,
+                2 => 0x8000_0000_0000_0000,
+                3 => 0x7FFF_FFFF_FFFF_FFFF,
+                4 => 0xFFFF_FFFF,
+                5 => 0x8000_0000,
+                _ => self.next(),
+            }
+        }
+    }
+
+    fn random_cpu(rng: &mut Rng, pc: u64) -> Arm64Cpu {
+        let mut cpu = Arm64Cpu { pc, ..Default::default() };
+        for r in 0..31 { cpu.x[r] = rng.interesting(); }
+        cpu.sp = 0x7000_0000 + (rng.next() % 0x1000) * 16;
+        let f = rng.next();
+        cpu.flags = Arm64Flags { negative: f & 1 != 0, zero: f & 2 != 0, carry: f & 4 != 0, overflow: f & 8 != 0 };
+        cpu
+    }
+
+    /// Returns `false` when the interpreter does not implement the guest instruction (case skipped).
+    fn diff_straight_line(words: &[u32], cpu: &Arm64Cpu) -> bool {
+        let base = cpu.pc;
+        let mut block_words = words.to_vec();
+        block_words.push(0x1400_0002); // B +8
+
+        // Reference result first: skip words the guest interpreter itself does not implement.
+        let mut raw = Vec::new();
+        for w in &block_words { raw.extend_from_slice(&w.to_le_bytes()); }
+        raw.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // filler (skipped by B +8)
+        raw.extend_from_slice(&0xD280_001Eu32.to_le_bytes()); // MOVZ X30, #0 (so RET halts; X30 is not compared)
+        raw.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        let mut mem = GuestMemory::from_bytes(base, raw).unwrap();
+        let mut interp = cpu.clone();
+        if run_aarch64(&mut interp, &mut mem, base, 100).is_err() { return false; }
+
+        let block = compile_arm64_block(base, &block_words);
+        assert!(!block.terminates_with_deopt, "words {:08x?} were not compiled", words);
+        let mut jit_state = Arm64BlockState::from_cpu(cpu, 1000);
+        run_jit_block_in_oracle(&block, &mut jit_state);
+        assert_eq!(jit_state.exit_reason, BlockExitReason::NormalBranch);
+        for r in 0..30 {
+            assert_eq!(jit_state.x[r], interp.x[r], "X{r} mismatch for {:08x?}", words);
+        }
+        assert_eq!(jit_state.sp, interp.sp, "SP mismatch for {:08x?}", words);
+        assert_eq!(jit_state.flags, interp.flags, "NZCV mismatch for {:08x?}", words);
+        true
+    }
+
+    fn enc_add_sub_imm(sf: u32, sub: u32, s: u32, sh: u32, imm: u32, rn: u32, rd: u32) -> u32 {
+        (sf << 31) | (sub << 30) | (s << 29) | 0x1100_0000 | (sh << 22) | (imm << 10) | (rn << 5) | rd
+    }
+    fn enc_add_sub_shift(sf: u32, sub: u32, s: u32, ty: u32, rm: u32, amt: u32, rn: u32, rd: u32) -> u32 {
+        (sf << 31) | (sub << 30) | (s << 29) | 0x0B00_0000 | (ty << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd
+    }
+    fn enc_logical_shift(sf: u32, opc: u32, ty: u32, n: u32, rm: u32, amt: u32, rn: u32, rd: u32) -> u32 {
+        (sf << 31) | (opc << 29) | 0x0A00_0000 | (ty << 22) | (n << 21) | (rm << 16) | (amt << 10) | (rn << 5) | rd
+    }
+
+    #[test]
+    fn differential_flag_setting_and_shifted_arithmetic_match_interpreter() {
+        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+        let (mut checked, mut skipped) = (0u32, 0u32);
+        for _ in 0..600 {
+            let sf = rng.below(2);
+            let amt = if sf == 1 { rng.below(64) } else { rng.below(32) };
+            let rn = rng.below(31);
+            let rm = rng.below(31);
+            let rd = rng.below(32); // 31 = XZR for the flag-setting forms (CMP/CMN/TST)
+            let words = [
+                enc_add_sub_imm(sf, rng.below(2), 1, rng.below(2), rng.below(4096), rng.below(32), rd),
+                enc_add_sub_shift(sf, rng.below(2), rng.below(2), rng.below(3), rm, amt, rn, rd),
+                enc_logical_shift(sf, rng.below(4), rng.below(4), rng.below(2), rm, amt, rn, rd),
+            ];
+            for w in words {
+                let cpu = random_cpu(&mut rng, 0x1000);
+                if diff_straight_line(&[w], &cpu) { checked += 1 } else { skipped += 1 }
+            }
+        }
+        assert!(checked > 1000, "too few differential cases ran: checked={checked} skipped={skipped}");
+    }
+
+    #[test]
+    fn differential_bitfield_multiply_divide_select_and_adr_match_interpreter() {
+        let mut rng = Rng(0x0F0F_1357_2468_ACE0);
+        let (mut checked, mut skipped) = (0u32, 0u32);
+        for _ in 0..500 {
+            let sf = rng.below(2);
+            let (rn, rm, rd, ra) = (rng.below(31), rng.below(31), rng.below(31), rng.below(32));
+            let width = if sf == 1 { 64 } else { 32 };
+            let bitfield = (sf << 31) | (rng.below(3).min(2) << 29) | 0x1300_0000 | (sf << 22)
+                | (rng.below(width) << 16) | (rng.below(width) << 10) | (rn << 5) | rd;
+            let bitfield = if (bitfield >> 29) & 3 == 3 { bitfield & !(1 << 29) } else { bitfield };
+            let madd = (sf << 31) | 0x1B00_0000 | (rm << 16) | (rng.below(2) << 15) | (ra << 10) | (rn << 5) | rd;
+            let div = (sf << 31) | 0x1AC0_0000 | (rm << 16) | ((2 + rng.below(2)) << 10) | (rn << 5) | rd;
+            let shiftv = (sf << 31) | 0x1AC0_0000 | (rm << 16) | ((8 + rng.below(4)) << 10) | (rn << 5) | rd;
+            let csel = (sf << 31) | (rng.below(2) << 30) | 0x1A80_0000 | (rm << 16) | (rng.below(14) << 12) | (rng.below(2) << 10) | (rn << 5) | rd;
+            let clz = (sf << 31) | 0x5AC0_0000 | (rng.below(6) << 10) | (rn << 5) | rd;
+            let adr = (rng.below(2) << 31) | (rng.below(4) << 29) | 0x1000_0000 | (rng.below(1 << 19) << 5) | rd;
+            for w in [bitfield, madd, div, shiftv, csel, clz, adr] {
+                let pc = 0x1000 + (rng.below(64) as u64) * 4;
+                let cpu = random_cpu(&mut rng, pc);
+                if diff_straight_line(&[w], &cpu) { checked += 1 } else { skipped += 1 }
+            }
+        }
+        assert!(checked > 1200, "too few differential cases ran: checked={checked} skipped={skipped}");
+    }
+
+    #[test]
+    fn differential_logical_immediate_matches_interpreter() {
+        let mut rng = Rng(0xDEAD_BEEF_CAFE_F00D);
+        let (mut checked, mut skipped) = (0u32, 0u32);
+        for _ in 0..800 {
+            let sf = rng.below(2);
+            let n = if sf == 1 { rng.below(2) } else { 0 };
+            let word = (sf << 31) | (rng.below(4) << 29) | 0x1200_0000 | (n << 22)
+                | (rng.below(64) << 16) | (rng.below(64) << 10) | (rng.below(31) << 5) | rng.below(31);
+            let cpu = random_cpu(&mut rng, 0x1000);
+            if diff_straight_line(&[word], &cpu) { checked += 1 } else { skipped += 1 }
+        }
+        assert!(checked > 100, "too few valid logical-immediate cases: checked={checked} skipped={skipped}");
+    }
+
+    /// Run a single branch word with interpreter sentinels; returns (jit_taken, interp_taken).
+    fn diff_branch(word: u32, cpu: &Arm64Cpu) -> (bool, bool) {
+        let base = cpu.pc;
+        let block = compile_arm64_block(base, &[word]);
+        assert!(!block.terminates_with_deopt);
+        assert_eq!(block.guest_instructions, 1);
+        let mut st = Arm64BlockState::from_cpu(cpu, 100);
+        run_jit_block_in_oracle(&block, &mut st);
+        assert_eq!(st.exit_reason, BlockExitReason::NormalBranch);
+        let taken_pc = base + 0x20;
+        assert!(st.pc == taken_pc || st.pc == base + 4, "unexpected exit pc {:#x}", st.pc);
+        assert_eq!(st.budget_remaining, 99);
+
+        let mut words = vec![word, 0xD280_0058 | (2 << 5), 0xD65F_03C0, 0xD503_201F, 0xD503_201F, 0xD503_201F, 0xD503_201F, 0xD503_201F];
+        words.push(0xD280_0038 | (1 << 5)); // MOVZ X24? placeholder, fixed below
+        words.push(0xD65F_03C0);
+        // MOVZ X28, #2 (fall-through) / MOVZ X28, #1 (taken)
+        words[1] = 0xD280_0000 | (2 << 5) | 28;
+        words[8] = 0xD280_0000 | (1 << 5) | 28;
+        let mut raw = Vec::new();
+        for w in &words { raw.extend_from_slice(&w.to_le_bytes()); }
+        let mut mem = GuestMemory::from_bytes(base, raw).unwrap();
+        let mut interp = cpu.clone();
+        interp.x[30] = 0;
+        run_aarch64(&mut interp, &mut mem, base, 100).unwrap();
+        (st.pc == taken_pc, interp.x[28] == 1)
+    }
+
+    #[test]
+    fn differential_conditional_branches_take_the_same_path_as_the_interpreter() {
+        let mut rng = Rng(0x5555_AAAA_1357_9BDF);
+        let (mut taken, mut not_taken) = (0u32, 0u32);
+        for _ in 0..400 {
+            // B.cond with every condition code 0..=13, random flags, target +0x20.
+            let cond = rng.below(14);
+            let bcond = 0x5400_0000 | (8 << 5) | cond;
+            let cpu = random_cpu(&mut rng, 0x2000);
+            let (j, i) = diff_branch(bcond, &cpu);
+            assert_eq!(j, i, "B.cond cond={cond} flags={:?}", cpu.flags);
+            if j { taken += 1 } else { not_taken += 1 }
+
+            // CBZ / CBNZ on 32- and 64-bit views, with a good mix of zero values.
+            let sf = rng.below(2);
+            let rt = rng.below(30);
+            let mut cpu = random_cpu(&mut rng, 0x2000);
+            if rng.below(2) == 0 { cpu.x[rt as usize] = if sf == 1 { 0 } else { cpu.x[rt as usize] & 0xFFFF_FFFF_0000_0000 }; }
+            let cbz = (sf << 31) | 0x3400_0000 | (rng.below(2) << 24) | (8 << 5) | rt;
+            let (j, i) = diff_branch(cbz, &cpu);
+            assert_eq!(j, i, "CBZ/CBNZ word {cbz:#010x} x{rt}={:#x}", cpu.x[rt as usize]);
+            if j { taken += 1 } else { not_taken += 1 }
+
+            // TBZ / TBNZ over all 64 bit positions.
+            let bit = rng.below(64);
+            let rt = rng.below(30);
+            let cpu = random_cpu(&mut rng, 0x2000);
+            let tb = ((bit >> 5) << 31) | 0x3600_0000 | (rng.below(2) << 24) | ((bit & 0x1F) << 19) | (8 << 5) | rt;
+            let (j, i) = diff_branch(tb, &cpu);
+            assert_eq!(j, i, "TBZ/TBNZ word {tb:#010x} x{rt}={:#x}", cpu.x[rt as usize]);
+            if j { taken += 1 } else { not_taken += 1 }
+        }
+        assert!(taken > 100 && not_taken > 100, "both paths must be exercised: taken={taken} not_taken={not_taken}");
+    }
+
+    #[test]
+    fn indirect_branches_exit_with_the_dynamic_target_and_link() {
+        let base = 0x3000u64;
+        // BLR X5
+        let block = compile_arm64_block(base, &[0xD63F_00A0]);
+        let mut cpu = Arm64Cpu { pc: base, ..Default::default() };
+        cpu.x[5] = 0x9000;
+        let mut st = Arm64BlockState::from_cpu(&cpu, 10);
+        run_jit_block_in_oracle(&block, &mut st);
+        assert_eq!(st.pc, 0x9000);
+        assert_eq!(st.x[30], base + 4);
+        assert_eq!(st.exit_reason, BlockExitReason::NormalBranch);
+        // BR X30 must read X30 before it is replaced.
+        let block = compile_arm64_block(base, &[0xD61F_03C0]);
+        let mut cpu = Arm64Cpu { pc: base, ..Default::default() };
+        cpu.x[30] = 0x7770;
+        let mut st = Arm64BlockState::from_cpu(&cpu, 10);
+        run_jit_block_in_oracle(&block, &mut st);
+        assert_eq!(st.pc, 0x7770);
     }
 }
