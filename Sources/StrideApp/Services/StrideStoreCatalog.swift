@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CryptoKit
 import ZIPFoundation
 
 struct StrideStoreApp: Identifiable, Hashable {
@@ -105,6 +106,67 @@ final class StrideStoreCatalog: ObservableObject {
             errorMessage = error.localizedDescription
             StrideDiagnostics.recordAsync(severity: "ERROR", stage: "STORE", code: "CATALOG_ERROR",
                 message: error.localizedDescription, recovery: "Cached catalogue is retained; retry when network returns")
+        }
+    }
+
+    func downloadAndImport(_ app: StrideStoreApp, into library: APKLibraryStore) async throws {
+        guard let url = app.downloadURL else { throw StoreDownloadError.invalidURL }
+        guard app.apkHashType?.lowercased().replacingOccurrences(of: "-", with: "") == "sha256",
+              let expectedHash = app.apkHash?.lowercased(), expectedHash.count == 64 else {
+            throw StoreDownloadError.unsupportedIntegrity
+        }
+
+        StrideDiagnostics.recordAsync(severity: "INFO", stage: "STORE", code: "DOWNLOAD_START",
+            message: "Downloading \(app.packageName) from the configured F-Droid repository")
+        let (temporaryURL, response) = try await URLSession.shared.download(from: url)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw StoreDownloadError.http((response as? HTTPURLResponse)?.statusCode ?? -1)
+        }
+        let attributes = try FileManager.default.attributesOfItem(atPath: temporaryURL.path)
+        let actualSize = (attributes[.size] as? NSNumber)?.intValue ?? -1
+        guard actualSize > 0 else { throw StoreDownloadError.emptyFile }
+        if let expectedSize = app.apkSize, actualSize != expectedSize {
+            throw StoreDownloadError.sizeMismatch(expected: expectedSize, actual: actualSize)
+        }
+
+        let handle = try FileHandle(forReadingFrom: temporaryURL)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        let actualHash = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        guard actualHash == expectedHash else { throw StoreDownloadError.hashMismatch }
+
+        let staging = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StrideStore-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        let apkURL = staging.appendingPathComponent(app.apkName ?? "download.apk")
+        do {
+            try FileManager.default.moveItem(at: temporaryURL, to: apkURL)
+            try await library.importPackageAsync(from: apkURL)
+            try? FileManager.default.removeItem(at: staging)
+            StrideDiagnostics.recordAsync(severity: "INFO", stage: "STORE", code: "DOWNLOAD_IMPORTED",
+                message: "Verified and imported \(app.packageName) (SHA-256 \(actualHash))")
+        } catch {
+            try? FileManager.default.removeItem(at: staging)
+            throw error
+        }
+    }
+
+    private enum StoreDownloadError: LocalizedError {
+        case invalidURL, unsupportedIntegrity, http(Int), emptyFile
+        case sizeMismatch(expected: Int, actual: Int), hashMismatch
+        var errorDescription: String? {
+            switch self {
+            case .invalidURL: return "This catalogue entry has no safe APK download URL."
+            case .unsupportedIntegrity: return "Stride cannot safely verify this entry: a supported SHA-256 checksum is missing."
+            case .http(let code): return "APK download failed (HTTP \(code))."
+            case .emptyFile: return "The repository returned an empty APK file."
+            case .sizeMismatch(let expected, let actual):
+                return "APK size verification failed (expected \(expected) bytes, received \(actual))."
+            case .hashMismatch: return "APK SHA-256 verification failed. The file was not imported."
+            }
         }
     }
 

@@ -6,6 +6,7 @@ struct StrideStoreView: View {
     let panel: Color
     let muted: Color
     @StateObject private var catalog = StrideStoreCatalog()
+    @EnvironmentObject private var library: APKLibraryStore
     @State private var search = ""
     @State private var category = "All"
     @State private var selected: StrideStoreApp?
@@ -116,7 +117,7 @@ struct StrideStoreView: View {
                 }
             }
             .task { if catalog.apps.isEmpty { await catalog.refresh() } }
-            .sheet(item: $selected) { StoreAppDetailSheet(app: $0, accent: accent, panel: panel, muted: muted) }
+            .sheet(item: $selected) { StoreAppDetailSheet(app: $0, accent: accent, panel: panel, muted: muted, catalog: catalog) }
         }.preferredColorScheme(.dark)
     }
 }
@@ -146,14 +147,37 @@ private struct StoreAppDetailSheet: View {
                     detail("Download size", app.apkSize.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? "Unknown")
                     Text(app.summary).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
                     Text(app.description).font(.system(size: 11)).foregroundStyle(muted).lineSpacing(3)
-                    if let url = app.downloadURL {
-                        Link(destination: url) {
-                            Label("Open repository APK", systemImage: "arrow.down.circle.fill")
-                                .font(.system(size: 13, weight: .bold)).foregroundStyle(.black)
-                                .frame(maxWidth: .infinity).padding(13).background(accent, in: Capsule())
+                    if app.downloadURL != nil {
+                        Button {
+                            guard !isInstalling else { return }
+                            isInstalling = true
+                            installError = nil
+                            installComplete = false
+                            Task {
+                                do {
+                                    try await catalog.downloadAndImport(app, into: library)
+                                    installComplete = true
+                                } catch {
+                                    installError = error.localizedDescription
+                                }
+                                isInstalling = false
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                if isInstalling { ProgressView().tint(.black) }
+                                else { Image(systemName: installComplete ? "checkmark.circle.fill" : "arrow.down.to.line") }
+                                Text(isInstalling ? "Downloading and importing…" : (installComplete ? "Imported to Library" : "Download & Import APK"))
+                            }
+                            .font(.system(size: 13, weight: .bold)).foregroundStyle(.black)
+                            .frame(maxWidth: .infinity).padding(13).background(accent, in: Capsule())
+                        }.disabled(isInstalling || installComplete)
+                        if let installError {
+                            Text(installError).font(.system(size: 10, weight: .medium)).foregroundStyle(.red)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text("Stride downloads the APK, checks the repository SHA-256 and file size, then validates and imports it into your Library. It does not automatically execute the app.")
+                                .font(.system(size: 10)).foregroundStyle(muted)
                         }
-                        Text("Opens the F-Droid repository APK URL. Stride has not verified the index signature or APK signer/hash. In-app resumable downloads and automatic import are not enabled yet.")
-                            .font(.system(size: 10)).foregroundStyle(muted)
                     }
                     if let source = app.sourceCode, let url = URL(string: source) {
                         Link("Source code", destination: url).font(.system(size: 11, weight: .semibold)).foregroundStyle(accent)
