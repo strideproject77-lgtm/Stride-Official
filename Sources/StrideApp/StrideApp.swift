@@ -21,7 +21,14 @@ struct StrideApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            Group {
+                if #available(iOS 16.0, *) {
+                    ContentView()
+                        .persistentSystemOverlays(.hidden)
+                } else {
+                    ContentView()
+                }
+            }
                 .environmentObject(library)
                 .preferredColorScheme(.dark)
                 .onChange(of: scenePhase) { phase in
