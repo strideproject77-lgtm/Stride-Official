@@ -128,6 +128,11 @@ private struct StoreAppDetailSheet: View {
     let panel: Color
     let muted: Color
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var library: APKLibraryStore
+    @ObservedObject var catalog: StrideStoreCatalog
+    @State private var isInstalling = false
+    @State private var installError: String?
+    @State private var installComplete = false
     var body: some View {
         NavigationView {
             ScrollView {
