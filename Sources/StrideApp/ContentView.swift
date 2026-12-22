@@ -80,6 +80,7 @@ struct ContentView: View {
                                 onDelete: { pendingDelete = $0 },
                                 onImport: { showingImporter = true },
                                 onSettings: { selectedTab = 3 },
+                                onStore: { selectedTab = 2 },
                                 onExitHomeScreen: { homeExperience = "classic"; selectedTab = 0 }
                             )
                         } else {

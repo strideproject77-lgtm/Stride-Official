@@ -12,6 +12,7 @@ struct StrideIOSHomeScreen: View {
     let onDelete: (ImportedAPK) -> Void
     let onImport: () -> Void
     let onSettings: () -> Void
+    let onStore: () -> Void
     let onExitHomeScreen: () -> Void
 
     @AppStorage("stride.iosHome.wallpaper") private var wallpaper = "aurora"
@@ -376,6 +377,9 @@ struct StrideIOSHomeScreen: View {
                 } label: {
                     Label("Choose Wallpaper", systemImage: "photo")
                 }
+                Button(action: onStore) {
+                    Label("Stride Store", systemImage: "storefront")
+                }
                 Button(action: onSettings) {
                     Label("Stride Settings", systemImage: "gearshape")
                 }
@@ -424,6 +428,9 @@ struct StrideIOSHomeScreen: View {
             Menu {
                 Button(action: onImport) {
                     Label("Add App", systemImage: "plus")
+                }
+                Button(action: onStore) {
+                    Label("Stride Store", systemImage: "storefront")
                 }
                 Button(action: onSettings) {
                     Label("Stride Settings", systemImage: "gearshape")
