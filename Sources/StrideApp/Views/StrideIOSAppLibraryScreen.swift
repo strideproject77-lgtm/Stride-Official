@@ -121,7 +121,8 @@ struct StrideIOSAppLibraryScreen: View {
             ScrollViewReader { proxy in
                 ZStack(alignment: .trailing) {
                     ScrollView(showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 18) {
+                        VStack(alignment: .leading, spacing: 17) {
+                            appLibraryHeading
                             topBar
                             if isSearching {
                                 searchResults
@@ -153,6 +154,25 @@ struct StrideIOSAppLibraryScreen: View {
     }
 
     // MARK: Top bar
+
+    private var appLibraryHeading: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("App Library")
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                Spacer()
+                Text("\(packages.count) APPS")
+                    .font(.system(size: 9, weight: .heavy))
+                    .tracking(1.2)
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+            Text(isSearching ? "Search all imported apps" : "Everything you have installed in Stride")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.white.opacity(0.68))
+        }
+        .padding(.top, 8)
+    }
 
     private var topBar: some View {
         HStack(spacing: 10) {
