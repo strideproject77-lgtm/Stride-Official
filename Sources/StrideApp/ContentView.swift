@@ -11,6 +11,7 @@ struct ContentView: View {
     @State private var quickLaunchPackagePath: String?
     @State private var selectedTab = 0
     @AppStorage("stride.homeExperience") private var homeExperience = "classic"
+    @AppStorage("stride.multitasking.backgroundPolicy") private var backgroundRuntimePolicy = "pause"
     @AppStorage("stride.iosHome.wallpaper") private var iosHomeWallpaper = "iphone"
     @State private var importError: String?
     @State private var importAlertTitle = "Import failed"
@@ -492,6 +493,19 @@ struct ContentView: View {
                 .background(panel, in: RoundedRectangle(cornerRadius: 16))
                 .overlay(RoundedRectangle(cornerRadius: 16).stroke(line, lineWidth: 1))
 
+                VStack(alignment: .leading, spacing: 11) {
+                    Text("MULTITASKING").font(.system(size: 10, weight: .heavy)).tracking(1.3).foregroundStyle(muted)
+                    Picker("When Stride enters background", selection: $backgroundRuntimePolicy) {
+                        Text("Keep session").tag("keep")
+                        Text("Pause guest").tag("pause")
+                        Text("Close guest").tag("close")
+                    }.pickerStyle(.segmented)
+                    Text(backgroundPolicyDescription).font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
+                    Label("Use the in-app App Switcher, pause/resume controls and a movable floating guest window while a game is running.", systemImage: "rectangle.3.group")
+                        .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
+                }.padding(13).background(panel, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(line, lineWidth: 1))
+
                 settingsAction("Appearance & Colors", detail: "Accent color and app background", symbol: "paintpalette") {
                     showingAppearancePage = true
                 }
@@ -556,6 +570,14 @@ struct ContentView: View {
             .padding(.bottom, 28)
         }
         .background(gamingBackdrop)
+    }
+
+    private var backgroundPolicyDescription: String {
+        switch backgroundRuntimePolicy {
+        case "keep": return "Keep the guest frame scheduler active; iOS may still suspend Stride in the background."
+        case "close": return "Safely release the guest runtime when Stride enters the background."
+        default: return "Stop guest frame pumping in the background and resume when Stride becomes active."
+        }
     }
 
     private func settingsAction(_ title: String, detail: String, symbol: String, action: @escaping () -> Void) -> some View {
@@ -1135,6 +1157,12 @@ private struct APKDetailSheet: View {
     @State private var showingSessionLogs = false
     @State private var showingPackageAnalysis = false
     @State private var showingExecutionScreen = false
+    @State private var showingAppSwitcher = false
+    @State private var isRuntimePaused = false
+    @State private var isFloatingGuestWindow = false
+    @State private var floatingWindowOffset = CGSize.zero
+    @State private var floatingWindowScale: CGFloat = 0.72
+    @AppStorage("stride.multitasking.backgroundPolicy") private var backgroundRuntimePolicy = "pause"
     @State private var didAutoLaunch = false
     @State private var isExecutionChromeHidden = false
     @State private var launchTask: Task<Void, Never>?
@@ -1599,11 +1627,21 @@ private struct APKDetailSheet: View {
             guard showingExecutionScreen else { return }
             switch phase {
             case .active:
-                appendSessionLog("[HOST] Stride returned to foreground; retaining the existing guest runtime session")
+                appendSessionLog("[HOST] Stride returned to foreground")
+                if backgroundRuntimePolicy == "pause", isRuntimePaused { resumeGuestFramePump() }
             case .inactive:
                 appendSessionLog("[HOST] Stride became inactive; guest session is retained")
             case .background:
-                appendSessionLog("[HOST] Stride entered background; iOS may suspend guest execution, but Stride will not close or relaunch the session on return")
+                switch backgroundRuntimePolicy {
+                case "close":
+                    appendSessionLog("[HOST] Background policy=close; releasing guest session")
+                    closeExecutionSession()
+                case "keep":
+                    appendSessionLog("[HOST] Background policy=keep; scheduler retained; iOS may still suspend Stride")
+                default:
+                    appendSessionLog("[HOST] Background policy=pause; stopping guest frame pump until foreground")
+                    pauseGuestFramePump()
+                }
             @unknown default:
                 appendSessionLog("[HOST] Host scene phase changed; guest session remains retained")
             }
@@ -1619,12 +1657,51 @@ private struct APKDetailSheet: View {
             ZStack(alignment: .top) {
                 Color.black
 
-                guestFramebufferSurface
-                    .frame(width: viewport.size.width, height: viewport.size.height)
-                    .overlay {
-                        guestTouchSurface
-                            .frame(width: viewport.size.width, height: viewport.size.height)
-                    }
+                if isFloatingGuestWindow {
+                    VStack {
+                        Spacer(minLength: 30)
+                        HStack {
+                            Spacer(minLength: 18)
+                            VStack(spacing: 0) {
+                                HStack {
+                                    Text(item.displayName).font(.system(size: 10, weight: .bold)).lineLimit(1)
+                                    Spacer()
+                                    Button { isFloatingGuestWindow = false; floatingWindowOffset = .zero } label: {
+                                        Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .bold))
+                                    }.buttonStyle(.plain)
+                                }.padding(9).background(.ultraThinMaterial)
+                                guestFramebufferSurface.frame(height: max(190, viewport.size.height * 0.34))
+                                    .clipShape(RoundedRectangle(cornerRadius: 15))
+                                    .onTapGesture { isFloatingGuestWindow = false; floatingWindowOffset = .zero }
+                                Slider(value: $floatingWindowScale, in: 0.55...0.95)
+                                    .tint(accent).padding(.horizontal, 12).padding(.vertical, 5)
+                            }
+                            .frame(width: viewport.size.width * floatingWindowScale)
+                            .background(Color.black.opacity(0.92), in: RoundedRectangle(cornerRadius: 18))
+                            .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.2), lineWidth: 1))
+                            .offset(floatingWindowOffset)
+                            .gesture(DragGesture().onChanged { floatingWindowOffset = $0.translation })
+                            Spacer(minLength: 18)
+                        }
+                        Spacer()
+                    }.transition(.scale.combined(with: .opacity))
+                } else {
+                    guestFramebufferSurface.frame(width: viewport.size.width, height: viewport.size.height)
+                        .overlay { guestTouchSurface.frame(width: viewport.size.width, height: viewport.size.height) }
+                }
+                if isRuntimePaused {
+                    VStack(spacing: 10) {
+                        Image(systemName: "pause.circle.fill").font(.system(size: 38))
+                        Text("Guest paused").font(.system(size: 16, weight: .bold))
+                        Button("Resume") { resumeGuestFramePump() }
+                            .font(.system(size: 13, weight: .bold)).padding(.horizontal, 18).padding(.vertical, 9)
+                            .background(accent, in: Capsule()).foregroundStyle(.black)
+                    }.padding(22).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+                        .transition(.opacity)
+                }
+                if showingAppSwitcher {
+                    appSwitcherOverlay.transition(.opacity.combined(with: .scale(scale: 0.96))).zIndex(100)
+                }
 
                 if let slow = slowRunAlert {
                     VStack {
@@ -1660,6 +1737,18 @@ private struct APKDetailSheet: View {
                 if !isExecutionChromeHidden {
                     VStack(spacing: 6) {
                         HStack(spacing: 6) {
+                            Button { showingAppSwitcher = true } label: {
+                                Image(systemName: "rectangle.3.group").font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.white).frame(minWidth: 40, minHeight: 44)
+                            }.buttonStyle(.plain).accessibilityLabel("Open Stride App Switcher")
+                            Button { isFloatingGuestWindow.toggle(); floatingWindowOffset = .zero } label: {
+                                Image(systemName: isFloatingGuestWindow ? "arrow.up.left.and.arrow.down.right" : "macwindow")
+                                    .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white).frame(minWidth: 40, minHeight: 44)
+                            }.buttonStyle(.plain).accessibilityLabel("Toggle floating guest window")
+                            Button { isRuntimePaused ? resumeGuestFramePump() : pauseGuestFramePump() } label: {
+                                Image(systemName: isRuntimePaused ? "play.fill" : "pause.fill")
+                                    .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white).frame(minWidth: 40, minHeight: 44)
+                            }.buttonStyle(.plain).accessibilityLabel(isRuntimePaused ? "Resume guest" : "Pause guest")
                             Button { closeExecutionSession() } label: {
                                 HStack(spacing: 5) {
                                     Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
@@ -1744,6 +1833,74 @@ private struct APKDetailSheet: View {
         }
     }
 
+    private var appSwitcherOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.72).ignoresSafeArea().onTapGesture {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { showingAppSwitcher = false }
+            }
+            VStack(spacing: 18) {
+                HStack {
+                    Text("APP SWITCHER").font(.system(size: 11, weight: .heavy)).tracking(1.4)
+                    Spacer()
+                    Button { withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { showingAppSwitcher = false } } label: {
+                        Image(systemName: "xmark").font(.system(size: 12, weight: .bold))
+                            .frame(width: 32, height: 32).background(Color.white.opacity(0.13), in: Circle())
+                    }.buttonStyle(.plain)
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        APKIconView(data: item.iconData, accent: accent, size: 38)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.displayName).font(.system(size: 15, weight: .bold)).lineLimit(1)
+                            Text(isRuntimePaused ? "Paused" : executionStatusText).font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
+                        }
+                        Spacer()
+                        Circle().fill(isRuntimePaused ? Color.orange : Color.green).frame(width: 8, height: 8)
+                    }
+                    guestFramebufferSurface.frame(height: 300).clipShape(RoundedRectangle(cornerRadius: 18))
+                        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.15), lineWidth: 1))
+                    HStack(spacing: 9) {
+                        Button { showingAppSwitcher = false; isFloatingGuestWindow = true } label: {
+                            Label("Float", systemImage: "macwindow").frame(maxWidth: .infinity).frame(height: 42)
+                                .background(raised, in: Capsule())
+                        }.buttonStyle(.plain)
+                        Button {
+                            showingAppSwitcher = false
+                            if isRuntimePaused { resumeGuestFramePump() }
+                        } label: {
+                            Label("Resume", systemImage: "play.fill").frame(maxWidth: .infinity).frame(height: 42)
+                                .background(accent, in: Capsule()).foregroundStyle(.black)
+                        }.buttonStyle(.plain)
+                    }
+                    Button(role: .destructive) {
+                        showingAppSwitcher = false
+                        closeExecutionSession()
+                    } label: {
+                        Label("Close guest app", systemImage: "xmark.circle")
+                            .font(.system(size: 12, weight: .semibold)).foregroundStyle(.red)
+                            .frame(maxWidth: .infinity).padding(.top, 5)
+                    }.buttonStyle(.plain)
+                }.padding(16).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 26).stroke(Color.white.opacity(0.18), lineWidth: 1))
+            }.padding(.horizontal, 22)
+        }.foregroundStyle(.white).preferredColorScheme(.dark)
+    }
+
+    private func pauseGuestFramePump() {
+        guard !isRuntimePaused else { return }
+        frameScheduler?.stop()
+        isRuntimePaused = true
+        guestTouchActive = false
+        appendSessionLog("[MULTITASKING] Guest frame pump paused; session retained")
+    }
+
+    private func resumeGuestFramePump() {
+        guard isRuntimePaused, executionResult != nil else { return }
+        isRuntimePaused = false
+        frameScheduler?.start()
+        appendSessionLog("[MULTITASKING] Guest frame pump resumed; existing session retained")
+    }
+
     private func closeExecutionSession() {
         launchTask?.cancel()
         launchTask = nil
@@ -1763,6 +1920,10 @@ private struct APKDetailSheet: View {
         guestFramebufferWidth = 0
         guestFramebufferHeight = 0
         showingExecutionScreen = false
+        showingAppSwitcher = false
+        isRuntimePaused = false
+        isFloatingGuestWindow = false
+        floatingWindowOffset = .zero
         isExecutionChromeHidden = false
         executionResult?.session.close()
         executionResult = nil
