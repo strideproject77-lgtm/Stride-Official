@@ -9,8 +9,13 @@ struct StrideStoreApp: Identifiable, Hashable {
     let apkSize: Int?
     var id: String { packageName }
     var downloadURL: URL? {
-        guard let apkName, !apkName.contains(".."), !apkName.hasPrefix("/") else { return nil }
-        return URL(string: "https://f-droid.org/repo/\(apkName)")
+        guard let apkName,
+              !apkName.isEmpty,
+              !apkName.contains(".."),
+              apkName.lowercased().hasSuffix(".apk"),
+              apkName.rangeOfCharacter(from: CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-").inverted) == nil,
+              let repositoryURL = URL(string: "https://f-droid.org/repo/") else { return nil }
+        return repositoryURL.appendingPathComponent(apkName)
     }
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }

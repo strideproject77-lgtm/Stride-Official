@@ -33,6 +33,16 @@ struct StrideStoreView: View {
                 }.padding(12).background(panel, in: RoundedRectangle(cornerRadius: 13))
                     .padding(.horizontal, 15).padding(.top, 10)
 
+                HStack(alignment: .top, spacing: 9) {
+                    Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
+                    Text("Catalogue signature and APK signer are not verified by Stride yet. Check the publisher before installing downloaded files.")
+                        .font(.system(size: 10, weight: .medium)).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }.padding(11).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 11))
+                    .padding(.horizontal, 15).padding(.top, 9)
+
                 HStack(spacing: 9) {
                     Image(systemName: "magnifyingglass").foregroundStyle(muted)
                     TextField("Search apps and games", text: $search).font(.system(size: 14)).tint(accent)
@@ -70,7 +80,7 @@ struct StrideStoreView: View {
                     ScrollView {
                         LazyVStack(spacing: 9) {
                             HStack {
-                                Text("LIVE OPEN-SOURCE CATALOGUE").font(.system(size: 9, weight: .heavy))
+                                Text("F-DROID CATALOGUE · NOT SIGNATURE-VERIFIED").font(.system(size: 9, weight: .heavy))
                                     .tracking(1).foregroundStyle(muted)
                                 Spacer()
                                 Text("\(results.count) APPS").font(.system(size: 9, weight: .bold)).foregroundStyle(accent)
@@ -142,7 +152,7 @@ private struct StoreAppDetailSheet: View {
                                 .font(.system(size: 13, weight: .bold)).foregroundStyle(.black)
                                 .frame(maxWidth: .infinity).padding(13).background(accent, in: Capsule())
                         }
-                        Text("Download opens the verified repository file URL. In-app resumable downloads and automatic import are not enabled in this batch.")
+                        Text("Opens the F-Droid repository APK URL. Stride has not verified the index signature or APK signer/hash. In-app resumable downloads and automatic import are not enabled yet.")
                             .font(.system(size: 10)).foregroundStyle(muted)
                     }
                     if let source = app.sourceCode, let url = URL(string: source) {
