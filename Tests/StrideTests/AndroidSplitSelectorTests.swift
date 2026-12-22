@@ -159,7 +159,7 @@ final class AndroidSplitSelectorTests: XCTestCase {
             item("config.en.apk", language: "en"),
             item("config.fr.apk", language: "fr")
         ]
-        XCTAssertEqual(try run(values).selectedArchivePaths, try run(values.reversed()).selectedArchivePaths)
+        XCTAssertEqual(try run(values).selectedArchivePaths, try run(Array(values.reversed())).selectedArchivePaths)
     }
 
     func testCurrentProfileMapsDeviceLocaleAndABI() {

@@ -158,7 +158,7 @@ struct AndroidSplitSelector {
         if split.language != nil { return .language }
         let value = "\(split.splitID ?? "") \(split.archivePath) \(split.componentType ?? "")".lowercased()
             .replacingOccurrences(of: "_", with: "-")
-        if ["arm64-v8a","armeabi-v7a","x86-64","x86"].contains(where: value.contains) { return .abi }
+        if ["arm64-v8a","armeabi-v7a","x86-64","x86"].contains(where: { value.contains($0) }) { return .abi }
         if densities.contains(where: { value.contains($0.0) }) || value.contains("nodpi") { return .density }
         if value.contains("config.") || value.contains("locale") || value.contains("language") { return .language }
         if (split.componentType ?? "").lowercased().contains("feature") { return .feature }
