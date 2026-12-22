@@ -31,16 +31,63 @@ struct GuestFrameUpdate {
     let framebuffer: (data: Data, width: Int, height: Int)?
 }
 
+/// Keeps process-wide host devices alive while at least one guest owns them.
+/// The Rust audio and sensor FFI endpoints are process-global, so one guest closing
+/// must never stop devices still needed by another retained guest.
+private enum GuestHostResourceCoordinator {
+    private static let lock = NSLock()
+    private static var activeLeases = 0
+
+    static func acquire() -> GuestHostResourceLease {
+        lock.lock()
+        defer { lock.unlock() }
+        if activeLeases == 0 {
+            GuestSensorFeed.shared.start()
+            GuestAudioOutput.shared.start()
+        }
+        activeLeases += 1
+        return GuestHostResourceLease()
+    }
+
+    static func release() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeLeases > 0 else { return }
+        activeLeases -= 1
+        if activeLeases == 0 {
+            GuestSensorFeed.shared.stop()
+            GuestAudioOutput.shared.stop()
+        }
+    }
+}
+
+final class GuestHostResourceLease: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isReleased = false
+
+    func release() {
+        lock.lock()
+        guard !isReleased else { lock.unlock(); return }
+        isReleased = true
+        lock.unlock()
+        GuestHostResourceCoordinator.release()
+    }
+
+    deinit { release() }
+}
+
 /// Owns the Rust runtime beyond the one-shot launch call. The handle is
 /// released only when the user closes the app session or the result is discarded.
 final class APKRuntimeSession: @unchecked Sendable {
     private let lock = NSLock()
     private let workerQueue = DispatchQueue(label: "com.strideproject.stride.guest-runtime", qos: .userInteractive)
     private var runtime: OpaquePointer?
+    private var hostResourceLease: GuestHostResourceLease?
     private var lastCopiedGuestFrameCount: UInt64 = 0
 
-    init(runtime: OpaquePointer) {
+    init(runtime: OpaquePointer, hostResourceLease: GuestHostResourceLease) {
         self.runtime = runtime
+        self.hostResourceLease = hostResourceLease
     }
 
     func dispatchTouch(action: Int32, x: Float, y: Float) -> Bool {
@@ -192,9 +239,9 @@ final class APKRuntimeSession: @unchecked Sendable {
         defer { lock.unlock() }
         guard let runtime else { return }
         self.runtime = nil
-        GuestSensorFeed.shared.stop()
-        GuestAudioOutput.shared.stop()
         stride_runtime_destroy(runtime)
+        hostResourceLease?.release()
+        hostResourceLease = nil
     }
 
     deinit {
@@ -503,13 +550,17 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
             onLog("[FATAL] Rust runtime creation returned null")
             throw RuntimeExecutionError.runtimeInitializationFailed
         }
-        // Host devices the guest may use: accelerometer feed (must be declared before guest code runs) and audio output.
-        GuestSensorFeed.shared.start()
-        GuestAudioOutput.shared.start()
+        // Host devices are process-wide FFI endpoints. A lease keeps them alive
+        // until this guest closes, without allowing one session to stop another's I/O.
+        let hostResourceLease = GuestHostResourceCoordinator.acquire()
         var runtimeOwnershipTransferred = false
+        var hostResourcesTransferred = false
         defer {
             if !runtimeOwnershipTransferred {
                 stride_runtime_destroy(runtime)
+            }
+            if !hostResourcesTransferred {
+                hostResourceLease.release()
             }
         }
         // One runtime serves both modes; only native ARM64 execution differs. The JIT capability
@@ -821,8 +872,9 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
         // Transfer ownership to the UI so the Rust heap, class loader, graphics
         // surface and input queue are not destroyed when this launch function returns.
         // This retains runtime state; it does not yet imply a guest instruction scheduler.
-        let session = APKRuntimeSession(runtime: runtime)
+        let session = APKRuntimeSession(runtime: runtime, hostResourceLease: hostResourceLease)
         runtimeOwnershipTransferred = true
+        hostResourcesTransferred = true
         onLog("[INFO] Runtime handle retained after lifecycle dispatch")
         onLog("[INFO] Runtime session retained; host display-link will pump queued guest input and refresh the guest surface")
         return APKExecutionResult(
