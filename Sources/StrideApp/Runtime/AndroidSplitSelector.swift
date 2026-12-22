@@ -49,7 +49,10 @@ enum AndroidSplitSelectionError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .missingBase: return "Package must contain exactly one base APK."
-        case .unsupportedABI(let available, let supported): return "No compatible ABI split is available. Package ABIs: \(available.joined(separator: \", \")); device ABIs: \(supported.joined(separator: \", \" ))."
+        case .unsupportedABI(let available, let supported):
+            let packageABIs = available.joined(separator: ", ")
+            let deviceABIs = supported.joined(separator: ", ")
+            return "No compatible ABI split is available. Package ABIs: \(packageABIs); device ABIs: \(deviceABIs)."
         case .duplicatePath(let path): return "Duplicate component path: \(path)"
         case .duplicateID(let id): return "Duplicate split identifier: \(id)"
         case .unsafePath(let path): return "Unsafe component path: \(path)"
