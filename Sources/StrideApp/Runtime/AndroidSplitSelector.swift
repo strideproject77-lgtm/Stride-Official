@@ -39,6 +39,7 @@ struct AndroidSplitSelection: Equatable {
 
 enum AndroidSplitSelectionError: LocalizedError, Equatable {
     case missingBase
+    case unsupportedABI([String], [String])
     case duplicatePath(String)
     case duplicateID(String)
     case unsafePath(String)
@@ -48,6 +49,7 @@ enum AndroidSplitSelectionError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .missingBase: return "Package must contain exactly one base APK."
+        case .unsupportedABI(let available, let supported): return "No compatible ABI split is available. Package ABIs: \(available.joined(separator: \", \")); device ABIs: \(supported.joined(separator: \", \" ))."
         case .duplicatePath(let path): return "Duplicate component path: \(path)"
         case .duplicateID(let id): return "Duplicate split identifier: \(id)"
         case .unsafePath(let path): return "Unsafe component path: \(path)"
@@ -93,9 +95,14 @@ struct AndroidSplitSelector {
         let abiSplits = others.filter { kinds[$0.localPath] == .abi }
         if !abiSplits.isEmpty {
             let winner = profile.supportedABIs.lazy.compactMap { abi in
-                abiSplits.first { normalizedABI($0.abi ?? inferredABI($0)) == abi }
+                abiSplits.filter { normalizedABI($0.abi ?? inferredABI($0)) == normalizedABI(abi) }
+                    .sorted { $0.localPath < $1.localPath }.first
             }.first
-            if let winner {
+            guard let winner else {
+                let available = Array(Set(abiSplits.compactMap { normalizedABI($0.abi ?? inferredABI($0)) })).sorted()
+                throw AndroidSplitSelectionError.unsupportedABI(available, profile.supportedABIs.map { normalizedABI($0) ?? $0 })
+            }
+            {
                 chosen.insert(winner.localPath)
                 reasons[winner.localPath] = "matches preferred device ABI \(winner.abi ?? inferredABI(winner) ?? "unknown")"
             }
@@ -106,7 +113,9 @@ struct AndroidSplitSelector {
 
         let densitySplits = others.filter { kinds[$0.localPath] == .density }
         if let winner = densitySplits.min(by: {
-            densityDistance($0, target: profile.densityDPI) < densityDistance($1, target: profile.densityDPI)
+            let left = densityDistance($0, target: profile.densityDPI)
+            let right = densityDistance($1, target: profile.densityDPI)
+            return left == right ? $0.localPath < $1.localPath : left < right
         }) {
             chosen.insert(winner.localPath)
             reasons[winner.localPath] = "closest available density to \(profile.densityDPI) dpi"
@@ -120,7 +129,7 @@ struct AndroidSplitSelector {
             guard let language = normalizedLanguage(split.language ?? inferredLanguage(split)),
                   let rank = languageRank(language, preferences: profile.languageTags) else { return nil }
             return (split, rank)
-        }.sorted { $0.1 < $1.1 }
+        }.sorted { $0.1 == $1.1 ? $0.0.localPath < $1.0.localPath : $0.1 < $1.1 }
         if let winner = ranked.first {
             chosen.insert(winner.0.localPath)
             reasons[winner.0.localPath] = "matches device locale preference (rank \(winner.1))"
@@ -159,7 +168,8 @@ struct AndroidSplitSelector {
         let value = "\(split.splitID ?? "") \(split.archivePath) \(split.componentType ?? "")".lowercased()
             .replacingOccurrences(of: "_", with: "-")
         if ["arm64-v8a","armeabi-v7a","x86-64","x86"].contains(where: { value.contains($0) }) { return .abi }
-        if densities.contains(where: { value.contains($0.0) }) || value.contains("nodpi") { return .density }
+        if value.contains("nodpi") { return .universal }
+        if densities.contains(where: { value.contains($0.0) }) { return .density }
         if value.contains("config.") || value.contains("locale") || value.contains("language") { return .language }
         if (split.componentType ?? "").lowercased().contains("feature") { return .feature }
         if (split.componentType ?? "").lowercased().contains("universal") { return .universal }
@@ -200,7 +210,7 @@ struct AndroidSplitSelector {
     }
     private func inferredABI(_ split: AndroidPackageComponent) -> String? {
         let value = "\(split.splitID ?? "") \(split.archivePath)".lowercased().replacingOccurrences(of: "_", with: "-")
-        return ["arm64-v8a","armeabi-v7a","x86-64","x86"].first(where: value.contains)
+        return ["arm64-v8a","armeabi-v7a","x86_64","x86"].first(where: value.contains)
     }
     private func inferredLanguage(_ split: AndroidPackageComponent) -> String? {
         guard let id = split.splitID?.lowercased(), id.hasPrefix("config.") else { return nil }
@@ -219,7 +229,6 @@ struct AndroidSplitSelector {
     }
     private func densityDistance(_ split: AndroidPackageComponent, target: Int) -> Int {
         let raw = (split.density ?? inferredDensity(split)).lowercased()
-        if raw == "nodpi" { return 0 }
         return abs((Int(raw) ?? densities.first(where: { $0.0 == raw })?.1 ?? target) - target)
     }
     private func inferredDensity(_ split: AndroidPackageComponent) -> String {

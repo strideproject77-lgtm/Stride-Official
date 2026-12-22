@@ -44,6 +44,39 @@ final class AndroidSplitSelectorTests: XCTestCase {
         XCTAssertFalse(result.selectedArchivePaths.contains("config.armeabi_v7a.apk"))
     }
 
+    func testUnsupportedABIIsRejectedInsteadOfSilentlyDroppingNativeCode() {
+        let incompatible = AndroidSplitDeviceProfile(supportedABIs: ["arm64-v8a"], densityDPI: 480, languageTags: ["en"], sdkVersion: 34)
+        XCTAssertThrowsError(try selector.select(components: [
+            item("base.apk", base: true), item("config.x86_64.apk", id: "config.x86_64")
+        ], profile: incompatible)) { error in
+            guard case AndroidSplitSelectionError.unsupportedABI(let available, let supported) = error else {
+                return XCTFail("Expected an explicit unsupported ABI error, got: \\(error)")
+            }
+            XCTAssertEqual(available, ["x86_64"])
+            XCTAssertEqual(supported, ["arm64-v8a"])
+        }
+    }
+
+    func testX8664ABIUsesCanonicalAndroidIdentifier() throws {
+        let x86Profile = AndroidSplitDeviceProfile(supportedABIs: ["x86_64"], densityDPI: 480, languageTags: ["en"], sdkVersion: 34)
+        let result = try selector.select(components: [
+            item("base.apk", base: true), item("config.x86_64.apk", id: "config.x86_64")
+        ], profile: x86Profile)
+        XCTAssertTrue(result.selectedArchivePaths.contains("config.x86_64.apk"))
+    }
+
+    func testNoDPIAssetsAreRetainedAlongsideBestDensitySplit() throws {
+        let result = try run([
+            item("base.apk", base: true),
+            item("config.nodpi.apk", density: "nodpi"),
+            item("config.xxhdpi.apk", density: "xxhdpi"),
+            item("config.xhdpi.apk", density: "xhdpi")
+        ])
+        XCTAssertTrue(result.selectedArchivePaths.contains("config.nodpi.apk"))
+        XCTAssertTrue(result.selectedArchivePaths.contains("config.xxhdpi.apk"))
+        XCTAssertFalse(result.selectedArchivePaths.contains("config.xhdpi.apk"))
+    }
+
     func testExplicitABIMetadataWinsOverNameGuess() throws {
         let result = try run([
             item("renamed.apk", abi: "arm64-v8a"),
