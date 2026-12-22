@@ -382,6 +382,27 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
         var packageArchives: [Archive] = [archive]
         var packageArchiveNames = [url.lastPathComponent]
         let componentsURL = url.deletingLastPathComponent().appendingPathComponent("components", isDirectory: true)
+        let componentIndexURL = url.deletingLastPathComponent().appendingPathComponent("components.json")
+        let splitSelection: AndroidSplitSelection?
+        if FileManager.default.fileExists(atPath: componentIndexURL.path) {
+            do {
+                let data = try Data(contentsOf: componentIndexURL)
+                let components = try JSONDecoder().decode([AndroidPackageComponent].self, from: data)
+                let profile = AndroidSplitDeviceProfile.current()
+                let selection = try AndroidSplitSelector().select(components: components, profile: profile)
+                splitSelection = selection
+                for line in selection.logLines { onLog(line) }
+                onLog("[SPLIT] Profile ABI=\(profile.supportedABIs.joined(separator: ",")) density=\(profile.densityDPI)dpi locale=\(profile.languageTags.joined(separator: ","))")
+                onLog("[SPLIT] Selected \(selection.selected.count)/\(components.count) components")
+            } catch {
+                onLog("[ERROR] Split index/selection failed: \(error.localizedDescription)")
+                throw RuntimeExecutionError.manifestError("Android split selection failed: \(error.localizedDescription)")
+            }
+        } else {
+            splitSelection = nil
+            onLog("[WARN] components.json missing; legacy package uses all-splits fallback")
+        }
+        let selectedPaths = splitSelection?.selectedArchivePaths
         let splitURLs: [URL] = {
             guard let enumerator = FileManager.default.enumerator(
                 at: componentsURL,
@@ -390,8 +411,14 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
             ) else { return [] }
             var found: [URL] = []
             for case let candidate as URL in enumerator where candidate.pathExtension.lowercased() == "apk" {
-                let isRegularFile = (try? candidate.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
-                if isRegularFile { found.append(candidate) }
+                let regular = (try? candidate.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
+                guard regular else { continue }
+                let relative = candidate.path.replacingOccurrences(of: componentsURL.path + "/", with: "")
+                if let selectedPaths, !selectedPaths.contains(relative) {
+                    onLog("[SPLIT] Skip incompatible component archive: \(relative)")
+                    continue
+                }
+                found.append(candidate)
             }
             return found.sorted {
                 let left = $0.path.replacingOccurrences(of: componentsURL.path + "/", with: "")
@@ -399,6 +426,14 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
                 return left.localizedStandardCompare(right) == .orderedAscending
             }
         }()
+        if let splitSelection {
+            let expected = Set(splitSelection.selected.filter { !$0.isBase }.map(\.archivePath))
+            let actual = Set(splitURLs.map { $0.path.replacingOccurrences(of: componentsURL.path + "/", with: "") })
+            let missing = expected.subtracting(actual)
+            guard missing.isEmpty else {
+                throw RuntimeExecutionError.manifestError("Selected split archives are missing: \(missing.sorted().joined(separator: ", "))")
+            }
+        }
         for splitURL in splitURLs {
             try Task.checkCancellation()
             if let splitArchive = Archive(url: splitURL, accessMode: .read) {
