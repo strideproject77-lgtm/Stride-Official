@@ -666,18 +666,34 @@ pub fn run_aarch64_with_trap_handler<F>(
 where
     F: FnMut(u16, &mut Arm64Cpu, &mut GuestMemory) -> Result<(), Arm64Error>,
 {
-    let result = run_aarch64_with_trap_handler_inner(cpu, memory, code_start, instruction_budget, None, trap_handler);
-    if let Err(error) = &result {
-        let pc = cpu.pc.wrapping_sub(4);
-        let word = memory.fetch_instruction(pc).map(|w| format!("{:#010x}", w)).unwrap_or_else(|_| "unreadable".into());
-        let region = memory.describe_region_of(pc).unwrap_or_else(|| "no mapped region contains pc".into());
-        let detail = memory.peek_fault().unwrap_or_else(|| "no memory fault recorded".into());
-        memory.record_fault(format!(
-            "{:?} [{}] at pc={:#x} insn={} region=[{}] | {} | x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x29={:#x} lr={:#x} sp={:#x}",
-            error, error.label(), pc, word, region, detail, cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[8], cpu.x[29], cpu.x[30], cpu.sp
-        ));
-    }
+    let mut trace = ExecTrace::default();
+    let result = run_aarch64_with_trap_handler_inner(cpu, memory, code_start, instruction_budget, None, trap_handler, &mut trace);
+    if let Err(error) = &result { report_fault(error, cpu, memory, &trace); }
     result
+}
+
+
+/// Last executed instructions of one interpreter run, kept so a failure report names the real
+/// instruction sequence instead of guessing from the program counter.
+#[derive(Default)]
+struct ExecTrace { ring: [(u64, u32); 16], count: u64 }
+
+fn report_fault(error: &Arm64Error, cpu: &Arm64Cpu, memory: &GuestMemory, trace: &ExecTrace) {
+    // Read the original fault detail first: probing memory below must not replace it.
+    let detail = memory.peek_fault().unwrap_or_else(|| "no memory fault recorded".into());
+    let (last_pc, last_word) = if trace.count > 0 { trace.ring[((trace.count - 1) & 15) as usize] } else { (cpu.pc, 0) };
+    let region_of = |address: u64| memory.describe_region_of(address).unwrap_or_else(|| "unmapped".into());
+    let shown = trace.count.min(16);
+    let mut history = String::new();
+    for i in 0..shown {
+        let (pc, word) = trace.ring[((trace.count - shown + i) & 15) as usize];
+        history.push_str(&format!("{:#x}:{:08x} ", pc, word));
+    }
+    memory.record_fault(format!(
+        "{:?} [{}] last_insn_pc={:#x} insn={:#010x} region=[{}] next_pc={:#x} next_region=[{}] | {} | x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x29={:#x} lr={:#x} lr_region=[{}] sp={:#x} | last{}: {}",
+        error, error.label(), last_pc, last_word, region_of(last_pc), cpu.pc, region_of(cpu.pc), detail,
+        cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[8], cpu.x[29], cpu.x[30], region_of(cpu.x[30]), cpu.sp, shown, history.trim_end()
+    ));
 }
 
 /// Execute a native function with an explicit top-level return address.
@@ -693,19 +709,11 @@ pub fn run_aarch64_with_return_trap<F>(
 where
     F: FnMut(u16, &mut Arm64Cpu, &mut GuestMemory) -> Result<(), Arm64Error>,
 {
+    let mut trace = ExecTrace::default();
     let result = run_aarch64_with_trap_handler_inner(
-        cpu, memory, code_start, instruction_budget, Some(return_address), trap_handler,
+        cpu, memory, code_start, instruction_budget, Some(return_address), trap_handler, &mut trace,
     );
-    if let Err(error) = &result {
-        let pc = cpu.pc.wrapping_sub(4);
-        let word = memory.fetch_instruction(pc).map(|w| format!("{:#010x}", w)).unwrap_or_else(|_| "unreadable".into());
-        let region = memory.describe_region_of(pc).unwrap_or_else(|| "no mapped region contains pc".into());
-        let detail = memory.peek_fault().unwrap_or_else(|| "no memory fault recorded".into());
-        memory.record_fault(format!(
-            "{:?} [{}] at pc={:#x} insn={} region=[{}] | {} | x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x29={:#x} lr={:#x} sp={:#x}",
-            error, error.label(), pc, word, region, detail, cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[8], cpu.x[29], cpu.x[30], cpu.sp
-        ));
-    }
+    if let Err(error) = &result { report_fault(error, cpu, memory, &trace); }
     result
 }
 
@@ -716,6 +724,7 @@ fn run_aarch64_with_trap_handler_inner<F>(
     instruction_budget: u64,
     return_address: Option<u64>,
     mut trap_handler: F,
+    trace: &mut ExecTrace,
 ) -> Result<Arm64RunReport, Arm64Error>
 where
     F: FnMut(u16, &mut Arm64Cpu, &mut GuestMemory) -> Result<(), Arm64Error>,
@@ -744,6 +753,8 @@ where
         if cpu.pc & 3 != 0 { return Err(Arm64Error::MisalignedProgramCounter); }
         let instruction = memory.fetch_instruction(cpu.pc)?;
         let current_pc = cpu.pc;
+        trace.ring[(trace.count & 15) as usize] = (current_pc, instruction);
+        trace.count += 1;
         let next_pc = current_pc.checked_add(4).ok_or(Arm64Error::AddressOverflow)?;
         cpu.pc = next_pc;
         cpu.instructions_executed = cpu.instructions_executed.saturating_add(1);
@@ -943,7 +954,7 @@ where
             let rt2 = (instruction >> 10) & 0x1F;
             let rt = instruction & 0x1F;
             let base = read_reg(cpu, rn, true, true)?;
-            let address = if mode == 3 { base.checked_add_signed(immediate).ok_or(Arm64Error::AddressOverflow)? } else { base };
+            let address = if mode != 1 { base.checked_add_signed(immediate).ok_or(Arm64Error::AddressOverflow)? } else { base };
             let second = address.checked_add(width).ok_or(Arm64Error::AddressOverflow)?;
             if load {
                 let first_value = if is_64 { memory.read_u64(address)? } else { memory.read_u32(address)? as u64 };
@@ -1547,6 +1558,40 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn signed_offset_pair_prologue_and_epilogue_use_the_offset() {
+        // sub sp,sp,#0x40 ; stp x29,x30,[sp,#0x20] ; stp x20,x19,[sp,#0x30] ; movz x29,#5 ; movz x30,#7 ;
+        // ldp x20,x19,[sp,#0x30] ; ldp x29,x30,[sp,#0x20] ; add sp,sp,#0x40 ; ret
+        let code = [0xD10103FFu32, 0xA9027BFD, 0xA9034FF4, 0xD28000A9, 0xD28000FE, 0xA9434FF4, 0xA9427BFD, 0x910103FF, 0xD65F03C0];
+        let mut memory = words(0x1000, &code);
+        memory.configure_heap(0x1000).unwrap();
+        let ret = 0x1000 + 9 * 4;
+        let mut cpu = Arm64Cpu::default();
+        cpu.sp = 0x1000 + 9 * 4 + 0x800;
+        cpu.x[29] = 0xAAAA; cpu.x[30] = ret; cpu.x[19] = 0x19; cpu.x[20] = 0x20;
+        let original_sp = cpu.sp;
+        let report = run_aarch64_with_return_trap(&mut cpu, &mut memory, 0x1000, ret, 100, |_, _, _| Ok(())).unwrap();
+        assert_eq!(report.stop_reason, Arm64StopReason::Halted);
+        assert_eq!((cpu.x[29], cpu.x[30], cpu.x[19], cpu.x[20], cpu.sp), (0xAAAA, ret, 0x19, 0x20, original_sp));
+        // The pair really landed at sp+0x20 (not at sp+0).
+        assert_eq!(memory.read_u64(original_sp - 0x40 + 0x20).unwrap(), 0xAAAA);
+        assert_eq!(memory.read_u64(original_sp - 0x40 + 0x28).unwrap(), ret);
+    }
+
+    #[test]
+    fn fault_report_keeps_original_detail_and_names_last_instructions() {
+        // ret with x30 = 0x18 (unmapped): the report must name next_pc=0x18 and the executed ret.
+        let mut memory = words(0x1000, &[0xD65F03C0]);
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[30] = 0x18;
+        let err = run_aarch64_with_return_trap(&mut cpu, &mut memory, 0x1000, 0x2000, 10, |_, _, _| Ok(())).unwrap_err();
+        let fault = memory.peek_fault().unwrap();
+        assert!(fault.contains("last_insn_pc=0x1000 insn=0xd65f03c0"), "{fault}");
+        assert!(fault.contains("next_pc=0x18"), "{fault}");
+        assert!(fault.contains("0x1000:d65f03c0"), "{fault}");
+        let _ = err;
+    }
+
     fn words(base: u64, code: &[u32]) -> GuestMemory {
         let bytes = code.iter().flat_map(|word| word.to_le_bytes()).collect();
         GuestMemory::from_bytes(base, bytes).unwrap()
@@ -1839,7 +1884,7 @@ mod tests {
         let error = run_aarch64(&mut cpu, &mut memory, 0x2000, 8).unwrap_err();
         assert_eq!(error, Arm64Error::MemoryOutOfBounds);
         let fault = memory.peek_fault().expect("fault recorded");
-        assert!(fault.contains("MemoryOutOfBounds [MEMORY_OUT_OF_BOUNDS] at pc=0x2000 insn=0xf9400020"), "fault header: {fault}");
+        assert!(fault.contains("MemoryOutOfBounds [MEMORY_OUT_OF_BOUNDS] last_insn_pc=0x2000 insn=0xf9400020"), "fault header: {fault}");
         assert!(fault.contains("region=["), "region missing in: {fault}");
         assert!(fault.contains("read of 8 byte(s) at 0x9000"), "access detail missing in: {fault}");
         assert!(fault.contains("x1=0x9000"), "registers missing in: {fault}");
@@ -1895,7 +1940,7 @@ mod tests {
         let fault = memory.peek_fault().expect("fault recorded");
         assert!(fault.contains("[PROCESS_ABI_CALL_FAILED]"), "label missing in: {fault}");
         assert!(fault.contains("Bionic ABI call 85 failed"), "reason missing in: {fault}");
-        assert!(fault.contains("at pc=0x2400"), "pc missing in: {fault}");
+        assert!(fault.contains("last_insn_pc=0x2400"), "pc missing in: {fault}");
     }
 
     #[test]
