@@ -1051,12 +1051,10 @@ where
             continue;
         }
 
-        // Conditional select family: CSEL, CSINC, CSINV and CSNEG.
-        if instruction & 0x1FE0_0C00 == 0x1A80_0000 {
+        // Conditional select family: CSEL, CSINC, CSINV and CSNEG (S=0; op = bit 30, op2 = bit 10).
+        if instruction & 0x3FE0_0800 == 0x1A80_0000 {
             let is_64 = instruction >> 31 != 0;
-            let op = (instruction >> 29) & 0x3;
-            let op2 = (instruction >> 10) & 0x3;
-            if op != 0 { return Err(Arm64Error::UnsupportedInstruction(instruction)); }
+            let variant = (((instruction >> 30) & 1) << 1) | ((instruction >> 10) & 1);
             let rm = (instruction >> 16) & 0x1F;
             let cond = (instruction >> 12) & 0xF;
             let rn = (instruction >> 5) & 0x1F;
@@ -1065,12 +1063,11 @@ where
                 read_reg(cpu, rn, is_64, false)?
             } else {
                 let value = read_reg(cpu, rm, is_64, false)?;
-                match op2 {
+                match variant {
                     0 => value,
                     1 => value.wrapping_add(1),
                     2 => !value,
-                    3 => value.wrapping_neg(),
-                    _ => unreachable!(),
+                    _ => value.wrapping_neg(),
                 }
             };
             write_reg(cpu, rd, selected, is_64, false)?;
@@ -1557,6 +1554,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conditional_select_family_decodes_csinc_csinv_csneg_and_cset() {
+        // cset w0,eq ; csinc x19,x0,xzr,ne ; csneg x1,x2,x3,eq ; csinv x4,x2,x3,eq ; csinc x5,x2,x3,ne
+        let code = [0x1A9F17E0u32, 0x9A9F1413, 0xDA830441, 0xDA830044, 0x9A831445];
+        let mut memory = words(0x1000, &code);
+        let end = 0x1000 + 5 * 4;
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[2] = 100; cpu.x[3] = 7; cpu.x[30] = end;
+        // Z=0: eq is false, ne is true.
+        run_aarch64_with_return_trap(&mut cpu, &mut memory, 0x1000, end, 100, |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(cpu.x[0], 0, "cset w0,eq with Z=0 is 0");
+        assert_eq!(cpu.x[19], 0, "csinc with ne true selects Rn (x0 = 0)");
+        assert_eq!(cpu.x[1], 7u64.wrapping_neg(), "csneg with eq false negates Rm");
+        assert_eq!(cpu.x[4], !7u64, "csinv with eq false inverts Rm");
+        assert_eq!(cpu.x[5], 100, "csinc with ne true selects Rn");
+        // Z=1: eq is true, so cset w0,eq must produce 1 (csinc increments the zero register).
+        let mut cpu = Arm64Cpu::default();
+        cpu.flags.zero = true; cpu.x[2] = 100; cpu.x[3] = 7; cpu.x[30] = end;
+        run_aarch64_with_return_trap(&mut cpu, &mut memory, 0x1000, end, 100, |_, _, _| Ok(())).unwrap();
+        assert_eq!(cpu.x[0], 1, "cset w0,eq with Z=1 is 1");
+        assert_eq!(cpu.x[19], 1, "csinc with ne false yields xzr+1");
+    }
 
     #[test]
     fn signed_offset_pair_prologue_and_epilogue_use_the_offset() {

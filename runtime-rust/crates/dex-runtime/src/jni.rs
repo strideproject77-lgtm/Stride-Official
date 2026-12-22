@@ -1390,6 +1390,49 @@ impl JniNativeRegistry {
             application_info_handler,
         );
 
+// Feature queries. Only features the runtime really provides are reported: touch input, multitouch
+        // and the accelerometer (host-fed). The GL ES version advertised matches the software GLES2 renderer.
+        self.register(
+            "Landroid/content/pm/PackageManager;",
+            "getSystemAvailableFeatures",
+            "()[Landroid/content/pm/FeatureInfo;",
+            |env, _args| {
+                let features: [(Option<&str>, i32); 4] = [
+                    (None, 0x0002_0000),
+                    (Some("android.hardware.touchscreen"), 0),
+                    (Some("android.hardware.touchscreen.multitouch"), 0),
+                    (Some("android.hardware.sensor.accelerometer"), 0),
+                ];
+                let array = env.heap.allocate_array("[Landroid/content/pm/FeatureInfo;", features.len() as i32)
+                    .map_err(|e| format!("{e:?}"))?;
+                for (index, (name, gl)) in features.iter().enumerate() {
+                    let info = env.heap.allocate_instance("Landroid/content/pm/FeatureInfo;").map_err(|e| format!("{e:?}"))?;
+                    if let Some(name) = name {
+                        let text = env.new_string_utf(name)?;
+                        env.set_object_field(info, "name", Value::Object(text))?;
+                    }
+                    env.set_object_field(info, "reqGlEsVersion", Value::Int(*gl))?;
+                    env.set_object_field(info, "flags", Value::Int(0))?;
+                    env.heap.set_array_element(array, index as i32, Value::Object(info)).map_err(|e| format!("{e:?}"))?;
+                }
+                Ok(Some(Value::Object(array)))
+            },
+        );
+        self.register(
+            "Landroid/content/pm/PackageManager;",
+            "hasSystemFeature",
+            "(Ljava/lang/String;)Z",
+            |env, args| {
+                let name = args.get(1).and_then(Value::as_object)
+                    .ok_or("PackageManager.hasSystemFeature name is null")?;
+                let name = env.get_string_utf(name)?.to_owned();
+                let supported = matches!(name.as_str(),
+                    "android.hardware.touchscreen" | "android.hardware.touchscreen.multitouch"
+                    | "android.hardware.sensor.accelerometer");
+                Ok(Some(Value::Int(supported as i32)))
+            },
+        );
+
 // Resolve the current app's manifest-declared launcher entry point.
         // A missing launcher is represented by Java null, matching Android's API.
         self.register(

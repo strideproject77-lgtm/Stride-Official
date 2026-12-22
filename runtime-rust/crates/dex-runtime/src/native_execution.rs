@@ -1436,7 +1436,13 @@ impl NativeGuestImage {
         cpu.flags = Default::default();
         cpu.halted = false;
         cpu.pc = target;
-        cpu.sp = self.stack_top;
+        // Isolated images have no Bionic TLS block, but NDK code reads TPIDR_EL0 (stack-protector
+        // canary at TP+0x28, errno, ...). Reserve a zeroed TLS block above the stack pointer so those
+        // reads hit mapped memory of *this* image rather than a stale or null thread pointer.
+        let tls_block = self.stack_top.saturating_sub(0x400);
+        let _ = self.memory.fill(tls_block, 0x400, 0);
+        cpu.tpidr_el0 = tls_block;
+        cpu.sp = self.stack_top.saturating_sub(0x800);
         cpu.x[30] = 0;
         Self::prepare_aapcs64_arguments(cpu, arguments)?;
         let jni_state = &mut self.jni_state;

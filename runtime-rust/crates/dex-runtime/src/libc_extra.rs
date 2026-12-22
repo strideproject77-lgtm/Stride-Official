@@ -100,6 +100,12 @@ pub const EXTRA_ABI: &[(&str, &[T], T)] = &[
     ("pthread_equal", &[U, U], I), ("pthread_attr_init", &[P], I), ("pthread_attr_destroy", &[P], I),
     ("pthread_attr_setstacksize", &[P, U], I), ("pthread_attr_getstacksize", &[P, P], I),
     ("pthread_attr_setdetachstate", &[P, I], I), ("pthread_attr_getdetachstate", &[P, P], I),
+    ("pthread_attr_getguardsize", &[P, P], I), ("pthread_attr_setguardsize", &[P, U], I),
+    ("pthread_attr_getstack", &[P, P, P], I), ("pthread_attr_setstack", &[P, P, U], I),
+    ("pthread_attr_getschedpolicy", &[P, P], I), ("pthread_attr_setschedpolicy", &[P, I], I),
+    ("pthread_attr_getschedparam", &[P, P], I), ("pthread_attr_setschedparam", &[P, P], I),
+    ("pthread_attr_getscope", &[P, P], I), ("pthread_attr_setscope", &[P, I], I),
+    ("pthread_attr_getinheritsched", &[P, P], I), ("pthread_attr_setinheritsched", &[P, I], I),
     // --- non-local jumps ---
     ("setjmp", &[P], I), ("_setjmp", &[P], I), ("sigsetjmp", &[P, I], I),
     ("longjmp", &[P, I], U), ("_longjmp", &[P, I], U), ("siglongjmp", &[P, I], U),
@@ -843,8 +849,56 @@ pub fn call(
         "pthread_attr_init" => {
             memory.fill(int(0), 56, 0).map_err(err("pthread_attr_init"))?;
             memory.write_u64(int(0) + 16, 1024 * 1024).map_err(err("pthread_attr_init"))?; // default stack
+            memory.write_u64(int(0) + 24, 4096).map_err(err("pthread_attr_init"))?; // default guard size
             ok(0)
         }
+        // Bionic pthread_attr_t layout: flags u32 @0, stack_base @8, stack_size @16, guard_size @24,
+        // sched_policy i32 @32, sched_priority i32 @36.
+        "pthread_attr_getguardsize" => {
+            let size = memory.read_u64(int(0) + 24).map_err(err("pthread_attr_getguardsize"))?;
+            memory.write_u64(int(1), size).map_err(err("pthread_attr_getguardsize"))?;
+            ok(0)
+        }
+        "pthread_attr_setguardsize" => {
+            memory.write_u64(int(0) + 24, int(1)).map_err(err("pthread_attr_setguardsize"))?;
+            ok(0)
+        }
+        "pthread_attr_getstack" => {
+            let base = memory.read_u64(int(0) + 8).map_err(err("pthread_attr_getstack"))?;
+            let size = memory.read_u64(int(0) + 16).map_err(err("pthread_attr_getstack"))?;
+            memory.write_u64(int(1), base).map_err(err("pthread_attr_getstack"))?;
+            memory.write_u64(int(2), size).map_err(err("pthread_attr_getstack"))?;
+            ok(0)
+        }
+        "pthread_attr_setstack" => {
+            if int(2) < 16 * 1024 { return ok(EINVAL); }
+            memory.write_u64(int(0) + 8, int(1)).map_err(err("pthread_attr_setstack"))?;
+            memory.write_u64(int(0) + 16, int(2)).map_err(err("pthread_attr_setstack"))?;
+            ok(0)
+        }
+        "pthread_attr_getschedpolicy" => {
+            let policy = memory.read_u32(int(0) + 32).map_err(err("pthread_attr_getschedpolicy"))?;
+            memory.write_u32(int(1), policy).map_err(err("pthread_attr_getschedpolicy"))?;
+            ok(0)
+        }
+        "pthread_attr_setschedpolicy" => {
+            memory.write_u32(int(0) + 32, i32_arg(1) as u32).map_err(err("pthread_attr_setschedpolicy"))?;
+            ok(0)
+        }
+        "pthread_attr_getschedparam" => {
+            let priority = memory.read_u32(int(0) + 36).map_err(err("pthread_attr_getschedparam"))?;
+            memory.write_u32(int(1), priority).map_err(err("pthread_attr_getschedparam"))?;
+            ok(0)
+        }
+        "pthread_attr_setschedparam" => {
+            let priority = memory.read_u32(int(1)).map_err(err("pthread_attr_setschedparam"))?;
+            memory.write_u32(int(0) + 36, priority).map_err(err("pthread_attr_setschedparam"))?;
+            ok(0)
+        }
+        "pthread_attr_getscope" => { memory.write_u32(int(1), 0).map_err(err("pthread_attr_getscope"))?; ok(0) } // PTHREAD_SCOPE_SYSTEM
+        "pthread_attr_setscope" => ok(if i32_arg(1) == 0 { 0 } else { EINVAL }),
+        "pthread_attr_getinheritsched" => { memory.write_u32(int(1), 0).map_err(err("pthread_attr_getinheritsched"))?; ok(0) } // PTHREAD_INHERIT_SCHED
+        "pthread_attr_setinheritsched" => ok(if i32_arg(1) == 0 || i32_arg(1) == 1 { 0 } else { EINVAL }),
         "pthread_attr_destroy" => ok(0),
         "pthread_attr_setstacksize" => {
             if int(1) < 16 * 1024 { return ok(EINVAL); }
