@@ -102,10 +102,8 @@ struct AndroidSplitSelector {
                 let available = Array(Set(abiSplits.compactMap { normalizedABI($0.abi ?? inferredABI($0)) })).sorted()
                 throw AndroidSplitSelectionError.unsupportedABI(available, profile.supportedABIs.map { normalizedABI($0) ?? $0 })
             }
-            {
-                chosen.insert(winner.localPath)
-                reasons[winner.localPath] = "matches preferred device ABI \(winner.abi ?? inferredABI(winner) ?? "unknown")"
-            }
+            chosen.insert(winner.localPath)
+            reasons[winner.localPath] = "matches preferred device ABI \(winner.abi ?? inferredABI(winner) ?? "unknown")"
             for split in abiSplits where split.localPath != winner?.localPath {
                 reasons[split.localPath] = "ABI split is not selected for this device"
             }
@@ -206,10 +204,16 @@ struct AndroidSplitSelector {
     }
 
     private func normalizedABI(_ value: String?) -> String? {
-        value?.lowercased().replacingOccurrences(of: "_", with: "-")
+        guard let value else { return nil }
+        switch value.lowercased().replacingOccurrences(of: "-", with: "_") {
+        case "arm64_v8a": return "arm64-v8a"
+        case "armeabi_v7a": return "armeabi-v7a"
+        case "x86_64": return "x86_64"
+        default: return value.lowercased()
+        }
     }
     private func inferredABI(_ split: AndroidPackageComponent) -> String? {
-        let value = "\(split.splitID ?? "") \(split.archivePath)".lowercased().replacingOccurrences(of: "_", with: "-")
+        let value = "\(split.splitID ?? "") \(split.archivePath)".lowercased()
         return ["arm64-v8a","armeabi-v7a","x86_64","x86"].first(where: value.contains)
     }
     private func inferredLanguage(_ split: AndroidPackageComponent) -> String? {
