@@ -1075,6 +1075,8 @@ impl AndroidRuntime {
         Self::register_core_jni(&mut jni, shared_preferences_store.clone(), shared_preferences_editors.clone(), shared_resource_catalog.clone(), pending_intent_queue.clone(), pending_finish_requested.clone(), native_library_ready.clone());
         crate::resource_api::register_resource_api(&mut jni, shared_resource_catalog.clone(), shared_assets.clone());
         Self::register_game_jni(&mut jni);
+        // Real SoundPool/MediaPlayer for package audio (overrides the earlier no-op stubs).
+        crate::media_java::register_media_api(&mut jni, shared_resource_catalog.clone(), shared_assets.clone());
         // Override the old integer-returning Looper stubs with managed object
         // references after generic game JNI registration.
         crate::handler::register_looper_jni(&mut jni, main_looper_ref, pending_runnables.clone());

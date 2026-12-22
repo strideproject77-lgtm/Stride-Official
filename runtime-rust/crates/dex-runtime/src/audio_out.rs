@@ -19,10 +19,23 @@ struct Sink {
     pushed_frames: u64,
     pulled_frames: u64,
     virtual_frames: u64,
+    voices: Vec<Voice>,
+    next_voice: u32,
+}
+
+/// A playing clip (stereo 44.1 kHz) mixed into the output on every pull / clock drain.
+struct Voice {
+    id: u32,
+    frames: std::sync::Arc<Vec<i16>>, // interleaved stereo
+    position: usize,                  // in frames
+    gain: [f32; 2],
+    looping: bool,
+    paused: bool,
 }
 
 static SINK: Mutex<Sink> = Mutex::new(Sink {
     queue: VecDeque::new(), host_attached: false, last_drain: None, pushed_frames: 0, pulled_frames: 0, virtual_frames: 0,
+    voices: Vec::new(), next_voice: 1,
 });
 
 fn sink() -> std::sync::MutexGuard<'static, Sink> { SINK.lock().unwrap_or_else(|p| p.into_inner()) }
@@ -64,6 +77,71 @@ pub fn queued_frames() -> usize { sink().queue.len() / 2 }
 /// Total frames queued / consumed since start (consumed includes clock-emulated consumption).
 pub fn counters() -> (u64, u64) { let s = sink(); (s.pushed_frames, s.pulled_frames + s.virtual_frames) }
 
+/// Converts a clip to 44.1 kHz interleaved stereo for `voice_start`.
+pub fn to_output_format(rate_hz: u32, channels: u32, samples: &[i16]) -> Option<std::sync::Arc<Vec<i16>>> {
+    if rate_hz == 0 || !(1..=2).contains(&channels) { return None; }
+    let ch = channels as usize;
+    let in_frames = samples.len() / ch;
+    let out_frames = ((in_frames as u64 * OUT_RATE as u64) / rate_hz as u64) as usize;
+    let mut out = Vec::with_capacity(out_frames * 2);
+    for o in 0..out_frames {
+        let pos = o as f64 * rate_hz as f64 / OUT_RATE as f64;
+        let i0 = (pos.floor() as usize).min(in_frames.saturating_sub(1));
+        let i1 = (i0 + 1).min(in_frames.saturating_sub(1));
+        let t = (pos - i0 as f64) as f32;
+        for c in 0..2usize {
+            let k = if ch == 2 { c } else { 0 };
+            let a = samples[i0 * ch + k] as f32;
+            let b = samples[i1 * ch + k] as f32;
+            out.push((a + (b - a) * t) as i16);
+        }
+    }
+    Some(std::sync::Arc::new(out))
+}
+
+/// Starts a voice and returns its id. Voices play concurrently and are summed (with saturation)
+/// on top of the FIFO.
+pub fn voice_start(frames: std::sync::Arc<Vec<i16>>, gain: [f32; 2], looping: bool, start_frame: usize) -> u32 {
+    let mut s = sink();
+    let id = s.next_voice;
+    s.next_voice = s.next_voice.wrapping_add(1).max(1);
+    let position = start_frame.min(frames.len() / 2);
+    s.voices.push(Voice { id, frames, position, gain, looping, paused: false });
+    id
+}
+
+pub fn voice_stop(id: u32) { sink().voices.retain(|v| v.id != id); }
+pub fn voice_set_paused(id: u32, paused: bool) { if let Some(v) = sink().voices.iter_mut().find(|v| v.id == id) { v.paused = paused; } }
+pub fn voice_set_gain(id: u32, gain: [f32; 2]) { if let Some(v) = sink().voices.iter_mut().find(|v| v.id == id) { v.gain = gain; } }
+pub fn voice_set_looping(id: u32, looping: bool) { if let Some(v) = sink().voices.iter_mut().find(|v| v.id == id) { v.looping = looping; } }
+/// True while the voice has not finished (paused voices stay active).
+pub fn voice_active(id: u32) -> bool { sink().voices.iter().any(|v| v.id == id) }
+pub fn voice_position(id: u32) -> Option<usize> { sink().voices.iter().find(|v| v.id == id).map(|v| v.position) }
+pub fn voice_seek(id: u32, frame: usize) {
+    if let Some(v) = sink().voices.iter_mut().find(|v| v.id == id) { v.position = frame.min(v.frames.len() / 2); }
+}
+
+/// Adds `frames` of every unpaused voice into `out` (interleaved stereo) and advances them.
+fn mix_voices(s: &mut Sink, out: &mut [i16]) {
+    let frames = out.len() / 2;
+    for voice in s.voices.iter_mut().filter(|v| !v.paused) {
+        let total = voice.frames.len() / 2;
+        if total == 0 { voice.position = 0; continue; }
+        for f in 0..frames {
+            if voice.position >= total {
+                if voice.looping { voice.position = 0; } else { break; }
+            }
+            let at = voice.position * 2;
+            for c in 0..2 {
+                let mixed = out[f * 2 + c] as i32 + (voice.frames[at + c] as f32 * voice.gain[c]) as i32;
+                out[f * 2 + c] = mixed.clamp(-32768, 32767) as i16;
+            }
+            voice.position += 1;
+        }
+    }
+    s.voices.retain(|v| v.looping || v.paused || v.position < v.frames.len() / 2);
+}
+
 /// Host pull: fills `out` (interleaved stereo) with queued frames, silence for the rest.
 /// Returns the number of real frames copied. The first pull marks the host device as attached.
 pub fn pull(out: &mut [i16]) -> usize {
@@ -75,6 +153,7 @@ pub fn pull(out: &mut [i16]) -> usize {
     for slot in out.iter_mut().take(have * 2) { *slot = s.queue.pop_front().unwrap_or(0); }
     for slot in out.iter_mut().skip(have * 2) { *slot = 0; }
     s.pulled_frames += have as u64;
+    mix_voices(&mut s, out);
     have
 }
 
@@ -89,6 +168,11 @@ pub fn drain_by_clock() {
     let drop_frames = frames.min(s.queue.len() / 2);
     s.queue.drain(..drop_frames * 2);
     s.virtual_frames += drop_frames as u64;
+    if !s.voices.is_empty() {
+        // advance voices by the elapsed audio time (output is discarded: no device is attached)
+        let mut scratch = vec![0i16; frames.min(OUT_RATE as usize) * 2];
+        mix_voices(&mut s, &mut scratch);
+    }
 }
 
 #[cfg(test)]
@@ -100,6 +184,7 @@ pub fn reset_for_tests() {
     s.pushed_frames = 0;
     s.pulled_frames = 0;
     s.virtual_frames = 0;
+    s.voices.clear();
 }
 
 #[cfg(test)]
@@ -123,6 +208,38 @@ mod tests {
         let copied = pull(&mut rest);
         assert_eq!(copied, 44_100 - 10);
         assert_eq!(rest[copied * 2], 0);
+    }
+
+    #[test]
+    fn voices_mix_concurrently_loop_finish_and_obey_pause_gain_seek() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_for_tests();
+        let a = to_output_format(44_100, 1, &[1000; 10]).unwrap();
+        let b = to_output_format(44_100, 2, &[200, -200, 200, -200, 200, -200, 200, -200]).unwrap();
+        assert_eq!(a.len(), 20);
+        let va = voice_start(a, [1.0, 1.0], false, 0);
+        let vb = voice_start(b, [0.5, 0.5], true, 0);
+        let mut out = [0i16; 16];
+        pull(&mut out); // 8 frames
+        assert_eq!(&out[0..4], &[1100, 900, 1100, 900]);
+        assert!(voice_active(va) && voice_active(vb));
+        assert_eq!(voice_position(va), Some(8));
+        pull(&mut out); // va ends after 2 more frames, vb loops forever
+        assert!(!voice_active(va));
+        assert_eq!(&out[0..4], &[1100, 900, 1100, 900]);
+        assert_eq!(&out[4..6], &[100, -100]);
+        voice_set_paused(vb, true);
+        pull(&mut out);
+        assert!(out.iter().all(|v| *v == 0));
+        voice_set_paused(vb, false);
+        voice_set_looping(vb, false);
+        voice_seek(vb, 3);
+        pull(&mut out);
+        assert_eq!(&out[0..2], &[100, -100]);
+        assert!(!voice_active(vb), "non-looping voice finishes");
+        let vc = voice_start(to_output_format(44_100, 1, &[100; 4]).unwrap(), [1.0, 1.0], false, 0);
+        voice_stop(vc);
+        assert!(!voice_active(vc));
     }
 
     #[test]

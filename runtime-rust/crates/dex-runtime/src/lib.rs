@@ -54,6 +54,7 @@ pub mod cocos2dx;
 pub mod audio;
 pub mod audio_mixer;
 pub mod audio_out;
+pub mod media_java;
 pub mod opensl;
 pub mod sensors;
 pub mod vorbis;
