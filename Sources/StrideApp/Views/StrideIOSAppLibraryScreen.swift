@@ -117,7 +117,6 @@ struct StrideIOSAppLibraryScreen: View {
             // The Home Screen wallpaper stays visible behind this page; blur and dim it the way
             // iOS does for the App Library.
             Rectangle().fill(.ultraThinMaterial).ignoresSafeArea()
-            Color.black.opacity(0.18).ignoresSafeArea()
 
             ScrollViewReader { proxy in
                 ZStack(alignment: .trailing) {

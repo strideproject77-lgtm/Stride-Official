@@ -79,16 +79,14 @@ struct ContentView: View {
                                 },
                                 onDelete: { pendingDelete = $0 },
                                 onImport: { showingImporter = true },
-                                onSettings: { selectedTab = 3 },
-                                onStore: { selectedTab = 2 },
+                                onSettings: { selectedTab = 2 },
+                                onStore: { selectedTab = 1 },
                                 onExitHomeScreen: { homeExperience = "classic"; selectedTab = 0 }
                             )
                         } else {
                             home.transition(.opacity)
                         }
                     } else if selectedTab == 1 {
-                        libraryView.transition(.opacity)
-                    } else if selectedTab == 2 {
                         StrideStoreView(accent: accent, background: background, panel: panel, muted: muted)
                             .transition(.opacity)
                     } else {
@@ -200,8 +198,8 @@ struct ContentView: View {
             if isImporting {
                 ProgressView().tint(accent).frame(width: 38, height: 38)
             } else {
-                headerIcon("magnifyingglass", label: "Search games") { selectedTab = 1 }
-                headerIcon("gearshape", label: "Settings") { selectedTab = 3 }
+                headerIcon("magnifyingglass", label: "Search games") { selectedTab = 0 }
+                headerIcon("gearshape", label: "Settings") { selectedTab = 2 }
             }
         }
         .padding(.horizontal, 22)
@@ -221,39 +219,59 @@ struct ContentView: View {
         .accessibilityLabel(label)
     }
 
+    /// The single Stride Library surface replaces the former duplicate Home + Library tabs.
     private var home: some View {
         ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 23) {
+            VStack(alignment: .leading, spacing: 22) {
                 featuredCard
-                HStack {
-                    HStack(spacing: 10) {
-                        RoundedRectangle(cornerRadius: 2).fill(accent).frame(width: 5, height: 30)
-                            .shadow(color: accent.opacity(0.8), radius: 8)
-                        Text(searchText.isEmpty ? "All Games" : "Search Results")
-                            .font(.system(size: 23, weight: .bold, design: .rounded)).foregroundStyle(.white)
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(searchText.isEmpty ? "YOUR LIBRARY" : "SEARCH RESULTS")
+                            .font(.system(size: 10, weight: .heavy)).tracking(1.5).foregroundStyle(muted)
+                        Text(searchText.isEmpty ? "All apps" : "Matching apps")
+                            .font(.system(size: 25, weight: .bold, design: .rounded)).foregroundStyle(.white)
                     }
                     Spacer()
-                    Text("\(filteredPackages.count)").font(.system(size: 12, weight: .bold)).foregroundStyle(accent)
+                    Text("\(filteredPackages.count)")
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 13).padding(.vertical, 8)
+                        .background(accent.opacity(0.12), in: Capsule())
                 }
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(muted)
+                    TextField("Search apps and games", text: $searchText)
+                        .font(.system(size: 14)).tint(accent).autocorrectionDisabled()
+                    if !searchText.isEmpty {
+                        Button { searchText = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(muted)
+                        }.buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 15).frame(height: 48)
+                .background(panel, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 15).stroke(line, lineWidth: 1))
                 if filteredPackages.isEmpty { homeEmptyState } else { appIconGrid(filteredPackages) }
-            }.padding(.horizontal, 20).padding(.top, 4)
-        }.background(gamingBackdrop)
+            }
+            .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 30)
+        }
+        .background(gamingBackdrop)
     }
 
     private var featuredCard: some View {
         ZStack(alignment: .leading) {
             RoundedRectangle(cornerRadius: 22)
                 .fill(Color(red: 0.075, green: 0.075, blue: 0.09))
-            if let featured = recentlyPlayedPackages.first ?? library.packages.first {
+            if let featured = recentlyPlayedPackages.first {
                 HStack(spacing: 14) {
                     VStack(alignment: .leading, spacing: 9) {
-                        Text("FEATURED GAME")
+                        Text("LAST PLAYED")
                             .font(.system(size: 9, weight: .heavy)).tracking(1.5)
                             .foregroundStyle(accent)
                         Text(featured.displayName)
                             .font(.system(size: 22, weight: .bold, design: .rounded))
                             .foregroundStyle(.white).lineLimit(2)
-                        Text(recentlyPlayedPackages.isEmpty ? "Ready in your library" : "Recently played")
+                        Text(lastPlayedLabel(for: featured))
                             .font(.system(size: 11)).foregroundStyle(.white.opacity(0.65))
                         Button { selectedPackage = featured } label: {
                             Text("View Game").font(.system(size: 11, weight: .bold))
@@ -527,7 +545,7 @@ struct ContentView: View {
                 }
                 settingsAction("Recently Played", detail: recentlyPlayedPackages.first?.displayName ?? "No recent games yet", symbol: "clock.arrow.circlepath") {
                     if let recent = recentlyPlayedPackages.first { selectedPackage = recent }
-                    else { selectedTab = 1 }
+                    else { selectedTab = 0 }
                 }
                 settingsAction("About Stride", detail: "Project information and version", symbol: "info.circle") {
                     showingAbout = true
@@ -743,10 +761,9 @@ struct ContentView: View {
 
     private var tabBar: some View {
         HStack(spacing: 0) {
-            tab("house.fill", title: "Home", index: 0)
-            tab("square.grid.2x2.fill", title: "Library", index: 1)
-            tab("storefront.fill", title: "Store", index: 2)
-            tab("gearshape", title: "Settings", index: 3)
+            tab("square.grid.2x2.fill", title: "Library", index: 0)
+            tab("storefront.fill", title: "Store", index: 1)
+            tab("gearshape", title: "Settings", index: 2)
         }
         .padding(.top, 8).padding(.bottom, 5)
         .background(Color(red: 0.025, green: 0.025, blue: 0.035))
