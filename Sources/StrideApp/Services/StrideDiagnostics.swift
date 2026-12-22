@@ -175,7 +175,8 @@ final class StrideDiagnostics: ObservableObject {
             let folder = documentsURL.appendingPathComponent("StrideLogs/Sessions", isDirectory: true)
             try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
             let safeName = apkName.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
-            let file = folder.appendingPathComponent("\(safeName.prefix(72))-\(sessionID.prefix(8)).log")
+            let apkFingerprint = apkURL.flatMap { sha256(of: $0) }?.prefix(12) ?? "unknown"
+            let file = folder.appendingPathComponent("\(safeName.prefix(60))-\(apkFingerprint)-\(sessionID.prefix(8)).log")
             _ = fileManager.createFile(atPath: file.path, contents: nil)
             sessionHandle = try FileHandle(forWritingTo: file)
             sessionFileURL = file
@@ -193,6 +194,7 @@ final class StrideDiagnostics: ObservableObject {
             "app_build": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown",
             "ios_version": UIDevice.current.systemVersion,
             "apk_path": apkURL?.path ?? "",
+            "apk_sha256": apkURL.flatMap { sha256(of: $0) } ?? "Unavailable",
             "session_log_path": sessionFileURL?.path ?? "",
             "package_format": packageFormat,
             "split_paths": splitAPKURLs.map(\.path).joined(separator: "\n")
@@ -348,7 +350,8 @@ final class StrideDiagnostics: ObservableObject {
             }
             let stamp = ISO8601DateFormatter().string(from: sessionStartedAt)
             let safeName = apkName.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
-            let url = reportsFolder.appendingPathComponent("\(safeName)-\(sessionID.prefix(8))-Diagnostic-Report.txt")
+            let apkFingerprint = sha256(of: apkURL)?.prefix(12) ?? "unknown"
+            let url = reportsFolder.appendingPathComponent("\(safeName.prefix(60))-\(apkFingerprint)-\(sessionID.prefix(8))-Diagnostic-Report.txt")
 
             var report = """
             STRIDE COMPLETE DIAGNOSTIC REPORT

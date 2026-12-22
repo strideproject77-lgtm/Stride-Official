@@ -873,11 +873,16 @@ struct StrideLauncherIcon: View {
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format)
 
         if coverage > 0.82 {
-            // Preserve full-canvas artwork dimensions and repair any transparent corner
-            // by compositing the original image over white instead of shrinking it.
-            return renderer.image { _ in
-                UIColor.white.setFill()
-                UIRectFill(CGRect(x: 0, y: 0, width: side, height: side))
+            // Preserve full-canvas icon artwork at its original dimensions. Do not
+            // paint a white square behind it: transparent rounded corners remain
+            // transparent and the launcher's squircle mask handles the outer edge.
+            let transparentFormat = UIGraphicsImageRendererFormat()
+            transparentFormat.scale = 1
+            transparentFormat.opaque = false
+            let transparentRenderer = UIGraphicsImageRenderer(
+                size: CGSize(width: side, height: side), format: transparentFormat
+            )
+            return transparentRenderer.image { _ in
                 source.draw(in: CGRect(x: 0, y: 0, width: side, height: side))
             }
         }
