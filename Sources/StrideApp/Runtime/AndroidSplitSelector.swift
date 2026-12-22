@@ -104,7 +104,7 @@ struct AndroidSplitSelector {
             }
             chosen.insert(winner.localPath)
             reasons[winner.localPath] = "matches preferred device ABI \(winner.abi ?? inferredABI(winner) ?? "unknown")"
-            for split in abiSplits where split.localPath != winner?.localPath {
+            for split in abiSplits where split.localPath != winner.localPath {
                 reasons[split.localPath] = "ABI split is not selected for this device"
             }
         }
