@@ -79,7 +79,7 @@ struct ContentView: View {
                                 },
                                 onDelete: { pendingDelete = $0 },
                                 onImport: { showingImporter = true },
-                                onSettings: { selectedTab = 2 },
+                                onSettings: { selectedTab = 3 },
                                 onExitHomeScreen: { homeExperience = "classic"; selectedTab = 0 }
                             )
                         } else {
@@ -87,6 +87,9 @@ struct ContentView: View {
                         }
                     } else if selectedTab == 1 {
                         libraryView.transition(.opacity)
+                    } else if selectedTab == 2 {
+                        StrideStoreView(accent: accent, background: background, panel: panel, muted: muted)
+                            .transition(.opacity)
                     } else {
                         settingsView.transition(.opacity)
                     }
@@ -197,7 +200,7 @@ struct ContentView: View {
                 ProgressView().tint(accent).frame(width: 38, height: 38)
             } else {
                 headerIcon("magnifyingglass", label: "Search games") { selectedTab = 1 }
-                headerIcon("gearshape", label: "Settings") { selectedTab = 2 }
+                headerIcon("gearshape", label: "Settings") { selectedTab = 3 }
             }
         }
         .padding(.horizontal, 22)
@@ -741,7 +744,8 @@ struct ContentView: View {
         HStack(spacing: 0) {
             tab("house.fill", title: "Home", index: 0)
             tab("square.grid.2x2.fill", title: "Library", index: 1)
-            tab("gearshape", title: "Settings", index: 2)
+            tab("storefront.fill", title: "Store", index: 2)
+            tab("gearshape", title: "Settings", index: 3)
         }
         .padding(.top, 8).padding(.bottom, 5)
         .background(Color(red: 0.025, green: 0.025, blue: 0.035))
