@@ -466,110 +466,124 @@ struct ContentView: View {
 
     private var settingsView: some View {
         ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 18) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("SETTINGS")
-                        .font(.system(size: 25, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-                    Text("Manage appearance, diagnostics and Stride.")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(muted)
-                }
-
-                VStack(alignment: .leading, spacing: 9) {
-                    Text("DEFAULT EXECUTION MODE")
-                        .font(.system(size: 10, weight: .heavy)).tracking(1.3).foregroundStyle(muted)
-                    Picker("Default mode", selection: $defaultExecutionModeRaw) {
-                        ForEach(StrideExecutionMode.allCases) { mode in
-                            Text(mode.shortTitle).tag(mode.rawValue)
+            VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Settings").font(.system(size: 31, weight: .bold, design: .rounded)).foregroundStyle(.white)
+                            Text("Personalize Stride and manage your runtime.").font(.system(size: 12, weight: .medium)).foregroundStyle(muted)
                         }
+                        Spacer()
+                        Image(systemName: "slider.horizontal.3").font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(accent).frame(width: 48, height: 48)
+                            .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 16))
                     }
-                    .pickerStyle(.menu)
-                    .tint(accent)
-                    Text(StrideExecutionMode.fromStored(defaultExecutionModeRaw)?.detail ?? StrideExecutionMode.jitless.detail)
-                        .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
+                    HStack(spacing: 8) {
+                        Label("\(library.packages.count) imported apps", systemImage: "square.grid.2x2")
+                        Spacer()
+                        Text("STRIDE").font(.system(size: 9, weight: .heavy)).tracking(1.5).foregroundStyle(accent)
+                    }.font(.system(size: 10, weight: .semibold)).foregroundStyle(muted).padding(.top, 5)
                 }
-                .padding(13)
-                .background(panel, in: RoundedRectangle(cornerRadius: 16))
-                .overlay(RoundedRectangle(cornerRadius: 16).stroke(line, lineWidth: 1))
+                .padding(17)
+                .background(LinearGradient(colors: [accent.opacity(0.18), panel, panel], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 22).stroke(line, lineWidth: 1))
 
-                VStack(alignment: .leading, spacing: 11) {
-                    Text("MULTITASKING").font(.system(size: 10, weight: .heavy)).tracking(1.3).foregroundStyle(muted)
-                    Picker("When Stride enters background", selection: $backgroundRuntimePolicy) {
-                        Text("Keep session").tag("keep")
-                        Text("Pause guest").tag("pause")
-                        Text("Close guest").tag("close")
-                    }.pickerStyle(.segmented)
-                    Text(backgroundPolicyDescription).font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
-                    Label("Use the in-app App Switcher, pause/resume controls and a movable floating guest window while a game is running.", systemImage: "rectangle.3.group")
-                        .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
-                }.padding(13).background(panel, in: RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(line, lineWidth: 1))
+                settingsSectionTitle("RUNTIME", subtitle: "How Android apps are launched")
+                VStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 9) {
+                        Text("DEFAULT EXECUTION MODE").font(.system(size: 9, weight: .heavy)).tracking(1.2).foregroundStyle(muted)
+                        Picker("Default mode", selection: $defaultExecutionModeRaw) {
+                            ForEach(StrideExecutionMode.allCases) { mode in Text(mode.shortTitle).tag(mode.rawValue) }
+                        }.pickerStyle(.menu).tint(accent)
+                        Text(StrideExecutionMode.fromStored(defaultExecutionModeRaw)?.detail ?? StrideExecutionMode.jitless.detail)
+                            .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
+                    }.padding(15)
+                    Rectangle().fill(line).frame(height: 1).padding(.leading, 15)
+                    VStack(alignment: .leading, spacing: 11) {
+                        HStack {
+                            Label("Background behavior", systemImage: "rectangle.on.rectangle")
+                                .font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                            Spacer()
+                            Text("GUEST APP").font(.system(size: 8, weight: .heavy)).tracking(1).foregroundStyle(accent)
+                        }
+                        Picker("When Stride enters background", selection: $backgroundRuntimePolicy) {
+                            Text("Keep").tag("keep")
+                            Text("Pause").tag("pause")
+                            Text("Close").tag("close")
+                        }.pickerStyle(.segmented)
+                        Text(backgroundPolicyDescription).font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }.padding(15)
+                }
+                .background(panel, in: RoundedRectangle(cornerRadius: 18))
+                .overlay(RoundedRectangle(cornerRadius: 18).stroke(line, lineWidth: 1))
 
-                settingsAction("Appearance & Colors", detail: "Accent color and app background", symbol: "paintpalette") {
+                settingsSectionTitle("PERSONALIZATION", subtitle: "Make Stride feel like your device")
+                settingsAction("Appearance & Colors", detail: "Accent, Pure Black, Midnight and Graphite themes", symbol: "paintpalette.fill") {
                     showingAppearancePage = true
                 }
-                settingsAction("Developer Identity", detail: DeveloperIdentityStore.shared.hasStoredIdentity() ? "PKCS#12 identity stored securely" : "Import a .p12 / .pfx certificate", symbol: "checkmark.shield") {
-                    showingDeveloperIdentityPage = true
-                }
-
-                VStack(alignment: .leading, spacing: 9) {
-                    Text("HOME SCREEN")
-                        .font(.system(size: 10, weight: .heavy)).tracking(1.3).foregroundStyle(muted)
+                VStack(alignment: .leading, spacing: 11) {
+                    Label("Home Screen", systemImage: "house.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
                     Picker("Home Screen", selection: $homeExperience) {
-                        Text("Classic Stride").tag("classic")
-                        Text("iPhone Home").tag("ios")
-                    }
-                    .pickerStyle(.segmented)
+                        Text("Stride").tag("classic")
+                        Text("iPhone").tag("ios")
+                    }.pickerStyle(.segmented)
                     Text(homeExperience == "ios"
-                         ? "Use the iPhone-style launcher. Your existing Stride Home and Library stay available by switching back."
-                         : "Use the original Stride Home and Library interface. Your iPhone-style launcher remains saved.")
+                         ? "iPhone-style launcher is active. Swipe between app pages and App Library."
+                         : "Classic Stride Library is active. Your iPhone-style layout and icon arrangement remain saved.")
                         .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
                     if homeExperience == "ios" {
-                        Picker("Home Screen Wallpaper", selection: $iosHomeWallpaper) {
-                            Text("iPhone Dynamic").tag("iphone")
-                            Text("Dusk").tag("dusk")
-                            Text("Ocean").tag("ocean")
-                            Text("Forest").tag("forest")
-                            Text("Pure Black").tag("black")
+                        HStack {
+                            Text("Wallpaper").font(.system(size: 11, weight: .semibold)).foregroundStyle(muted)
+                            Spacer()
+                            Picker("Wallpaper", selection: $iosHomeWallpaper) {
+                                Text("Dynamic").tag("iphone")
+                                Text("Dusk").tag("dusk")
+                                Text("Ocean").tag("ocean")
+                                Text("Forest").tag("forest")
+                                Text("Black").tag("black")
+                            }.pickerStyle(.menu).tint(accent)
                         }
-                        .pickerStyle(.menu)
-                        .tint(accent)
                     }
+                }.padding(15).background(panel, in: RoundedRectangle(cornerRadius: 18))
+                    .overlay(RoundedRectangle(cornerRadius: 18).stroke(line, lineWidth: 1))
+
+                settingsSectionTitle("DEVELOPER & DIAGNOSTICS", subtitle: "Signing identity and execution evidence")
+                settingsAction("Developer Identity", detail: DeveloperIdentityStore.shared.hasStoredIdentity() ? "PKCS#12 identity stored securely" : "Import a .p12 / .pfx certificate", symbol: "checkmark.shield.fill") {
+                    showingDeveloperIdentityPage = true
                 }
-                .padding(13)
-                .background(panel, in: RoundedRectangle(cornerRadius: 16))
-                .overlay(RoundedRectangle(cornerRadius: 16).stroke(line, lineWidth: 1))
-                settingsAction("Overall Logs", detail: "\(diagnostics.entries.count) app-wide diagnostic events", symbol: "waveform.path") {
-                    showingOverallLogsPage = true
-                }
-                settingsAction("Runtime Status", detail: "Implemented components and work in progress", symbol: "cpu") {
+                settingsAction("Runtime Status", detail: "Implemented components and known limitations", symbol: "cpu") {
                     showingRuntimeStatusPage = true
                 }
+                settingsAction("Overall Logs", detail: "\(diagnostics.entries.count) diagnostic events · copy or export", symbol: "waveform.path") {
+                    showingOverallLogsPage = true
+                }
                 #if STRIDE_DEVELOPER_MODE
-                settingsAction("Developer Mode", detail: "Batch-test imported APKs, view live guest output and copy diagnostic parts", symbol: "hammer") {
+                settingsAction("Developer Mode", detail: "Batch-test APKs and inspect live guest output", symbol: "hammer.fill") {
                     showingDeveloperTestingPage = true
                 }
                 #endif
 
-                Divider().overlay(line)
-
-                settingsAction("Import Android Game", detail: "Add APK, XAPK, APKS or APKM", symbol: "plus.square") {
-                    showingImporter = true
-                }
+                settingsSectionTitle("LIBRARY & APP", subtitle: "Manage imported packages and project details")
+                settingsAction("Import Android Game", detail: "APK, XAPK, APKS or APKM", symbol: "plus.square.fill") { showingImporter = true }
                 settingsAction("Recently Played", detail: recentlyPlayedPackages.first?.displayName ?? "No recent games yet", symbol: "clock.arrow.circlepath") {
-                    if let recent = recentlyPlayedPackages.first { selectedPackage = recent }
-                    else { selectedTab = 0 }
+                    if let recent = recentlyPlayedPackages.first { selectedPackage = recent } else { selectedTab = 0 }
                 }
-                settingsAction("About Stride", detail: "Project information and version", symbol: "info.circle") {
-                    showingAbout = true
-                }
+                settingsAction("About Stride", detail: "Project information and version", symbol: "info.circle.fill") { showingAbout = true }
+                Text("Stride is experimental software. Background execution, Android compatibility and runtime availability remain subject to iOS system limits.")
+                    .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
+                    .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 3).padding(.top, 2)
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 18)
-            .padding(.bottom, 28)
+            .padding(.horizontal, 18).padding(.top, 17).padding(.bottom, 30)
         }
         .background(gamingBackdrop)
+    }
+
+    private func settingsSectionTitle(_ title: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.system(size: 10, weight: .heavy)).tracking(1.35).foregroundStyle(accent)
+            Text(subtitle).font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
+        }.padding(.horizontal, 2).padding(.top, 1)
     }
 
     private var backgroundPolicyDescription: String {
