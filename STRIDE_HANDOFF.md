@@ -2431,10 +2431,16 @@ Status: no native app verified. Swift/iOS builds not run locally.
 - `StrideApp.swift`: `.defersSystemGestures(on: .bottom)` (+ hidden home indicator): first bottom swipe reaches Stride and iOS shows its real indicator, second swipe goes Home. One-time default migration to the iPhone-style Home Screen (`stride.homeExperience = "ios"`, key `stride.defaults.iosHome.v2`); still switchable in Settings.
 - `Views/StrideAppSwitcherView.swift`: iOS-style App Switcher card (material blur backdrop, icon+name header, continuous corner card, follow-finger swipe-up to close by distance or velocity, tap to resume, backdrop tap to dismiss). Replaces the old overlay in `ContentView.appSwitcherOverlay`.
 - `Views/StrideBottomEdgeSwipe.swift`: window-level `UIScreenEdgePanGestureRecognizer(.bottom)`. Short swipe opens the switcher; long swipe (>260 pt or >1600 pt/s) or a swipe while the switcher is open calls `sendGuestToBackground()` (pause + dismiss the execution cover; launching the same app again resumes it via `isGuestInBackground`).
-- Limitation: the guest session state lives in `APKDetailSheet`, so "background" returns to that app's detail screen, not all the way to the Home Screen; keeping a session alive across the whole app needs a session store hoisted above `ContentView`.
+- (Resolved in Update 45) the session now stays alive behind Stride Home.
 - `StrideIconPressStyle`: springy press feedback for Home Screen icons.
 
 ## Update 44 — HUD + onboarding redesign (Swift, NOT compiled locally)
 - `Views/StrideExecutionHUD.swift`: the full-width debug bar in the running-game screen is replaced by two floating glass capsules (status + FPS, tap to expand a telemetry card; controls: switcher, float, pause, keyboard, hide) and a separate red close button. All callbacks map to the existing `ContentView` actions; `executionMetric(_:value:)` in `ContentView` is now unused.
 - `Views/StrideWelcomeView.swift`: rewritten as hero + grouped selection list + pinned Continue bar; same initializer, binding and completion behaviour.
 - Not changed: Settings/Store/Library (already iOS-style from earlier commits), session store hoisting (see Update 43 limitation).
+
+## Update 45 — Settings, Store, session-behind-Home (Swift, NOT compiled locally)
+- Settings (`ContentView.settingsView`) rebuilt as iOS inset-grouped lists (`settingsGroup`, `settingsNavRow`, `settingsIcon`, `settingsDivider`); the wallpaper picker now lists `StrideWallpaperCatalog.all` (it used stale names before). Old `settingsAction`/`settingsSectionTitle` helpers are still present but unused by Settings.
+- Store (`StrideStoreView`) rebuilt App-Store-style: large title, search field, category chips, one trust footnote, grouped rows with `StoreAppTile` letter icons and a "View" capsule; detail sheet uses the same tile.
+- Guest session survives Home: the app detail / running screen is now an `.overlay` on the root `ZStack` instead of `.fullScreenCover(item:)`. `ContentView.detailHiddenForHome` hides it (opacity 0, no hit-testing, view identity and @State kept alive); `APKDetailSheet` got `isHiddenForHome`, `onClose`, `onSendHome`. Long swipe / swipe in switcher -> `sendGuestToBackground()` -> `onSendHome()`. `openPackage(_:)` un-hides; `onChange(of: isHiddenForHome)` calls `startGame()` which resumes the retained session (`isGuestInBackground`).
+- Known caveats: opening a different app while one is backgrounded replaces the overlay (the old session is not explicitly closed); presentation of the close "xmark" now calls `onClose` instead of `dismiss`.

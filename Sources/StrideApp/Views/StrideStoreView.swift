@@ -21,95 +21,19 @@ struct StrideStoreView: View {
 
     var body: some View {
         NavigationView {
-            VStack(spacing: 0) {
-                HStack(spacing: 9) {
-                    Image(systemName: "person.crop.circle.badge.checkmark").foregroundStyle(accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Guest mode").font(.system(size: 12, weight: .bold)).foregroundStyle(.white)
-                        Text("Browse public apps without an account").font(.system(size: 10)).foregroundStyle(muted)
-                    }
-                    Spacer()
-                    Text("NO SIGN-IN").font(.system(size: 8, weight: .heavy)).foregroundStyle(accent)
-                        .padding(7).background(accent.opacity(0.12), in: Capsule())
-                }.padding(12).background(panel, in: RoundedRectangle(cornerRadius: 13))
-                    .padding(.horizontal, 15).padding(.top, 10)
-
-                HStack(alignment: .top, spacing: 9) {
-                    Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
-                    Text("Catalogue signature and APK signer are not verified by Stride yet. Check the publisher before installing downloaded files.")
-                        .font(.system(size: 10, weight: .medium)).foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                }.padding(11).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 11))
-                    .padding(.horizontal, 15).padding(.top, 9)
-
-                HStack(spacing: 9) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(muted)
-                    TextField("Search apps and games", text: $search).font(.system(size: 14)).tint(accent)
-                        .autocorrectionDisabled()
-                }.padding(13).background(panel, in: Capsule()).padding(.horizontal, 15).padding(.top, 12)
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(categories, id: \.self) { item in
-                            Button { category = item } label: {
-                                Text(item).font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(category == item ? .black : .white)
-                                    .padding(.horizontal, 12).padding(.vertical, 8)
-                                    .background(category == item ? accent : panel, in: Capsule())
-                            }.buttonStyle(.plain)
-                        }
-                    }.padding(.horizontal, 15).padding(.vertical, 11)
+            ScrollView(showsIndicators: false) {
+                LazyVStack(alignment: .leading, spacing: 18, pinnedViews: []) {
+                    searchField
+                    categoryChips
+                    trustFootnote
+                    content
                 }
-
-                if catalog.isLoading && catalog.apps.isEmpty {
-                    ProgressView("Loading live catalogue…").tint(accent).foregroundStyle(muted)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if results.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: catalog.errorMessage == nil ? "magnifyingglass" : "wifi.exclamationmark")
-                            .font(.system(size: 28)).foregroundStyle(accent)
-                        Text(catalog.errorMessage == nil ? "No matching apps" : "Catalogue unavailable")
-                            .font(.system(size: 15, weight: .bold)).foregroundStyle(.white)
-                        Text(catalog.errorMessage ?? "Try another search or category.")
-                            .font(.system(size: 11)).foregroundStyle(muted).multilineTextAlignment(.center)
-                        Button("Refresh catalogue") { Task { await catalog.refresh() } }
-                            .font(.system(size: 12, weight: .bold)).foregroundStyle(accent)
-                    }.padding(25).frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 9) {
-                            HStack {
-                                Text("F-DROID CATALOGUE · NOT SIGNATURE-VERIFIED").font(.system(size: 9, weight: .heavy))
-                                    .tracking(1).foregroundStyle(muted)
-                                Spacer()
-                                Text("\(results.count) APPS").font(.system(size: 9, weight: .bold)).foregroundStyle(accent)
-                            }.padding(.horizontal, 15).padding(.top, 4)
-                            ForEach(results) { app in
-                                Button { selected = app } label: {
-                                    HStack(spacing: 12) {
-                                        Image(systemName: "app.fill").font(.system(size: 22)).foregroundStyle(accent)
-                                            .frame(width: 48, height: 48).background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(app.name).font(.system(size: 12, weight: .bold)).foregroundStyle(.white).lineLimit(1)
-                                            Text(app.summary.isEmpty ? app.packageName : app.summary)
-                                                .font(.system(size: 10)).foregroundStyle(muted).lineLimit(2)
-                                            Text(app.categories.prefix(2).joined(separator: " · "))
-                                                .font(.system(size: 9)).foregroundStyle(accent)
-                                        }
-                                        Spacer()
-                                        Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(muted)
-                                    }.padding(11).background(panel, in: RoundedRectangle(cornerRadius: 15))
-                                        .padding(.horizontal, 15)
-                                }.buttonStyle(.plain)
-                            }
-                        }.padding(.bottom, 22)
-                    }
-                }
+                .padding(.horizontal, 18)
+                .padding(.top, 6)
+                .padding(.bottom, 30)
             }
             .background(background.ignoresSafeArea())
-            .navigationTitle("Stride Store").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("Store")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button { Task { await catalog.refresh() } } label: { Image(systemName: "arrow.clockwise") }
@@ -118,7 +42,131 @@ struct StrideStoreView: View {
             }
             .task { if catalog.apps.isEmpty { await catalog.refresh() } }
             .sheet(item: $selected) { StoreAppDetailSheet(app: $0, accent: accent, panel: panel, muted: muted, catalog: catalog) }
-        }.preferredColorScheme(.dark)
+        }
+        .navigationViewStyle(.stack)
+        .preferredColorScheme(.dark)
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(muted)
+            TextField("Search apps and games", text: $search)
+                .font(.system(size: 16)).tint(accent).autocorrectionDisabled()
+            if !search.isEmpty {
+                Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(muted) }
+                    .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12).frame(height: 40)
+        .background(panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var categoryChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(categories, id: \.self) { item in
+                    Button { withAnimation(.easeInOut(duration: 0.15)) { category = item } } label: {
+                        Text(item).font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(category == item ? Color.white : muted)
+                            .padding(.horizontal, 14).frame(height: 34)
+                            .background(category == item ? accent : panel, in: Capsule())
+                    }.buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var trustFootnote: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange).font(.system(size: 14))
+            Text("Guest mode: no account needed. The F-Droid catalogue and APK signer are not verified by Stride yet, so check the publisher before running downloaded files.")
+                .font(.system(size: 12)).foregroundStyle(muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    @ViewBuilder private var content: some View {
+        if catalog.isLoading && catalog.apps.isEmpty {
+            VStack(spacing: 12) {
+                ProgressView().tint(accent)
+                Text("Loading live catalogue…").font(.system(size: 14)).foregroundStyle(muted)
+            }.frame(maxWidth: .infinity).padding(.top, 60)
+        } else if results.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: catalog.errorMessage == nil ? "magnifyingglass" : "wifi.exclamationmark")
+                    .font(.system(size: 34)).foregroundStyle(muted)
+                Text(catalog.errorMessage == nil ? "No Results" : "Catalogue Unavailable")
+                    .font(.system(size: 20, weight: .semibold)).foregroundStyle(.white)
+                Text(catalog.errorMessage ?? "Try another search or category.")
+                    .font(.system(size: 14)).foregroundStyle(muted).multilineTextAlignment(.center)
+                Button("Refresh catalogue") { Task { await catalog.refresh() } }
+                    .font(.system(size: 15, weight: .semibold)).foregroundStyle(accent).padding(.top, 4)
+            }.frame(maxWidth: .infinity).padding(.top, 50).padding(.horizontal, 20)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(category == "All" ? "All Apps" : category).font(.system(size: 22, weight: .bold)).foregroundStyle(.white)
+                    Spacer()
+                    Text("\(results.count)").font(.system(size: 14)).foregroundStyle(muted)
+                }
+                VStack(spacing: 0) {
+                    ForEach(Array(results.enumerated()), id: \.element.id) { index, app in
+                        if index > 0 { Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.5).padding(.leading, 78) }
+                        storeRow(app)
+                    }
+                }
+                .background(panel, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+        }
+    }
+
+    private func storeRow(_ app: StrideStoreApp) -> some View {
+        Button { selected = app } label: {
+            HStack(spacing: 14) {
+                StoreAppTile(name: app.name, seed: app.packageName, size: 52)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(app.name).font(.system(size: 16, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+                    Text(app.summary.isEmpty ? app.packageName : app.summary)
+                        .font(.system(size: 13)).foregroundStyle(muted).lineLimit(2)
+                    if let first = app.categories.first {
+                        Text(first).font(.system(size: 11, weight: .medium)).foregroundStyle(accent)
+                    }
+                }
+                Spacer(minLength: 6)
+                Text("View").font(.system(size: 14, weight: .bold)).foregroundStyle(accent)
+                    .padding(.horizontal, 16).frame(height: 30)
+                    .background(accent.opacity(0.16), in: Capsule())
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+}
+
+/// Stable letter tile used when the catalogue provides no bitmap icon: hue derives from the package name.
+struct StoreAppTile: View {
+    let name: String
+    let seed: String
+    let size: CGFloat
+
+    private var hue: Double {
+        let total = seed.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) % 360 }
+        return Double(total) / 360.0
+    }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.2237, style: .continuous)
+                .fill(LinearGradient(colors: [Color(hue: hue, saturation: 0.55, brightness: 0.95),
+                                              Color(hue: hue, saturation: 0.75, brightness: 0.62)],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+            Text(String(name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased())
+                .font(.system(size: size * 0.46, weight: .bold)).foregroundStyle(.white)
+        }
+        .frame(width: size, height: size)
     }
 }
 
@@ -138,8 +186,7 @@ private struct StoreAppDetailSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 15) {
                     HStack(spacing: 13) {
-                        Image(systemName: "app.fill").font(.system(size: 36)).foregroundStyle(accent)
-                            .frame(width: 70, height: 70).background(panel, in: RoundedRectangle(cornerRadius: 17))
+                        StoreAppTile(name: app.name, seed: app.packageName, size: 84)
                         VStack(alignment: .leading, spacing: 5) {
                             Text(app.name).font(.system(size: 19, weight: .bold)).foregroundStyle(.white)
                             Text(app.packageName).font(.system(size: 9, design: .monospaced)).foregroundStyle(muted)
