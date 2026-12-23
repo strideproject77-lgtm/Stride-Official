@@ -83,6 +83,10 @@ fn expand_fp_imm8(imm8: u32, double: bool) -> u64 {
 
 /// Try to execute one NEON instruction. `Ok(false)` means "not mine / unsupported".
 pub fn execute_neon(instruction: u32, cpu: &mut Arm64Cpu, memory: &mut GuestMemory) -> R<bool> {
+    // Advanced SIMD scalar classes (bits 31:30 = 01, bits 28:24 = 11110 / 11111).
+    if instruction & 0xC000_0000 == 0x4000_0000 && matches!(instruction & 0x1F00_0000, 0x1E00_0000 | 0x1F00_0000) {
+        return scalar_simd(instruction, cpu);
+    }
     // Structure loads/stores (bit 31 = 0, bit 29 = 0, bits 28:24 = 01100/01101).
     if instruction & 0xBF9F_0000 == 0x0C00_0000 || instruction & 0xBF80_0000 == 0x0C80_0000 {
         return struct_multiple(instruction, cpu, memory);
@@ -967,6 +971,33 @@ mod tests {
     }
 
     #[test]
+    fn executes_scalar_simd_forms() {
+        // 0x7EA5D4C6 = fabd s6, s6, s5 — the word libunity's constructor hit on device.
+        let mut c = cpu();
+        let mut m = machine(&[]);
+        c.v[6] = (0xDEAD_BEEFu128 << 32) | 1.0f32.to_bits() as u128;
+        c.v[5] = 3.5f32.to_bits() as u128;
+        run(&mut c, &mut m, &[0x7EA5_D4C6]);
+        assert_eq!(f32::from_bits(c.v[6] as u32), 2.5);
+        assert_eq!(c.v[6] >> 32, 0, "scalar results zero the upper bits");
+
+        // 0x7E70D820 = faddp d0, v1.2d
+        let mut c = cpu();
+        let mut m = machine(&[]);
+        c.v[1] = ((2.25f64.to_bits() as u128) << 64) | 1.5f64.to_bits() as u128;
+        run(&mut c, &mut m, &[0x7E70_D820]);
+        assert_eq!(f64::from_bits(c.v[0] as u64), 3.75);
+
+        // 0x5E0C0420 = mov s0, v1.s[1]
+        let mut c = cpu();
+        let mut m = machine(&[]);
+        c.v[1] = (0x1111_2222u128 << 32) | 0x3333_4444;
+        c.v[0] = u128::MAX;
+        run(&mut c, &mut m, &[0x5E0C_0420]);
+        assert_eq!(c.v[0], 0x1111_2222);
+    }
+
+    #[test]
     fn executes_ushl_and_sshl_shift_by_register() {
         // 0x6EE14461 = ushl v1.2d, v3.2d, v1.2d — the exact word that crashed the
         // rust-chess shared constructor on device.
@@ -1112,4 +1143,89 @@ mod tests {
         let mut m = machine(&[0x0000_0000]);
         assert_eq!(execute_neon(0xFFFF_FFFF, &mut c, &mut m), Ok(false));
     }
+}
+
+/// Runs the vector implementation on a 128-bit view and keeps only lane 0 (zeroing the rest),
+/// which is exactly the architectural behaviour of the scalar form of lane-wise operations.
+fn scalar_via_vector(
+    instruction: u32,
+    cpu: &mut Arm64Cpu,
+    esize: u32,
+    run: fn(u32, &mut Arm64Cpu) -> R<bool>,
+) -> R<bool> {
+    let vector_form = (instruction & !0x1000_0000 & !0x4000_0000) | 0x4000_0000;
+    let rd = bits(instruction, 4, 0) as usize;
+    let handled = run(vector_form, cpu)?;
+    if handled {
+        cpu.v[rd] &= ones(esize);
+    }
+    Ok(handled)
+}
+
+fn scalar_simd(instruction: u32, cpu: &mut Arm64Cpu) -> R<bool> {
+    let u = bits(instruction, 29, 29);
+    let size = bits(instruction, 23, 22);
+    let rd = bits(instruction, 4, 0) as usize;
+    let rn = bits(instruction, 9, 5) as usize;
+    // Scalar three-same.
+    if instruction & 0xDF20_0400 == 0x5E20_0400 {
+        let opcode = bits(instruction, 15, 11);
+        let esize = if opcode >= 0b11000 { if size & 1 == 1 { 64 } else { 32 } } else { 8 << size };
+        return scalar_via_vector(instruction, cpu, esize, three_same);
+    }
+    // Scalar two-register miscellaneous (whitelist of lane-wise operations).
+    if instruction & 0xDF3E_0C00 == 0x5E20_0800 {
+        let opcode = bits(instruction, 16, 12);
+        if matches!(opcode, 0b01000 | 0b01001 | 0b01010 | 0b01011 | 0b01100 | 0b01101 | 0b01110 | 0b11011 | 0b11101) {
+            let esize = if opcode >= 0b01100 { if size & 1 == 1 { 64 } else { 32 } } else { 8 << size };
+            return scalar_via_vector(instruction, cpu, esize, two_reg_misc);
+        }
+        return Ok(false);
+    }
+    // Scalar pairwise: ADDP Dd, Vn.2D and FADDP Sd/Dd, Vn.2S/2D.
+    if instruction & 0xDF3E_0C00 == 0x5E30_0800 {
+        let opcode = bits(instruction, 16, 12);
+        let v = cpu.v[rn];
+        if opcode == 0b11011 && u == 0 && size == 3 {
+            cpu.v[rd] = (lane(v, 64, 0).wrapping_add(lane(v, 64, 1))) as u128;
+            return Ok(true);
+        }
+        if opcode == 0b01101 && u == 1 {
+            if size & 1 == 1 {
+                let sum = f64::from_bits(lane(v, 64, 0)) + f64::from_bits(lane(v, 64, 1));
+                cpu.v[rd] = sum.to_bits() as u128;
+            } else {
+                let sum = f32::from_bits(lane(v, 32, 0) as u32) + f32::from_bits(lane(v, 32, 1) as u32);
+                cpu.v[rd] = sum.to_bits() as u128;
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    // Scalar copy: DUP Bd/Hd/Sd/Dd, Vn.T[index].
+    if instruction & 0xDFE0_8400 == 0x5E00_0400 && bits(instruction, 14, 11) == 0 {
+        let imm5 = bits(instruction, 20, 16);
+        if imm5 & 0xF == 0 && imm5 != 0b10000 { return Ok(false); }
+        let k = imm5.trailing_zeros();
+        if k > 3 { return Ok(false); }
+        let esize = 8u32 << k;
+        let index = imm5 >> (k + 1);
+        let value = lane(cpu.v[rn], esize, index);
+        cpu.v[rd] = value as u128;
+        return Ok(true);
+    }
+    // Scalar by-element: FMUL / FMLA / FMLS (and FMULX is left unsupported).
+    if instruction & 0xDF00_0400 == 0x5F00_0000 {
+        let opcode = bits(instruction, 15, 12);
+        if matches!(opcode, 0b1001 | 0b0001 | 0b0101) && size >= 2 {
+            let esize = if size & 1 == 1 { 64 } else { 32 };
+            return scalar_via_vector(instruction, cpu, esize, by_element);
+        }
+        return Ok(false);
+    }
+    // Scalar shift by immediate on a 64-bit element: SSHR/USHR/SSRA/USRA/SHL/SLI/SRI.
+    if instruction & 0xDF80_0400 == 0x5F00_0400 && bits(instruction, 22, 19) & 0x8 != 0 {
+        return scalar_via_vector(instruction, cpu, 64, shift_immediate);
+    }
+    Ok(false)
 }

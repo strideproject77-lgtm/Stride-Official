@@ -103,6 +103,8 @@ pub struct LibcState {
     /// zlib streams of this environment, keyed by guest `z_stream` address.
     pub zlib: crate::zlib::ZlibState,
     pub abort_message: Option<String>,
+    /// Names of the most recent Bionic ABI calls (diagnostics for abort/exit).
+    pub recent_abi: std::collections::VecDeque<String>,
     /// Guest-heap copies of static strings handed out by `strerror`/`setlocale`.
     pub(crate) guest_strings: std::collections::HashMap<String, u64>,
     /// Current thread locale handle (`LC_GLOBAL_LOCALE` until `uselocale` changes it).

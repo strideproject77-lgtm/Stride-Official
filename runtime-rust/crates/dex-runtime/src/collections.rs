@@ -280,6 +280,19 @@ pub(crate) fn invoke(
     if declared == "Ljava/util/ArrayList;" && name == "<init>" && prototype == "(I)V" {
         return Ok(init_array_list(heap, args)?.then_some(None));
     }
+    if declared == "Ljava/util/ArrayList;" && name == "<init>" && prototype == "(Ljava/util/Collection;)V" {
+        let Some(list) = args.first().and_then(Value::as_object).filter(|id| *id != 0) else { return Ok(None) };
+        if heap.get(list).map_err(heap_error)?.class_descriptor() != "Ljava/util/ArrayList;" {
+            return Ok(None);
+        }
+        let source = args.get(1).copied().ok_or("ArrayList.<init>(Collection) is missing its source")?;
+        let items = elements(heap, hierarchy, source)?;
+        heap.set_instance_field(list, "__stride_arraylist_size", Value::Int(items.len() as i32)).map_err(heap_error)?;
+        for (index, item) in items.iter().enumerate() {
+            heap.set_instance_field(list, &format!("__stride_arraylist_entry_{index}"), *item).map_err(heap_error)?;
+        }
+        return Ok(Some(None));
+    }
     if declared == "Ljava/util/ArrayList;" && matches!((name, prototype), ("ensureCapacity", "(I)V") | ("trimToSize", "()V")) {
         return Ok(Some(None)); // capacity is only a hint on the managed list
     }
@@ -443,6 +456,16 @@ mod tests {
     }
 
     
+    #[test]
+    fn array_list_copy_constructor_copies_a_managed_list() {
+        let mut heap = ManagedHeap::default();
+        let source = new_list(&mut heap, &[Value::Int(4), Value::Int(8)]).unwrap();
+        let copy = Value::Object(heap.allocate_instance("Ljava/util/ArrayList;").unwrap());
+        run(&mut heap, "Ljava/util/ArrayList;", "<init>", "(Ljava/util/Collection;)V", &[copy, source]);
+        let items = elements(&heap, &ClassHierarchy::new(), copy).unwrap();
+        assert_eq!(items, vec![Value::Int(4), Value::Int(8)]);
+    }
+
     #[test]
     fn weak_hash_map_capacity_constructor_and_map_operations_are_supported() {
         let mut heap = ManagedHeap::default();

@@ -60,6 +60,9 @@ pub const EXTRA_ABI: &[(&str, &[T], T)] = &[
     ("iswupper", &[I], I), ("iswlower", &[I], I), ("iswalpha", &[I], I), ("iswpunct", &[I], I),
     // --- wide strings (wchar_t = 4 bytes) ---
     ("wcscpy", &[P, P], P), ("wcscmp", &[P, P], I), ("wcsncpy", &[P, P, U], P),
+    ("wctype", &[P], U), ("iswctype", &[I, U], I), ("wcsftime", &[P, U, P, P], U),
+    ("nearbyintf", &[F], F), ("rintf", &[F], F), ("rint", &[D], D), ("lrintf", &[F], L), ("lroundf", &[F], L),
+    ("llround", &[D], L), ("llrint", &[D], L), ("exp2f", &[F], F), ("fma", &[D, D, D], D), ("fmaf", &[F, F, F], F),
     ("wcscat", &[P, P], P), ("wcsncmp", &[P, P, U], I), ("wcschr", &[P, I], P), ("wcsrchr", &[P, I], P),
     // --- numeric ---
     ("labs", &[L], L), ("llabs", &[L], L), ("div", &[I, I], L), ("atol", &[P], L),
@@ -712,7 +715,50 @@ pub fn call(
         "trunc" => Ok(Ret::F64(dbl(0).trunc())),
         "cosh" => Ok(Ret::F64(dbl(0).cosh())),
         "tanh" => Ok(Ret::F64(dbl(0).tanh())),
-        "nearbyint" => Ok(Ret::F64(dbl(0).round_ties_even())),
+        "nearbyint" | "rint" => Ok(Ret::F64(dbl(0).round_ties_even())),
+        "nearbyintf" | "rintf" => Ok(Ret::F32(flt(0).round_ties_even())),
+        "lrintf" => ok(flt(0).round_ties_even() as i64 as u64),
+        "lroundf" => ok(flt(0).round() as i64 as u64),
+        "llround" => ok(dbl(0).round() as i64 as u64),
+        "llrint" => ok(dbl(0).round_ties_even() as i64 as u64),
+        "exp2f" => Ok(Ret::F32(flt(0).exp2())),
+        "fma" => Ok(Ret::F64(dbl(0).mul_add(dbl(1), dbl(2)))),
+        "fmaf" => Ok(Ret::F32(flt(0).mul_add(flt(1), flt(2)))),
+        "wctype" => {
+            let name_bytes = read_cstr(memory, int(0))?;
+            let classes = ["alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "xdigit"];
+            let wanted = String::from_utf8_lossy(&name_bytes).into_owned();
+            ok(classes.iter().position(|c| *c == wanted).map_or(0, |i| i as u64 + 1))
+        }
+        "iswctype" => {
+            let ch = u32::try_from(i32_arg(0)).ok().and_then(char::from_u32);
+            let truth = match int(1) {
+                1 => ch.is_some_and(|x| x.is_alphanumeric()),
+                2 => ch.is_some_and(|x| x.is_alphabetic()),
+                3 => ch.is_some_and(|x| x == ' ' || x == '\t'),
+                4 => ch.is_some_and(|x| x.is_control()),
+                5 => ch.is_some_and(|x| x.is_ascii_digit()),
+                6 => ch.is_some_and(|x| !x.is_control() && !x.is_whitespace()),
+                7 => ch.is_some_and(|x| x.is_lowercase()),
+                8 => ch.is_some_and(|x| !x.is_control()),
+                9 => ch.is_some_and(|x| !x.is_alphanumeric() && !x.is_control() && !x.is_whitespace()),
+                10 => ch.is_some_and(|x| x.is_whitespace()),
+                11 => ch.is_some_and(|x| x.is_uppercase()),
+                12 => ch.is_some_and(|x| x.is_ascii_hexdigit()),
+                _ => false,
+            };
+            ok(truth as u64)
+        }
+        "wcsftime" => {
+            let (capacity, wide_format) = (int(1) as usize, read_wstr(memory, int(2))?);
+            let format: Vec<u8> = wide_format.iter().filter_map(|c| u8::try_from(*c).ok()).collect();
+            let tm_seconds = read_tm_to_time(memory, int(3))?;
+            let text = strftime_format(&format, &tm_from_time(tm_seconds), tm_seconds)?;
+            if capacity == 0 || text.len() + 1 > capacity { return ok(0); }
+            let wide: Vec<u32> = text.iter().map(|b| *b as u32).collect();
+            write_wstr(memory, int(0), &wide, true)?;
+            ok(text.len() as u64)
+        }
         "copysign" => Ok(Ret::F64(dbl(0).copysign(dbl(1)))),
         "fmin" => Ok(Ret::F64(dbl(0).min(dbl(1)))),
         "fmax" => Ok(Ret::F64(dbl(0).max(dbl(1)))),

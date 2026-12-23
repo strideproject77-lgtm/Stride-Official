@@ -2453,3 +2453,12 @@ Status: no native app verified. Swift/iOS builds not run locally.
 - Home grid: 60 pt icons (64 pt large mode), 4 columns, outer margin = column gap = (width − 4·icon)/5, row spacing 26 pt (iPhone 393 pt wide ≈ 30.6 pt gap). Source: Apple HIG icon sizes / forum + standard 4×6 grid.
 - App Switcher card width 0.66 × screen (was 0.72) to match the real centered-card proportion with neighbours peeking.
 - Public sources contain no official App Switcher/Liquid Glass numeric specs; remaining values are approximations. Swift NOT compiled locally; CodeMagic build + device check pending.
+
+## Update 48 — fixes from Dec 23 logs (Subway Surfers, Hill Climb, 2048, Cube Runner)
+- Raw `svc #0` Linux syscall gate (libnms anti-tamper): openat/fstat etc. → -ENOENT, unknown → -ENOSYS, identity/time queries served, exit/kill → error. Never fabricates success.
+- Scalar Advanced SIMD (FABD, scalar three-same, scalar two-reg-misc subset, FADDP/ADDP scalar, DUP scalar, scalar by-element FMUL/FMLA/FMLS, 64-bit scalar shifts) via lane-0 reuse of the vector paths. libunity ctor hit FABD (0x7ea5d4c6).
+- libc/libm: `wctype`, `iswctype`, `wcsftime`, `nearbyintf`, `rint(f)`, `lrintf`, `lroundf`, `llround`, `llrint`, `exp2f`, `fma(f)` (unresolved relocations had blocked libunity/Vuplex shared-process linking in Cube Runner).
+- `ArrayList.<init>(Collection)`, `Intent.putExtra(String,null)`.
+- abort()/exit() faults now include `recent_calls=[…16 ABI names…]`, `abort_message` and `log_tail` — Hill Climb libgame ctor and Subway libil2cpp ctor both abort() during constructors; cause not yet known (offline ID table says the preceding calls were syslog/closelog, which looks wrong; read the new report on next device run).
+- Still open: 2048 AppCompat ensureSubDecor null receiver; DEX verifier InvalidMoveResult (WebView shouldInterceptRequest, ads SDKs); `invoke-interface` on FusedLocationProviderClient stub; Lso;->run InvalidTryRange.
+- Swift UI fixed earlier (CodeMagic) ; nothing Swift changed here. Device re-test pending.

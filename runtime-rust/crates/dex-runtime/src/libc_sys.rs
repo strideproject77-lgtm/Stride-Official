@@ -155,8 +155,15 @@ pub fn call(
     let word = |memory: &GuestMemory, address: u64| memory.read_u32(address).map_err(err("sync object read"));
 
     match name {
-        "abort" => Err("guest called abort()".into()),
-        "exit" | "_exit" => Err(format!("guest called {}({})", name, int(0) as u32 as i32)),
+        "abort" | "exit" | "_exit" => {
+            let context = libc.lock().map(|s| {
+                let recent: Vec<String> = s.recent_abi.iter().cloned().collect();
+                let log: Vec<String> = s.log_lines.iter().rev().take(3).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+                format!(" | abort_message={:?} | recent_calls=[{}] | log_tail={:?}", s.abort_message, recent.join(","), log)
+            }).unwrap_or_default();
+            if name == "abort" { Err(format!("guest called abort(){}", context)) }
+            else { Err(format!("guest called {}({}){}", name, int(0) as u32 as i32, context)) }
+        }
         "raise" => Err(format!("guest raised signal {}", int(0) as u32 as i32)),
         "getpid" | "gettid" => ok(std::process::id() as u64),
         "getppid" => ok(1),

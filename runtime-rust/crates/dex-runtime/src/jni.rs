@@ -1845,7 +1845,7 @@ impl JniNativeRegistry {
             let key = env.get_string_utf(key_id)?.to_owned();
             let value = args.get(2).copied().unwrap_or(Value::Null);
             if let Value::Object(id) = value {
-                if !env.heap.contains(id) { return Err("Intent.putExtra received an invalid String value".into()); }
+                if id != 0 && !env.heap.contains(id) { return Err("Intent.putExtra received an invalid String value".into()); }
             }
             let bundle = match env.get_object_field(receiver, "mExtras") {
                 Ok(Value::Object(id)) => id,

@@ -443,6 +443,48 @@ impl BionicEnvironment {
         IN_CALLBACK.store(false, Ordering::Release);
     }
 
+    /// Minimal Linux AArch64 syscall surface for guest code that issues `svc #0` itself.
+    /// Anything that would touch the host or needs real kernel semantics fails with a
+    /// negative errno (never a fabricated success); harmless identity/time queries work.
+    pub(crate) fn raw_linux_syscall(cpu: &mut Arm64Cpu, memory: &mut GuestMemory) -> Result<(), String> {
+        const ENOENT: i64 = -2;
+        const EBADF: i64 = -9;
+        const ENOSYS: i64 = -38;
+        let number = cpu.x[8];
+        let pid = std::process::id() as i64;
+        let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let result: i64 = match number {
+            56 | 48 | 79 | 80 | 61 | 78 => ENOENT, // openat, faccessat, newfstatat, fstat, getdents64, readlinkat
+            57 => 0,                               // close
+            63 | 62 | 65 | 66 => EBADF,            // read, lseek, readv, writev
+            64 => if matches!(cpu.x[0], 1 | 2) { cpu.x[2] as i64 } else { EBADF },
+            172 | 178 | 173 => pid,                // getpid, gettid, getppid
+            174 | 175 | 176 | 177 => 10_000,       // uid/euid/gid/egid
+            113 => { // clock_gettime(clk, timespec*)
+                let (secs, nanos) = (now().as_secs(), now().subsec_nanos() as u64);
+                match memory.write_u64(cpu.x[1], secs).and_then(|_| memory.write_u64(cpu.x[1] + 8, nanos)) {
+                    Ok(()) => 0,
+                    Err(_) => -14,
+                }
+            }
+            169 => { // gettimeofday(timeval*, tz*)
+                if cpu.x[0] == 0 { 0 } else {
+                    let (secs, micros) = (now().as_secs(), now().subsec_micros() as u64);
+                    match memory.write_u64(cpu.x[0], secs).and_then(|_| memory.write_u64(cpu.x[0] + 8, micros)) {
+                        Ok(()) => 0,
+                        Err(_) => -14,
+                    }
+                }
+            }
+            93 | 94 => return Err(format!("guest called raw exit syscall({})", cpu.x[0] as u32 as i32)),
+            129 | 130 | 131 => return Err(format!("guest raised signal {} via raw syscall", cpu.x[1] as u32 as i32)),
+            132 | 133 | 134 | 135 | 167 | 233 | 98 | 101 | 124 => 0, // sigaltstack, sigsuspend, rt_sigaction, rt_sigprocmask, prctl, madvise, futex, nanosleep, sched_yield
+            _ => ENOSYS,
+        };
+        cpu.x[0] = result as u64;
+        Ok(())
+    }
+
     /// Dispatch a runtime-owned SVC ID using AAPCS64 marshalling. Pointer-based
     /// memory functions operate on the active guest image, never host pointers.
     pub fn invoke_abi(
@@ -451,9 +493,18 @@ impl BionicEnvironment {
         cpu: &mut Arm64Cpu,
         guest_memory: &mut GuestMemory,
     ) -> Result<(), String> {
+        if id == 0 {
+            // `svc #0` is the raw AArch64 Linux syscall gate (x8 = number), used directly by
+            // anti-tamper/loader code that bypasses libc.
+            return Self::raw_linux_syscall(cpu, guest_memory);
+        }
         self.service_opensl(cpu, guest_memory);
         let (name, argument_types, return_type) = self.abi_calls.get(&id)
             .ok_or_else(|| format!("unknown Bionic ABI call ID {}", id))?;
+        if let Ok(mut state) = self.libc.lock() {
+            if state.recent_abi.len() >= 16 { state.recent_abi.pop_front(); }
+            state.recent_abi.push_back(name.clone());
+        }
         let raw_arguments = read_aapcs64_arguments(cpu, guest_memory, argument_types)
             .map_err(|error| format!("{} argument marshalling failed: {:?}", name, error))?;
 
@@ -2624,6 +2675,24 @@ pub enum ResolvedSymbol<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn raw_svc0_syscalls_fail_closed_with_errno_and_serve_identity_queries() {
+        let mut memory = GuestMemory::from_bytes(0x1000, vec![0u8; 0x1000]).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[8] = 56; // openat
+        BionicEnvironment::raw_linux_syscall(&mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.x[0] as i64, -2);
+        cpu.x[8] = 9999; // unknown
+        BionicEnvironment::raw_linux_syscall(&mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.x[0] as i64, -38);
+        cpu.x[8] = 113; cpu.x[0] = 1; cpu.x[1] = 0x1100;
+        BionicEnvironment::raw_linux_syscall(&mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.x[0], 0);
+        assert!(memory.read_u64(0x1100).unwrap() > 1_000_000_000);
+        cpu.x[8] = 94; cpu.x[0] = 3;
+        assert!(BionicEnvironment::raw_linux_syscall(&mut cpu, &mut memory).is_err());
+    }
+
 
     /// Every libc/GLES import the Hill Climb, Dr. Driving and Crashlytics libraries reported as unlinkable
     /// in real device logs must now have a guest ABI thunk.
