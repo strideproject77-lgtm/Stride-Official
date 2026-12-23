@@ -2444,3 +2444,7 @@ Status: no native app verified. Swift/iOS builds not run locally.
 - Store (`StrideStoreView`) rebuilt App-Store-style: large title, search field, category chips, one trust footnote, grouped rows with `StoreAppTile` letter icons and a "View" capsule; detail sheet uses the same tile.
 - Guest session survives Home: the app detail / running screen is now an `.overlay` on the root `ZStack` instead of `.fullScreenCover(item:)`. `ContentView.detailHiddenForHome` hides it (opacity 0, no hit-testing, view identity and @State kept alive); `APKDetailSheet` got `isHiddenForHome`, `onClose`, `onSendHome`. Long swipe / swipe in switcher -> `sendGuestToBackground()` -> `onSendHome()`. `openPackage(_:)` un-hides; `onChange(of: isHiddenForHome)` calls `startGame()` which resumes the retained session (`isGuestInBackground`).
 - Known caveats: opening a different app while one is backgrounded replaces the overlay (the old session is not explicitly closed); presentation of the close "xmark" now calls `onClose` instead of `dismiss`.
+
+## Update 46 — cleanup
+- Opening a different app while one is backgrounded now releases the old guest session first (`sessionCloseToken` -> `APKDetailSheet.closeExecutionSession()`), then switches.
+- Removed dead helpers `executionMetric`, `settingsSectionTitle`, `settingsAction` from `ContentView`.

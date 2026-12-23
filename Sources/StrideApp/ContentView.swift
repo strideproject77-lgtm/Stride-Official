@@ -9,6 +9,7 @@ struct ContentView: View {
     @State private var showingImporter = false
     @State private var selectedPackage: ImportedAPK?
     @State private var detailHiddenForHome = false
+    @State private var sessionCloseToken = 0
     @State private var quickLaunchPackagePath: String?
     @State private var selectedTab = 0
     @AppStorage("stride.homeExperience") private var homeExperience = "classic"
@@ -191,6 +192,7 @@ struct ContentView: View {
                     item: item, accent: accent, canvas: background, panel: panel, raised: raised, muted: muted,
                     autoLaunchOnAppear: quickLaunchPackagePath == item.packageDirectoryURL.standardizedFileURL.path,
                     isHiddenForHome: detailHiddenForHome,
+                    closeSessionToken: sessionCloseToken,
                     onClose: {
                         selectedPackage = nil
                         detailHiddenForHome = false
@@ -211,6 +213,19 @@ struct ContentView: View {
 
     /// Opens (or returns to) an app. If the same app is backgrounded behind Home, it is un-hidden.
     private func openPackage(_ item: ImportedAPK) {
+        let newPath = item.packageDirectoryURL.standardizedFileURL.path
+        if let current = selectedPackage, detailHiddenForHome,
+           current.packageDirectoryURL.standardizedFileURL.path != newPath {
+            // A different app is backgrounded behind Home: release its guest session first, then switch.
+            sessionCloseToken += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    selectedPackage = item
+                    detailHiddenForHome = false
+                }
+            }
+            return
+        }
         withAnimation(.easeInOut(duration: 0.2)) {
             selectedPackage = item
             detailHiddenForHome = false
@@ -645,44 +660,12 @@ struct ContentView: View {
         .buttonStyle(.plain)
     }
 
-    private func settingsSectionTitle(_ title: String, subtitle: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.system(size: 10, weight: .heavy)).tracking(1.35).foregroundStyle(accent)
-            Text(subtitle).font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
-        }.padding(.horizontal, 2).padding(.top, 1)
-    }
-
     private var backgroundPolicyDescription: String {
         switch backgroundRuntimePolicy {
         case "keep": return "Keep the guest frame scheduler active; iOS may still suspend Stride in the background."
         case "close": return "Safely release the guest runtime when Stride enters the background."
         default: return "Stop guest frame pumping in the background and resume when Stride becomes active."
         }
-    }
-
-    private func settingsAction(_ title: String, detail: String, symbol: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 13) {
-                Image(systemName: symbol)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(accent)
-                    .frame(width: 44, height: 44)
-                    .background(accent.opacity(0.13), in: RoundedRectangle(cornerRadius: 13))
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.system(size: 14, weight: .bold)).foregroundStyle(.white)
-                    Text(detail).font(.system(size: 10, weight: .medium)).foregroundStyle(muted).lineLimit(2)
-                }
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(muted)
-            }
-            .padding(13)
-            .background(panel, in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(line, lineWidth: 1))
-            .contentShape(RoundedRectangle(cornerRadius: 16))
-        }
-        .buttonStyle(.plain)
     }
 
     private var appearanceSettingsPage: some View {
@@ -1298,6 +1281,7 @@ private struct APKDetailSheet: View {
     let muted: Color
     var autoLaunchOnAppear: Bool = false
     var isHiddenForHome: Bool = false
+    var closeSessionToken: Int = 0
     var onClose: () -> Void = {}
     var onSendHome: () -> Void = {}
 
@@ -1706,6 +1690,9 @@ private struct APKDetailSheet: View {
                 didAutoLaunch = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { startGame() }
             }
+        }
+        .onChange(of: closeSessionToken) { _ in
+            if executionResult != nil { closeExecutionSession() }
         }
         .onChange(of: isHiddenForHome) { hidden in
             // Reopened from the Home Screen: bring the backgrounded guest straight back.
@@ -2416,20 +2403,6 @@ private struct APKDetailSheet: View {
                 appendSessionLog("[ERROR] Host touch could not be queued: action=\(action)")
             }
         }
-    }
-
-    private func executionMetric(_ title: String, value: String) -> some View {
-        VStack(alignment: .trailing, spacing: 2) {
-            Text(value)
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .foregroundStyle(.white)
-                .lineLimit(1)
-            Text(title)
-                .font(.system(size: 7, weight: .heavy))
-                .foregroundStyle(.white.opacity(0.48))
-        }
-        .frame(minWidth: 35, alignment: .trailing)
-        .accessibilityElement(children: .combine)
     }
 
     private func logFileURL() -> URL? {
