@@ -1418,6 +1418,21 @@ impl JniNativeRegistry {
                 Ok(Some(Value::Object(array)))
             },
         );
+        // Versioned overload (API 24): the version is a minimum; the runtime reports no feature version.
+        self.register(
+            "Landroid/content/pm/PackageManager;",
+            "hasSystemFeature",
+            "(Ljava/lang/String;I)Z",
+            |env, args| {
+                let name = args.get(1).and_then(Value::as_object)
+                    .ok_or("PackageManager.hasSystemFeature name is null")?;
+                let name = env.get_string_utf(name)?.to_owned();
+                let supported = matches!(name.as_str(),
+                    "android.hardware.touchscreen" | "android.hardware.touchscreen.multitouch"
+                    | "android.hardware.sensor.accelerometer");
+                Ok(Some(Value::Int(supported as i32)))
+            },
+        );
         self.register(
             "Landroid/content/pm/PackageManager;",
             "hasSystemFeature",

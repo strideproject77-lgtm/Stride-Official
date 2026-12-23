@@ -566,13 +566,23 @@ impl NativeGuestProcess {
 
     /// Allocate the process-wide static-TLS region and build the combined
     /// module template image. Called after from_modules, once the linker has
-    /// computed the layout. tls_total == 0 (no module has PT_TLS) is a no-op.
+    /// computed the layout. tls_total == 0 (no module has PT_TLS) still allocates a zeroed thread block.
     pub fn initialize_tls(
         &mut self,
         template_entries: &[(u64, u64, Vec<u8>)],
         tls_total: u64,
     ) -> Result<(), NativeExecutionError> {
-        if tls_total == 0 { return Ok(()); }
+        if tls_total == 0 {
+            // No module has PT_TLS, but NDK code still reads the thread pointer (stack-protector canary at
+            // TP+0x28, errno, ...). Give the main thread a zeroed 4 KiB thread-control block so TPIDR_EL0
+            // is never null; there is no module template to copy.
+            let base = self.memory.heap_allocate(4096).map_err(NativeExecutionError::GuestMemory)?;
+            self.memory.fill(base, 4096, 0).map_err(NativeExecutionError::GuestMemory)?;
+            self.tls_region_base = base;
+            self.tls_total_size = 0;
+            self.tls_tp = base;
+            return Ok(());
+        }
         let total = usize::try_from(tls_total)
             .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
         let region_size = total.checked_add(4096)
