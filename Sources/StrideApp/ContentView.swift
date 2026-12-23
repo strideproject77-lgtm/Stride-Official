@@ -1767,65 +1767,30 @@ private struct APKDetailSheet: View {
                 }
 
                 if !isExecutionChromeHidden {
-                    VStack(spacing: 6) {
-                        HStack(spacing: 6) {
-                            Button { showingAppSwitcher = true } label: {
-                                Image(systemName: "rectangle.3.group").font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(.white).frame(minWidth: 40, minHeight: 44)
-                            }.buttonStyle(.plain).accessibilityLabel("Open Stride App Switcher")
-                            Button { isFloatingGuestWindow.toggle(); floatingWindowOffset = .zero } label: {
-                                Image(systemName: isFloatingGuestWindow ? "arrow.up.left.and.arrow.down.right" : "macwindow")
-                                    .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white).frame(minWidth: 40, minHeight: 44)
-                            }.buttonStyle(.plain).accessibilityLabel("Toggle floating guest window")
-                            Button { isRuntimePaused ? resumeGuestFramePump() : pauseGuestFramePump() } label: {
-                                Image(systemName: isRuntimePaused ? "play.fill" : "pause.fill")
-                                    .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white).frame(minWidth: 40, minHeight: 44)
-                            }.buttonStyle(.plain).accessibilityLabel(isRuntimePaused ? "Resume guest" : "Pause guest")
-                            Button { closeExecutionSession() } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
-                                    Text("Close").font(.system(size: 12, weight: .semibold))
-                                }.foregroundStyle(.white)
-                                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
-                            Circle().fill(executionStatusColor).frame(width: 7, height: 7)
-                            Text(executionStatusText).font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.88)).lineLimit(1).minimumScaleFactor(0.75)
-                            Spacer(minLength: 6)
-                            executionMetric("FPS", value: liveFPSLabel)
-                            executionMetric("MS", value: liveFrameMillisecondsLabel)
-                            Button { guestInputText = ""; showingGuestKeyboard = true; guestKeyboardFocused = true } label: {
-                                Image(systemName: "keyboard").font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.85)).frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }.buttonStyle(.plain).accessibilityLabel("Open guest text keyboard")
-                            Button { withAnimation(.easeInOut(duration: 0.18)) { isExecutionChromeHidden = true } } label: {
-                                Image(systemName: "eye.slash").font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.85)).frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }.buttonStyle(.plain).accessibilityLabel("Hide execution status bar")
-                        }
-                        HStack(spacing: 10) {
-                            Text("DEVICE \(resourceMemoryLabel(liveResourceSnapshot?.totalBytes))")
-                            Text("HEADROOM \(resourceMemoryLabel(liveResourceSnapshot?.availableBytes))")
-                            Text("STRIDE \(resourceMemoryLabel(liveResourceSnapshot?.residentBytes))")
-                            Text("CPU \(liveResourceSnapshot?.cpuPercent.map { String(format: "%.0f%%", $0) } ?? "--")")
-                            Spacer(minLength: 0)
-                            HStack(spacing: 4) {
-                                Circle().fill(performanceStatusColor).frame(width: 6, height: 6)
-                                Text(performanceStatusLabel).font(.system(size: 8, weight: .heavy))
-                            }.foregroundStyle(performanceStatusColor)
-                        }
-                        .font(.system(size: 7, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.78))
-                        .lineLimit(1).minimumScaleFactor(0.65)
-                    }
-                    .padding(.horizontal, max(executionWindowSafeAreaInsets.left, executionWindowSafeAreaInsets.right) + 14)
-                    .padding(.top, executionWindowSafeAreaInsets.top + 8)
-                    .padding(.bottom, 8)
-                    .background(.ultraThinMaterial).background(Color.black.opacity(0.56))
-                    .contentShape(Rectangle())
-                    .allowsHitTesting(true)
+                    StrideExecutionHUD(
+                        statusColor: executionStatusColor,
+                        statusText: executionStatusText,
+                        fps: liveFPSLabel,
+                        milliseconds: liveFrameMillisecondsLabel,
+                        performanceColor: performanceStatusColor,
+                        performanceLabel: performanceStatusLabel,
+                        isPaused: isRuntimePaused,
+                        isFloating: isFloatingGuestWindow,
+                        topInset: executionWindowSafeAreaInsets.top,
+                        sideInset: max(executionWindowSafeAreaInsets.left, executionWindowSafeAreaInsets.right),
+                        metrics: [
+                            .init(title: "Device", value: resourceMemoryLabel(liveResourceSnapshot?.totalBytes)),
+                            .init(title: "Free", value: resourceMemoryLabel(liveResourceSnapshot?.availableBytes)),
+                            .init(title: "Stride", value: resourceMemoryLabel(liveResourceSnapshot?.residentBytes)),
+                            .init(title: "CPU", value: liveResourceSnapshot?.cpuPercent.map { String(format: "%.0f%%", $0) } ?? "--")
+                        ],
+                        onSwitcher: { withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { showingAppSwitcher = true } },
+                        onFloat: { isFloatingGuestWindow.toggle(); floatingWindowOffset = .zero },
+                        onTogglePause: { isRuntimePaused ? resumeGuestFramePump() : pauseGuestFramePump() },
+                        onKeyboard: { guestInputText = ""; showingGuestKeyboard = true; guestKeyboardFocused = true },
+                        onHide: { withAnimation(.easeInOut(duration: 0.18)) { isExecutionChromeHidden = true } },
+                        onClose: { closeExecutionSession() }
+                    )
                     .zIndex(20)
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }

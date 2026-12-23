@@ -2433,3 +2433,8 @@ Status: no native app verified. Swift/iOS builds not run locally.
 - `Views/StrideBottomEdgeSwipe.swift`: window-level `UIScreenEdgePanGestureRecognizer(.bottom)`. Short swipe opens the switcher; long swipe (>260 pt or >1600 pt/s) or a swipe while the switcher is open calls `sendGuestToBackground()` (pause + dismiss the execution cover; launching the same app again resumes it via `isGuestInBackground`).
 - Limitation: the guest session state lives in `APKDetailSheet`, so "background" returns to that app's detail screen, not all the way to the Home Screen; keeping a session alive across the whole app needs a session store hoisted above `ContentView`.
 - `StrideIconPressStyle`: springy press feedback for Home Screen icons.
+
+## Update 44 — HUD + onboarding redesign (Swift, NOT compiled locally)
+- `Views/StrideExecutionHUD.swift`: the full-width debug bar in the running-game screen is replaced by two floating glass capsules (status + FPS, tap to expand a telemetry card; controls: switcher, float, pause, keyboard, hide) and a separate red close button. All callbacks map to the existing `ContentView` actions; `executionMetric(_:value:)` in `ContentView` is now unused.
+- `Views/StrideWelcomeView.swift`: rewritten as hero + grouped selection list + pinned Continue bar; same initializer, binding and completion behaviour.
+- Not changed: Settings/Store/Library (already iOS-style from earlier commits), session store hoisting (see Update 43 limitation).
