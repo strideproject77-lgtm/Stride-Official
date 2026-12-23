@@ -29,7 +29,7 @@ struct StrideAppSwitcherView<Icon: View, Preview: View>: View {
     var body: some View {
         GeometryReader { proxy in
             let screen = proxy.size
-            let cardWidth = min(screen.width * 0.72, 420)
+            let cardWidth = min(screen.width * 0.66, 400)
             let aspect = screen.height / max(screen.width, 1)
             let cardHeight = min(cardWidth * aspect, screen.height * 0.70)
             let progress = min(1, max(0, -dragOffset / max(screen.height * 0.5, 1)))

@@ -501,10 +501,12 @@ struct StrideIOSHomeScreen: View {
         TabView(selection: $selectedPage) {
             ForEach(Array(pages.enumerated()), id: \.offset) { entry in
                 GeometryReader { geometry in
-                    let horizontalInset: CGFloat = 18
-                    let spacing: CGFloat = 18
-                    let iconSize = min(largeIcons ? 66 : 60, max(largeIcons ? 60 : 56, (geometry.size.width - horizontalInset * 2 - spacing * 3) / 4))
-                    StrideAppIconGrid(columns: 4, columnSpacing: spacing, rowSpacing: 20,
+                    // iOS Home Screen metrics: 60 pt icons (≈64 pt in large mode), four columns,
+                    // outer margin equal to the inter-column gap: (width - 4*icon) / 5.
+                    let iconSize: CGFloat = largeIcons ? 64 : 60
+                    let spacing: CGFloat = max(14, (geometry.size.width - iconSize * 4) / 5)
+                    let horizontalInset: CGFloat = spacing
+                    StrideAppIconGrid(columns: 4, columnSpacing: spacing, rowSpacing: 26,
                                       alignment: .center, horizontalPadding: horizontalInset) {
                         ForEach(entry.element) { item in
                             appIcon(item, size: iconSize, globalIndex: entry.offset * 24 + entry.element.firstIndex(of: item)!)

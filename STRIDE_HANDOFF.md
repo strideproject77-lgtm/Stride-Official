@@ -2448,3 +2448,8 @@ Status: no native app verified. Swift/iOS builds not run locally.
 ## Update 46 — cleanup
 - Opening a different app while one is backgrounded now releases the old guest session first (`sessionCloseToken` -> `APKDetailSheet.closeExecutionSession()`), then switches.
 - Removed dead helpers `executionMetric`, `settingsSectionTitle`, `settingsAction` from `ContentView`.
+
+## Update 47 — iOS metrics tuning (public-source approximation)
+- Home grid: 60 pt icons (64 pt large mode), 4 columns, outer margin = column gap = (width − 4·icon)/5, row spacing 26 pt (iPhone 393 pt wide ≈ 30.6 pt gap). Source: Apple HIG icon sizes / forum + standard 4×6 grid.
+- App Switcher card width 0.66 × screen (was 0.72) to match the real centered-card proportion with neighbours peeking.
+- Public sources contain no official App Switcher/Liquid Glass numeric specs; remaining values are approximations. Swift NOT compiled locally; CodeMagic build + device check pending.
