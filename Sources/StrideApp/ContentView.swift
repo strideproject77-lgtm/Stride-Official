@@ -1172,6 +1172,7 @@ private struct APKDetailSheet: View {
     @State private var showingPackageAnalysis = false
     @State private var showingExecutionScreen = false
     @State private var showingAppSwitcher = false
+    @State private var isGuestInBackground = false
     @State private var isRuntimePaused = false
     @State private var isFloatingGuestWindow = false
     @State private var floatingWindowOffset = CGSize.zero
@@ -1715,8 +1716,17 @@ private struct APKDetailSheet: View {
                 }
                 // First bottom-edge swipe (iOS shows its real home indicator) opens Stride's App Switcher.
                 StrideBottomEdgeSwipe { distance, velocity in
-                    guard !showingAppSwitcher, distance > 50 || velocity > 400 else { return }
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { showingAppSwitcher = true }
+                    guard distance > 50 || velocity > 400 else { return }
+                    let isLongSwipe = distance > 260 || velocity > 1600
+                    if showingAppSwitcher {
+                        // Swiping up again while the switcher is open leaves the app, like iOS.
+                        showingAppSwitcher = false
+                        sendGuestToBackground()
+                    } else if isLongSwipe {
+                        sendGuestToBackground()
+                    } else {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { showingAppSwitcher = true }
+                    }
                 }
                 .frame(width: 1, height: 1)
                 .allowsHitTesting(false)
@@ -1882,6 +1892,17 @@ private struct APKDetailSheet: View {
         .preferredColorScheme(.dark)
     }
 
+    /// Leaves the guest app and returns to Stride's own Home Screen while the session stays alive
+    /// (paused). Launching the same app again resumes it instead of cold-starting.
+    private func sendGuestToBackground() {
+        guard executionResult != nil else { return }
+        pauseGuestFramePump()
+        isGuestInBackground = true
+        isFloatingGuestWindow = false
+        appendSessionLog("[MULTITASKING] Guest sent to background; Stride Home shown, session retained")
+        showingExecutionScreen = false
+    }
+
     private func pauseGuestFramePump() {
         guard !isRuntimePaused else { return }
         frameScheduler?.stop()
@@ -1917,6 +1938,7 @@ private struct APKDetailSheet: View {
         guestFramebufferHeight = 0
         showingExecutionScreen = false
         showingAppSwitcher = false
+        isGuestInBackground = false
         isRuntimePaused = false
         isFloatingGuestWindow = false
         floatingWindowOffset = .zero
@@ -1952,6 +1974,13 @@ private struct APKDetailSheet: View {
     }
 
     private func startGame() {
+        if isGuestInBackground, executionResult != nil {
+            isGuestInBackground = false
+            showingExecutionScreen = true
+            resumeGuestFramePump()
+            appendSessionLog("[MULTITASKING] Backgrounded guest brought back to the foreground")
+            return
+        }
         guard !isPreparingLaunch, !isExecuting else { return }
         isPreparingLaunch = true
         lastRunLabel = "Preparing…"

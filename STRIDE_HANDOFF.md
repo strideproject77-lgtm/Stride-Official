@@ -2426,3 +2426,10 @@ Root cause: `initialize_tls` was a no-op when no module has PT_TLS, so `process.
 Also: `PackageManager.hasSystemFeature(String,int)` added (Subway Surfers VkQualityTest).
 2048 log: lifecycle reached, but `TutorialActivity.onCreate` fails at `ContentFrameLayout.setId` (null receiver in AppCompat `ensureSubDecor`; `ViewGroup.makeOptionalFitsSystemWindows`, `TypedValue.<init>`/`Rect.<init>` compat no-ops) — AppCompat decor-view framework gap, NOT addressed in this update.
 Status: no native app verified. Swift/iOS builds not run locally.
+
+## Update 43 — iPhone-style UI pass (Swift, NOT compiled locally; CodeMagic/device verification pending)
+- `StrideApp.swift`: `.defersSystemGestures(on: .bottom)` (+ hidden home indicator): first bottom swipe reaches Stride and iOS shows its real indicator, second swipe goes Home. One-time default migration to the iPhone-style Home Screen (`stride.homeExperience = "ios"`, key `stride.defaults.iosHome.v2`); still switchable in Settings.
+- `Views/StrideAppSwitcherView.swift`: iOS-style App Switcher card (material blur backdrop, icon+name header, continuous corner card, follow-finger swipe-up to close by distance or velocity, tap to resume, backdrop tap to dismiss). Replaces the old overlay in `ContentView.appSwitcherOverlay`.
+- `Views/StrideBottomEdgeSwipe.swift`: window-level `UIScreenEdgePanGestureRecognizer(.bottom)`. Short swipe opens the switcher; long swipe (>260 pt or >1600 pt/s) or a swipe while the switcher is open calls `sendGuestToBackground()` (pause + dismiss the execution cover; launching the same app again resumes it via `isGuestInBackground`).
+- Limitation: the guest session state lives in `APKDetailSheet`, so "background" returns to that app's detail screen, not all the way to the Home Screen; keeping a session alive across the whole app needs a session store hoisted above `ContentView`.
+- `StrideIconPressStyle`: springy press feedback for Home Screen icons.

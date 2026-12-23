@@ -16,6 +16,11 @@ struct StrideApp: App {
             defaults.set("pureBlack", forKey: "stride.surfaceTheme")
             defaults.set(true, forKey: "stride.defaults.classicBlack.v1")
         }
+        // v2: make the iPhone-style Home Screen the default experience (still switchable in Settings).
+        if !defaults.bool(forKey: "stride.defaults.iosHome.v2") {
+            defaults.set("ios", forKey: "stride.homeExperience")
+            defaults.set(true, forKey: "stride.defaults.iosHome.v2")
+        }
         _ = StrideDiagnostics.shared
     }
 

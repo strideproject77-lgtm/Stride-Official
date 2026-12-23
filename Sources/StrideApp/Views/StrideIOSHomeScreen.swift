@@ -592,7 +592,7 @@ struct StrideIOSHomeScreen: View {
             destinationIndex: globalIndex,
             onDrop: movePackage
         ))
-        .buttonStyle(.plain)
+        .buttonStyle(StrideIconPressStyle())
         .contextMenu {
             Button { onQuickLaunch(item) } label: {
                 Label("Launch", systemImage: "play.fill")
@@ -996,5 +996,17 @@ private struct StrideHomePhotoPicker: UIViewControllerRepresentable {
                 DispatchQueue.main.async { self?.onImageSelected(image) }
             }
         }
+    }
+}
+
+
+/// Springy press feedback used by Home Screen icons: slight shrink and dim while the finger is down,
+/// released with a bouncy spring, like SpringBoard.
+struct StrideIconPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.90 : 1)
+            .brightness(configuration.isPressed ? -0.12 : 0)
+            .animation(.spring(response: 0.26, dampingFraction: 0.62), value: configuration.isPressed)
     }
 }
