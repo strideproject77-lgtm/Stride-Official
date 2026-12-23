@@ -1,0 +1,11 @@
+[package]
+name = "stride-linux-compat"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Linux kernel-object semantics (futex, eventfd, timerfd, epoll, poll, sockets, procfs, sysprops) for the Stride Android translation layer"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
