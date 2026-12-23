@@ -23,8 +23,12 @@ struct StrideApp: App {
         WindowGroup {
             Group {
                 if #available(iOS 16.0, *) {
+                    // Home indicator hidden, and the bottom-edge system gesture deferred: the first swipe up
+                    // from the bottom is delivered to Stride and makes iOS reveal its real indicator; only a
+                    // second swipe performs the system Home gesture (same behaviour as full-screen games).
                     ContentView()
                         .persistentSystemOverlays(.hidden)
+                        .defersSystemGestures(on: .bottom)
                 } else {
                     ContentView()
                 }
