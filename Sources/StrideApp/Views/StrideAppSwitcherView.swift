@@ -41,12 +41,12 @@ struct StrideAppSwitcherView<Icon: View, Preview: View>: View {
 
                 VStack(spacing: 14) {
                     header
-                        .opacity(1 - progress * 1.4)
+                        .opacity(Double(1 - progress * 1.4))
 
                     card(width: cardWidth, height: cardHeight)
                         .offset(y: dragOffset)
-                        .scaleEffect(1 - progress * 0.10)
-                        .opacity(1 - progress * 0.55)
+                        .scaleEffect(CGFloat(1 - progress * 0.10))
+                        .opacity(Double(1 - progress * 0.55))
                         .gesture(dragGesture(screenHeight: screen.height))
                         .onTapGesture { onResume() }
                         .accessibilityElement(children: .ignore)
@@ -55,7 +55,7 @@ struct StrideAppSwitcherView<Icon: View, Preview: View>: View {
                         .accessibilityAction(named: "Close app") { closeApp(screenHeight: screen.height) }
 
                     controls
-                        .opacity(1 - progress * 1.6)
+                        .opacity(Double(1 - progress * 1.6))
                         .padding(.top, 6)
                 }
                 .scaleEffect(appeared ? 1 : 1.16)
