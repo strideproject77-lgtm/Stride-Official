@@ -1713,6 +1713,14 @@ private struct APKDetailSheet: View {
                     }.padding(22).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
                         .transition(.opacity)
                 }
+                // First bottom-edge swipe (iOS shows its real home indicator) opens Stride's App Switcher.
+                StrideBottomEdgeSwipe { distance, velocity in
+                    guard !showingAppSwitcher, distance > 50 || velocity > 400 else { return }
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { showingAppSwitcher = true }
+                }
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+
                 if showingAppSwitcher {
                     appSwitcherOverlay.transition(.opacity.combined(with: .scale(scale: 0.96))).zIndex(100)
                 }
@@ -1848,56 +1856,30 @@ private struct APKDetailSheet: View {
     }
 
     private var appSwitcherOverlay: some View {
-        ZStack {
-            Color.black.opacity(0.72).ignoresSafeArea().onTapGesture {
+        StrideAppSwitcherView(
+            title: item.displayName,
+            status: isRuntimePaused ? "Paused" : executionStatusText,
+            isPaused: isRuntimePaused,
+            onResume: {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { showingAppSwitcher = false }
-            }
-            VStack(spacing: 18) {
-                HStack {
-                    Text("APP SWITCHER").font(.system(size: 11, weight: .heavy)).tracking(1.4)
-                    Spacer()
-                    Button { withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { showingAppSwitcher = false } } label: {
-                        Image(systemName: "xmark").font(.system(size: 12, weight: .bold))
-                            .frame(width: 32, height: 32).background(Color.white.opacity(0.13), in: Circle())
-                    }.buttonStyle(.plain)
-                }
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        APKIconView(data: item.iconData, accent: accent, size: 38)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.displayName).font(.system(size: 15, weight: .bold)).lineLimit(1)
-                            Text(isRuntimePaused ? "Paused" : executionStatusText).font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
-                        }
-                        Spacer()
-                        Circle().fill(isRuntimePaused ? Color.orange : Color.green).frame(width: 8, height: 8)
-                    }
-                    guestFramebufferSurface.frame(height: 300).clipShape(RoundedRectangle(cornerRadius: 18))
-                        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.15), lineWidth: 1))
-                    HStack(spacing: 9) {
-                        Button { showingAppSwitcher = false; isFloatingGuestWindow = true } label: {
-                            Label("Float", systemImage: "macwindow").frame(maxWidth: .infinity).frame(height: 42)
-                                .background(raised, in: Capsule())
-                        }.buttonStyle(.plain)
-                        Button {
-                            showingAppSwitcher = false
-                            if isRuntimePaused { resumeGuestFramePump() }
-                        } label: {
-                            Label("Resume", systemImage: "play.fill").frame(maxWidth: .infinity).frame(height: 42)
-                                .background(accent, in: Capsule()).foregroundStyle(.black)
-                        }.buttonStyle(.plain)
-                    }
-                    Button(role: .destructive) {
-                        showingAppSwitcher = false
-                        closeExecutionSession()
-                    } label: {
-                        Label("Close guest app", systemImage: "xmark.circle")
-                            .font(.system(size: 12, weight: .semibold)).foregroundStyle(.red)
-                            .frame(maxWidth: .infinity).padding(.top, 5)
-                    }.buttonStyle(.plain)
-                }.padding(16).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 26).stroke(Color.white.opacity(0.18), lineWidth: 1))
-            }.padding(.horizontal, 22)
-        }.foregroundStyle(.white).preferredColorScheme(.dark)
+                if isRuntimePaused { resumeGuestFramePump() }
+            },
+            onClose: {
+                showingAppSwitcher = false
+                closeExecutionSession()
+            },
+            onFloat: {
+                showingAppSwitcher = false
+                isFloatingGuestWindow = true
+            },
+            onDismiss: {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { showingAppSwitcher = false }
+            },
+            icon: { APKIconView(data: item.iconData, accent: accent, size: 30) },
+            preview: { guestFramebufferSurface }
+        )
+        .foregroundStyle(.white)
+        .preferredColorScheme(.dark)
     }
 
     private func pauseGuestFramePump() {
