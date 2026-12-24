@@ -14,7 +14,7 @@ struct ContentView: View {
     @State private var selectedTab = 0
     @AppStorage("stride.homeExperience") private var homeExperience = "classic"
     @AppStorage("stride.multitasking.backgroundPolicy") private var backgroundRuntimePolicy = "pause"
-    @AppStorage("stride.iosHome.wallpaper") private var iosHomeWallpaper = "aurora"
+    @AppStorage("stride.iosHome.wallpaper") private var iosHomeWallpaper = "celosia"
     @State private var importError: String?
     @State private var importAlertTitle = "Import failed"
     @State private var isImporting = false

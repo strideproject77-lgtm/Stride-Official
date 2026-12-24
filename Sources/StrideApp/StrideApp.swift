@@ -21,6 +21,11 @@ struct StrideApp: App {
             defaults.set("ios", forKey: "stride.homeExperience")
             defaults.set(true, forKey: "stride.defaults.iosHome.v2")
         }
+        // v1: iOS 27-style "Celosia" wallpaper becomes the default Home Screen wallpaper.
+        if !defaults.bool(forKey: "stride.defaults.celosiaWallpaper.v1") {
+            defaults.set("celosia", forKey: "stride.iosHome.wallpaper")
+            defaults.set(true, forKey: "stride.defaults.celosiaWallpaper.v1")
+        }
         _ = StrideDiagnostics.shared
     }
 

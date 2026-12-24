@@ -2462,3 +2462,8 @@ Status: no native app verified. Swift/iOS builds not run locally.
 - abort()/exit() faults now include `recent_calls=[…16 ABI names…]`, `abort_message` and `log_tail` — Hill Climb libgame ctor and Subway libil2cpp ctor both abort() during constructors; cause not yet known (offline ID table says the preceding calls were syslog/closelog, which looks wrong; read the new report on next device run).
 - Still open: 2048 AppCompat ensureSubDecor null receiver; DEX verifier InvalidMoveResult (WebView shouldInterceptRequest, ads SDKs); `invoke-interface` on FusedLocationProviderClient stub; Lso;->run InvalidTryRange.
 - Swift UI fixed earlier (CodeMagic) ; nothing Swift changed here. Device re-test pending.
+
+## Update 49 — Celosia default wallpaper (Swift, not compiled locally)
+- New `Views/StrideCelosiaWallpaper.swift`: procedural layered-petal wallpaper (Light/Dark by system scheme), original SwiftUI drawing approximating public descriptions of the iOS 27 "Celosia" stock wallpaper. Apple's actual image was NOT copied/bundled (no network in the build sandbox, and it is Apple's artwork); to use the real file the user can import it via "Change Wallpaper → Photos".
+- Catalog entry `celosia` is first (fallback + default); one-time migration `stride.defaults.celosiaWallpaper.v1` sets it as the Home wallpaper.
+- Other agent's work reviewed: `crates/linux-compat` (futex/eventfd/timerfd/epoll/poll/net/procfs/sysprops, 67 tests) builds and passes with the full workspace (708 dex-runtime tests); it is not yet wired into `bionic.rs`. `docs/husk-audit/` was added by that agent (clean-room audit, GPL-aware); the folder name conflicts with the "no Husk references" rule — consider renaming/removing.

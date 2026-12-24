@@ -10,6 +10,7 @@ struct StrideWallpaperSpec {
     let accent: Color
     var showsStars = false
     var showsDunes = false
+    var isCelosia = false
 }
 
 enum StrideWallpaperCatalog {
@@ -18,6 +19,9 @@ enum StrideWallpaperCatalog {
     }
 
     static let all: [StrideWallpaperSpec] = [
+        StrideWallpaperSpec(name: "celosia", title: "Celosia",
+                            palette: [rgb(0.22, 0.05, 0.20), rgb(0.10, 0.03, 0.14)],
+                            glow: rgb(0.80, 0.25, 0.45), accent: rgb(0.95, 0.45, 0.40), isCelosia: true),
         StrideWallpaperSpec(name: "aurora", title: "Aurora",
                             palette: [rgb(0.015, 0.23, 0.28), rgb(0.12, 0.055, 0.32)],
                             glow: rgb(0.18, 0.92, 0.74), accent: rgb(0.32, 0.48, 1)),

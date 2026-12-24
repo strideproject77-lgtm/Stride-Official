@@ -15,7 +15,8 @@ struct StrideIOSHomeScreen: View {
     let onStore: () -> Void
     let onExitHomeScreen: () -> Void
 
-    @AppStorage("stride.iosHome.wallpaper") private var wallpaper = "aurora"
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("stride.iosHome.wallpaper") private var wallpaper = "celosia"
     @AppStorage("stride.iosHome.wallpaperImagePath") private var customWallpaperPath = ""
     @AppStorage("stride.iosHome.iconAppearance") private var iconAppearance = "automatic"
     @AppStorage("stride.iosHome.largeIcons") private var largeIcons = false
@@ -117,6 +118,8 @@ struct StrideIOSHomeScreen: View {
                         .scaledToFill()
                         .frame(width: geometry.size.width, height: geometry.size.height)
                         .clipped()
+                } else if StrideWallpaperCatalog.spec(wallpaper).isCelosia {
+                    StrideCelosiaWallpaper(isDark: colorScheme == .dark)
                 } else {
                     LinearGradient(colors: wallpaperPalette(wallpaper), startPoint: .topLeading, endPoint: .bottomTrailing)
                     Circle()
@@ -169,9 +172,13 @@ struct StrideIOSHomeScreen: View {
 
     private func wallpaperPreview(_ name: String) -> some View {
         ZStack {
-            LinearGradient(colors: wallpaperPalette(name), startPoint: .topLeading, endPoint: .bottomTrailing)
-            Circle().fill(wallpaperGlow(name).opacity(0.8)).frame(width: 105, height: 105).blur(radius: 20).offset(x: 38, y: -32)
-            Ellipse().fill(wallpaperAccent(name).opacity(0.7)).frame(width: 130, height: 80).blur(radius: 18).offset(x: -35, y: 42)
+            if StrideWallpaperCatalog.spec(name).isCelosia {
+                StrideCelosiaWallpaper(isDark: colorScheme == .dark)
+            } else {
+                LinearGradient(colors: wallpaperPalette(name), startPoint: .topLeading, endPoint: .bottomTrailing)
+                Circle().fill(wallpaperGlow(name).opacity(0.8)).frame(width: 105, height: 105).blur(radius: 20).offset(x: 38, y: -32)
+                Ellipse().fill(wallpaperAccent(name).opacity(0.7)).frame(width: 130, height: 80).blur(radius: 18).offset(x: -35, y: 42)
+            }
             if name == "cosmic" {
                 ForEach(0..<12, id: \.self) { i in
                     Circle().fill(.white.opacity(0.8)).frame(width: 1.5).offset(x: CGFloat((i * 19) % 88 - 44), y: CGFloat((i * 31) % 120 - 60))
