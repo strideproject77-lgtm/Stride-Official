@@ -165,6 +165,10 @@ name = "stride-elf-inspector"
 version = "0.1.0"
 
 [[package]]
+name = "stride-linux-compat"
+version = "0.1.0"
+
+[[package]]
 name = "stride-native-loader"
 version = "0.1.0"
 dependencies = [
