@@ -405,8 +405,21 @@ fn register_view_framework(jni: &mut JniNativeRegistry) {
     jni.register("Landroid/view/View;", "findViewById", "(I)Landroid/view/View;", |env, args| {
         let id = receiver(args)?;
         let wanted = args.get(1).map(Value::as_int).unwrap_or(-1);
-        let own = env.get_object_field(id, "mId")?.as_int();
-        Ok(Some(if wanted == own { Value::Object(id) } else { Value::Null }))
+        // Depth-first search of the view itself and its descendants (View.findViewById
+        // semantics); AppCompat looks up its content container inside the sub-decor tree.
+        fn search(env: &JniEnv<'_>, node: u32, wanted: i32, seen: &mut std::collections::HashSet<u32>) -> Result<Value, String> {
+            if !seen.insert(node) { return Ok(Value::Null); }
+            if env.get_object_field(node, "mId")?.as_int() == wanted { return Ok(Value::Object(node)); }
+            let count = env.get_object_field(node, "mChildCount").map(|v| v.as_int()).unwrap_or(0).clamp(0, 4096) as usize;
+            for index in 0..count {
+                if let Some(child) = env.get_object_field(node, &format!("mChild{}", index))?.as_object().filter(|c| *c != 0) {
+                    let found = search(env, child, wanted, seen)?;
+                    if !found.is_null() { return Ok(found); }
+                }
+            }
+            Ok(Value::Null)
+        }
+        Ok(Some(search(env, id, wanted, &mut std::collections::HashSet::new())?))
     });
     // AppCompat's decor pipeline assigns and re-reads view IDs while assembling
     // its toolbar containers (ContentFrameLayout.setId and friends).
@@ -791,6 +804,26 @@ mod tests {
             "(I)V", &[Value::Object(view), Value::Int(color)]).unwrap();
         assert_eq!(heap.get_instance_field(view, "mBackgroundColor").unwrap(), Value::Int(color));
         assert_eq!(heap.get_instance_field(view, "mNeedsDraw").unwrap(), Value::Int(1));
+    }
+
+    #[test]
+    fn view_find_view_by_id_searches_descendants() {
+        let mut jni = JniNativeRegistry::new();
+        register_view_framework(&mut jni);
+        let mut heap = ManagedHeap::default();
+        let parent = heap.allocate_instance("Landroid/view/ViewGroup;").unwrap();
+        let child = heap.allocate_instance("Landroid/view/View;").unwrap();
+        for view in [parent, child] {
+            invoke(&jni, &mut heap, "Landroid/view/View;", "<init>", "(Landroid/content/Context;)V",
+                &[Value::Object(view), Value::Null]).unwrap();
+        }
+        invoke(&jni, &mut heap, "Landroid/view/View;", "setId", "(I)V", &[Value::Object(child), Value::Int(42)]).unwrap();
+        invoke(&jni, &mut heap, "Landroid/view/ViewGroup;", "addView", "(Landroid/view/View;)V",
+            &[Value::Object(parent), Value::Object(child)]).unwrap();
+        assert_eq!(invoke(&jni, &mut heap, "Landroid/view/View;", "findViewById", "(I)Landroid/view/View;",
+            &[Value::Object(parent), Value::Int(42)]).unwrap(), Some(Value::Object(child)));
+        assert_eq!(invoke(&jni, &mut heap, "Landroid/view/View;", "findViewById", "(I)Landroid/view/View;",
+            &[Value::Object(parent), Value::Int(43)]).unwrap(), Some(Value::Null));
     }
 
     #[test]
