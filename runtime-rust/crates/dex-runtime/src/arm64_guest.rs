@@ -11,7 +11,7 @@ use crate::arm64_ext;
 
 // Unity IL2CPP images can exceed 80 MiB before the guest stack is added.
 // Keep a finite per-memory-region cap while allowing those legitimate images.
-pub const MAX_GUEST_MEMORY: usize = 128 * 1024 * 1024;
+pub const MAX_GUEST_MEMORY: usize = 1024 * 1024 * 1024;
 pub const MAX_INSTRUCTIONS_PER_RUN: u64 = 10_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -150,6 +150,18 @@ impl GuestMemory {
         self.bytes.resize(new_len, 0);
         self.map_protection(start, size, MemoryProtection { readable: true, writable: true, executable: false })?;
         let end = start.checked_add(size as u64).ok_or(Arm64Error::AddressOverflow)?;
+        self.heap_range = Some((start, end));
+        self.heap_next = start;
+        Ok(())
+    }
+
+    /// Use the last `size` bytes of the already-allocated buffer as the malloc heap. The caller
+    /// allocates the buffer with `vec![0; n]` (calloc), so untouched heap pages are never committed.
+    pub fn adopt_trailing_heap(&mut self, size: usize) -> Result<(), Arm64Error> {
+        if self.heap_range.is_some() || size == 0 || size > self.bytes.len() { return Err(Arm64Error::MemoryLimit); }
+        let start = self.base.checked_add((self.bytes.len() - size) as u64).ok_or(Arm64Error::AddressOverflow)?;
+        let end = start.checked_add(size as u64).ok_or(Arm64Error::AddressOverflow)?;
+        self.map_protection(start, size, MemoryProtection { readable: true, writable: true, executable: false })?;
         self.heap_range = Some((start, end));
         self.heap_next = start;
         Ok(())
@@ -1553,6 +1565,19 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trailing_heap_serves_allocations_far_beyond_the_old_8mib_cap() {
+        let mut memory = GuestMemory::from_bytes(0x7000_0000_0000, vec![0u8; 80 * 1024 * 1024]).unwrap();
+        memory.adopt_trailing_heap(64 * 1024 * 1024).unwrap();
+        let big = memory.heap_allocate(24 * 1024 * 1024).unwrap();
+        let more = memory.heap_allocate(24 * 1024 * 1024).unwrap();
+        assert!(more > big);
+        memory.write_u8(big + 24 * 1024 * 1024 - 1, 7).unwrap();
+        assert!(memory.heap_allocate(32 * 1024 * 1024).is_err(), "exhaustion still reports failure honestly");
+        memory.heap_free(big).unwrap();
+        assert!(memory.heap_allocate(20 * 1024 * 1024).is_ok());
+    }
+
     use super::*;
 
     #[test]

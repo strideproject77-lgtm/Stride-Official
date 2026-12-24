@@ -21,6 +21,11 @@ use crate::arm64_guest::{
 pub const DEFAULT_GUEST_LOAD_BIAS: u64 = 0x0000_0001_0000_0000;
 pub const GUEST_NATIVE_STACK_SIZE: usize = 1024 * 1024;
 pub const GUEST_NATIVE_HEAP_SIZE: usize = 8 * 1024 * 1024;
+/// Heap of the shared guest process. Large engines (Unity/il2cpp, custom C++ engines) allocate
+/// hundreds of MiB while their constructors and first frames run; an 8 MiB heap made `malloc`
+/// return NULL and the libraries `abort()`. The buffer is calloc-backed so only touched pages
+/// are committed by the OS.
+pub const SHARED_NATIVE_HEAP_SIZE: usize = 384 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeExecutionError {
@@ -456,15 +461,13 @@ impl NativeGuestProcess {
         let total_len = usize::try_from(process_end.checked_sub(lowest)
             .ok_or(NativeExecutionError::EntryAddressOverflow)?)
             .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
-        if total_len.checked_add(GUEST_NATIVE_HEAP_SIZE)
+        if total_len.checked_add(SHARED_NATIVE_HEAP_SIZE)
             .filter(|size| *size <= MAX_GUEST_MEMORY).is_none() {
             return Err(NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit));
         }
 
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(total_len)
-            .map_err(|_| NativeExecutionError::GuestMemory(Arm64Error::MemoryLimit))?;
-        bytes.resize(total_len, 0);
+        // calloc-backed: the heap tail stays uncommitted until the guest touches it.
+        let mut bytes = vec![0u8; total_len + SHARED_NATIVE_HEAP_SIZE];
 
         let mut module_exports = HashMap::new();
         let mut executable_ranges = Vec::new();
@@ -537,7 +540,7 @@ impl NativeGuestProcess {
         let mut jni_state = crate::jni_guest::JniGuestState::default();
         jni_state.install(&mut memory, jni_boundary_base)
             .map_err(NativeExecutionError::DynamicInfo)?;
-        memory.configure_heap(GUEST_NATIVE_HEAP_SIZE)
+        memory.adopt_trailing_heap(SHARED_NATIVE_HEAP_SIZE)
             .map_err(NativeExecutionError::GuestMemory)?;
         memory.enable_strict_protections();
 

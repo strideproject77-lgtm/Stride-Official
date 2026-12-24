@@ -2470,3 +2470,8 @@ Status: no native app verified. Swift/iOS builds not run locally.
 
 ## Update 50 — View.findViewById searches descendants (2048 AppCompat)
 - `View.findViewById` only compared the receiver's own id, so AppCompat's `subDecor.findViewById(action_bar_activity_content)` returned null and `ContentFrameLayout.setId` then failed with a null receiver (2048 TutorialActivity.onCreate). It now does a cycle-safe depth-first search of descendants. Unit-tested; not yet verified on device (needs a 2048 log from a build after this commit).
+
+## Update 51 — shared guest process heap (likely cause of the constructor abort())
+- Hill Climb (libgame ctor) and Subway Surfers (libil2cpp ctor) both ended in `abort()` right after `strtoul` → `strdup` (ABI ids 576/575 in the current table; the earlier "syslog/closelog" reading was wrong). The shared guest process had an 8 MiB malloc heap and `MAX_GUEST_MEMORY` was 128 MiB (Subway's images alone are 118 MiB), so `malloc`/`strdup` returned NULL in constructors and the libraries aborted. This is a diagnosis from the call trace, NOT yet confirmed on device.
+- Fix: `MAX_GUEST_MEMORY` 128 MiB → 1 GiB; shared process buffer is now `vec![0; images + 384 MiB]` (calloc, lazily committed) with `GuestMemory::adopt_trailing_heap`; exhaustion still returns NULL honestly. Isolated per-library images keep the 8 MiB heap.
+- Next device run should show whether the abort is gone; if not, the abort report lists `recent_calls`/`abort_message`/`log_tail`.
