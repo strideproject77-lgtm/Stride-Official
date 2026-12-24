@@ -554,6 +554,7 @@ struct StrideIOSHomeScreen: View {
         } label: {
             VStack(spacing: largeIcons ? 0 : 5) {
                 StrideLauncherIcon(data: item.iconData, accent: accent, size: size, appearance: iconAppearance)
+                    .strideIconGlassRim(size: size)
                     .shadow(color: .black.opacity(0.28), radius: 5, y: 2)
                     .overlay(alignment: .topLeading) {
                         if isEditingIcons {
@@ -583,6 +584,7 @@ struct StrideIOSHomeScreen: View {
             .contentShape(Rectangle())
         }
         .rotationEffect(.degrees(isJiggling ? (globalIndex.isMultiple(of: 2) ? 1.7 : -1.7) : 0))
+        .strideStaggeredAppear(index: globalIndex)
         .animation(isJiggling ? .easeInOut(duration: 0.13).repeatForever(autoreverses: true) : .default,
                    value: isJiggling)
         .simultaneousGesture(LongPressGesture(minimumDuration: 0.38).onEnded { _ in

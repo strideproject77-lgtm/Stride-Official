@@ -2479,3 +2479,6 @@ Status: no native app verified. Swift/iOS builds not run locally.
 ## Update 52 — launch-time PREFLIGHT report (one log lists many blockers)
 - `preflight.rs`: (1) static ARM64 sweep of every executable segment of every loaded native module through the interpreter's real decoder (`InstructionProbe`), grouped by encoding class with sample word/count/first offset (12 s budget, coverage % reported); logged before the shared process is built as `PREFLIGHT_NATIVE_INSTRUCTIONS`. (2) Static DEX API scan (`api_coverage`) over all DEX files, logged as `PREFLIGHT_DEX_API` just before launch (DEX copies kept only until then, capped at 96 MiB). Relocation/symbol gaps were already listed in full by `NATIVE_RELOCATIONS_INCOMPLETE`; constructors/JNI_OnLoad already continue per module after a failure.
 - Limits: static only (cannot see runtime-only failures such as memory/threads/GL); inline data inside code sections can look like unsupported encodings (low counts).
+
+## Update 53 — UI liveliness pass 1 (Swift, NOT compiled locally)
+- New `Views/StrideMotion.swift`: `strideStaggeredAppear(index:)` (icons spring in with a 28 ms stagger) and `strideIconGlassRim(size:)` (faint gradient rim). Applied in `StrideIOSHomeScreen.appIcon`. Needs CodeMagic compile check + on-device look.
