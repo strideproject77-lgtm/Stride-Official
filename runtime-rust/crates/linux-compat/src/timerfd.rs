@@ -78,6 +78,12 @@ impl TimerFd {
         self.armed
     }
 
+    /// Interval between expirations in nanoseconds (0 = one-shot). Read-only
+    /// accessor for `timerfd_gettime`-style reporting by the integration layer.
+    pub fn interval_ns(&self) -> u64 {
+        self.interval_ns
+    }
+
     /// Next expiry deadline, if armed.
     pub fn next_deadline_ns(&self) -> Option<u64> {
         if self.armed {

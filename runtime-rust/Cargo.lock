@@ -157,6 +157,7 @@ dependencies = [
  "stride-axml",
  "stride-dex-inspector",
  "stride-elf-inspector",
+ "stride-linux-compat",
  "stride-native-loader",
 ]
 
