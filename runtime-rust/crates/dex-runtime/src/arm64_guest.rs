@@ -708,6 +708,31 @@ fn report_fault(error: &Arm64Error, cpu: &Arm64Cpu, memory: &GuestMemory, trace:
     ));
 }
 
+/// Decodes single instruction words against the interpreter without any real program state, so a
+/// static sweep over a library's code can list every encoding the interpreter cannot execute.
+/// Only `UnsupportedInstruction` counts; memory faults on the scratch state are expected and ignored.
+pub struct InstructionProbe {
+    memory: GuestMemory,
+}
+
+impl InstructionProbe {
+    const BASE: u64 = 0x10000;
+    pub fn new() -> Self {
+        Self { memory: GuestMemory::new(Self::BASE, 0x4000).expect("scratch probe memory") }
+    }
+
+    pub fn is_unsupported(&mut self, word: u32) -> bool {
+        if self.memory.write_u32(Self::BASE, word).is_err() { return false; }
+        let mut cpu = Arm64Cpu::default();
+        cpu.pc = Self::BASE;
+        cpu.sp = Self::BASE + 0x3000;
+        for register in cpu.x.iter_mut() { *register = Self::BASE + 0x2000; }
+        let mut trace = ExecTrace::default();
+        let result = run_aarch64_with_trap_handler_inner(&mut cpu, &mut self.memory, Self::BASE, 1, None, |_, _, _| Ok(()), &mut trace);
+        matches!(result, Err(Arm64Error::UnsupportedInstruction(_)))
+    }
+}
+
 /// Execute a native function with an explicit top-level return address.
 /// The address is checked before instruction fetch and may be one-past-end.
 pub fn run_aarch64_with_return_trap<F>(

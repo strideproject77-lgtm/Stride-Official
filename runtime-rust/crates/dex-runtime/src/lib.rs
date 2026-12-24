@@ -30,6 +30,7 @@ pub mod shared_prefs;
 pub mod resource_jni;
 pub mod resource_api;
 pub mod api_coverage;
+pub mod preflight;
 mod drawable_xml;
 mod framework_core;
 mod collections;

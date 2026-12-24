@@ -161,6 +161,9 @@ pub struct AndroidRuntime {
     /// Process-wide native address space used when the complete ARM64 dependency
     /// graph has resolved successfully.
     pub native_process: Option<NativeGuestProcess>,
+    /// Raw DEX bytes kept only until the launch-time preflight has scanned them.
+    preflight_dex: Vec<Vec<u8>>,
+    preflight_dex_bytes: usize,
     /// Guest CPU used for native constructors and entry points.
     pub native_cpu: Arm64Cpu,
     /// Interpreter dispatch caches carried between the short-lived ArtVm
@@ -321,6 +324,21 @@ impl AndroidRuntime {
         // dependency graph is valid. Partial graphs keep the established isolated
         // image fallback; they are never mixed into a misleading shared process.
         self.native_process = None;
+        if !self.native_linker.loaded_order.is_empty() {
+            // Preflight: list every ARM64 encoding the interpreter cannot execute, once, up front.
+            let results = crate::preflight::sweep_modules(
+                self.native_linker.loaded_order.iter().filter_map(|name| self.native_linker.modules.get(name)),
+                std::time::Duration::from_secs(12),
+            );
+            let classes: usize = results.iter().map(|(_, sweep)| sweep.classes.len()).sum();
+            self.diagnostics.record_detailed(
+                if classes == 0 { DiagnosticSeverity::Info } else { DiagnosticSeverity::MissingApi },
+                "Preflight", "PREFLIGHT_NATIVE_INSTRUCTIONS",
+                &format!("Static ARM64 sweep found {} unsupported encoding class(es) across {} module(s)", classes, results.len()),
+                Some(&crate::preflight::render_instruction_sweep(&results, 12)),
+                Some("Each class is an encoding the interpreter would reject if executed; implement them before expecting the owning code to run"),
+            );
+        }
         if !self.native_linker.loaded_order.is_empty() && module_blockers.is_empty() {
             match crate::native_process_linker::build_native_guest_process(&self.native_linker) {
                 Ok(process) => {
@@ -1143,6 +1161,8 @@ impl AndroidRuntime {
             native_activity_launcher: NativeActivityLauncher::new(),
             native_images: HashMap::new(),
             native_process: None,
+            preflight_dex: Vec::new(),
+            preflight_dex_bytes: 0,
             native_cpu: Arm64Cpu::default(),
             manifest_bytes: Vec::new(),
         }
@@ -1793,6 +1813,11 @@ impl AndroidRuntime {
                 return Err(error);
             }
         };
+        // Keep a copy for the launch-time preflight, bounded so huge packages cannot add much memory.
+        if self.preflight_dex_bytes + dex_data.len() <= 96 * 1024 * 1024 {
+            self.preflight_dex_bytes += dex_data.len();
+            self.preflight_dex.push(dex_data.to_vec());
+        }
         self.seed_loaded_static_fields();
         self.class_loader.link_hierarchy(&mut self.hierarchy);
         self.diagnostics.record(
@@ -1846,6 +1871,18 @@ impl AndroidRuntime {
         manifest_bytes: &[u8],
         step_budget: usize,
     ) -> LaunchReport {
+        if !self.preflight_dex.is_empty() {
+            let dexes = std::mem::take(&mut self.preflight_dex);
+            self.preflight_dex_bytes = 0;
+            let (report, missing) = crate::preflight::render_dex_preflight(dexes, &self.jni, 80);
+            self.diagnostics.record_detailed(
+                if missing == 0 { DiagnosticSeverity::Info } else { DiagnosticSeverity::MissingApi },
+                "Preflight", "PREFLIGHT_DEX_API",
+                &format!("Static DEX scan: {} framework method(s) called by the package are not served by this runtime", missing),
+                Some(&report),
+                Some("Static call-site scan; unreachable code (ads/analytics SDKs) is included, so rank by call sites and by what the launch path needs"),
+            );
+        }
         self.diagnostics.record(DiagnosticSeverity::Info, "Launcher", "APK launch started", Some(&format!("manifest bytes={}, step budget={}", manifest_bytes.len(), step_budget)));
         let manifest = match parse_manifest(manifest_bytes) {
             Ok(m) => m,
