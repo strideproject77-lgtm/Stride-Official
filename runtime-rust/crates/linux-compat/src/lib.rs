@@ -15,6 +15,11 @@
 //! - Honest failure: anything not implemented returns the real errno, never
 //!   a fake success.
 
+pub mod epoll;
 pub mod eventfd;
 pub mod futex;
+pub mod net;
+pub mod poll;
+pub mod procfs;
+pub mod sysprops;
 pub mod timerfd;
