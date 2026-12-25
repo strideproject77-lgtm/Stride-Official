@@ -68,6 +68,7 @@ pub mod native_execution;
 pub mod native_process_linker;
 pub mod jit;
 pub mod arm64_jit;
+pub mod jit_engine;
 pub mod jit_capability;
 pub mod mode;
 pub mod native_exec;

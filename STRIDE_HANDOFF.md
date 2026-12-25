@@ -2482,3 +2482,10 @@ Status: no native app verified. Swift/iOS builds not run locally.
 
 ## Update 53 — UI liveliness pass 1 (Swift, NOT compiled locally)
 - New `Views/StrideMotion.swift`: `strideStaggeredAppear(index:)` (icons spring in with a 28 ms stagger) and `strideIconGlassRim(size:)` (faint gradient rim). Applied in `StrideIOSHomeScreen.appIcon`. Needs CodeMagic compile check + on-device look.
+
+## Update 54 — Block JIT connected (not yet run on any Apple CPU by this author)
+- New `jit_engine.rs`; `arm64_jit.rs` now translates loads/stores; interpreter enters translated blocks at block heads. `BLOCK_JIT_IMPLEMENTED = true`. See `docs/JIT_DESIGN.md`.
+- App: probe + engine enable for Auto/JIT, benchmark + stats lines in the session log, "JIT status" row placed in Settings.
+- Fixed: macOS-only compile error in `jit_capability.rs`; probe skipped the pre-iOS-26 mprotect path and went straight to the `brk` protocol (could kill the app).
+- Verified on Linux only (workspace tests, fuzzed differential, llvm-mc check of emitted encodings, type-check of Apple-only Rust). Swift uncompiled; no device evidence.
+- Next: `docs/prompts/NEXT_JIT_PROMPT.md`.

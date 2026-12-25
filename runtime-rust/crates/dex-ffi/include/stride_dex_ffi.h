@@ -88,6 +88,15 @@ int32_t stride_jit_capability_state(StrideJitCapability *out);
 int32_t stride_jit_capability_event_line(char *out, uint32_t out_len);
 
 /*
+ * Block JIT engine. Enable only after the probe reported "available"
+ * (debugger_protocol = 1 when the region came from the iOS 26 debug-server protocol).
+ */
+int32_t stride_jit_engine_enable(uint8_t debugger_protocol, char *out, uint32_t out_len);
+void stride_jit_engine_disable(void);
+int32_t stride_jit_engine_stats_line(char *out, uint32_t out_len);
+int32_t stride_jit_benchmark_line(char *out, uint32_t out_len);
+
+/*
  * iOS 26 TXM/SPTM breakpoint protocol (StikDebug/StikJIT INTEGRATION.md;
  * docs/JIT_ENVIRONMENTS.md 3.6). With a non-NULL address, ask the attached
  * debug server to mark address..address+length executable; with NULL, ask it

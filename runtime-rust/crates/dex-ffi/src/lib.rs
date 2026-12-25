@@ -267,6 +267,46 @@ pub unsafe extern "C" fn stride_jit_capability_event_line(out: *mut u8, out_len:
     0
 }
 
+// --- Block JIT engine ---------------------------------------------------------
+
+unsafe fn write_line(out: *mut u8, out_len: u32, line: &str) -> i32 {
+    if out.is_null() || out_len < 16 { return 1; }
+    let destination = unsafe { slice::from_raw_parts_mut(out, out_len as usize) };
+    write_c_string(destination, line);
+    0
+}
+
+/// Allocates executable memory, proves it with a stub and enables translation for runtimes
+/// created afterwards. Call only after the capability probe reported "available".
+/// Returns 0 on success; the message buffer explains either outcome.
+#[no_mangle]
+pub unsafe extern "C" fn stride_jit_engine_enable(debugger_protocol: u8, out: *mut u8, out_len: u32) -> i32 {
+    let result = stride_dex_runtime::jit_engine::enable(debugger_protocol != 0);
+    let (status, line) = match result {
+        Ok(()) => (0, "[EVENT] JIT_ENGINE status=enabled".to_string()),
+        Err(reason) => (2, format!("[EVENT] JIT_ENGINE status=failed reason={reason}")),
+    };
+    unsafe { write_line(out, out_len, &line) };
+    status
+}
+
+#[no_mangle]
+pub extern "C" fn stride_jit_engine_disable() {
+    stride_dex_runtime::jit_engine::disable();
+}
+
+/// Counters proving whether translated code really ran.
+#[no_mangle]
+pub unsafe extern "C" fn stride_jit_engine_stats_line(out: *mut u8, out_len: u32) -> i32 {
+    unsafe { write_line(out, out_len, &stride_dex_runtime::jit_engine::stats_line()) }
+}
+
+/// Runs the same guest loop interpreted and translated and reports both times.
+#[no_mangle]
+pub unsafe extern "C" fn stride_jit_benchmark_line(out: *mut u8, out_len: u32) -> i32 {
+    unsafe { write_line(out, out_len, &stride_dex_runtime::jit_engine::benchmark_line()) }
+}
+
 #[cfg(test)]
 mod jit_capability_tests {
     use super::*;

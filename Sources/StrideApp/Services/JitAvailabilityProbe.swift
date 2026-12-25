@@ -131,6 +131,44 @@ enum JitAvailabilityProbe {
         return cachedResult
     }
 
+    // MARK: - Block JIT engine
+
+    private static var usedDebugProtocol = false
+    private static var engineLine: String?
+
+    /// Turns translation on after a successful probe and returns the session-log line.
+    /// Armed with the crash sentinel: it executes a stub from the code arena.
+    static func enableEngine() -> String {
+        if let line = engineLine { return line }
+        armSentinel()
+        var buffer = [CChar](repeating: 0, count: 256)
+        let status = stride_jit_engine_enable(usedDebugProtocol ? 1 : 0, &buffer, UInt32(buffer.count))
+        if usedDebugProtocol { stride_jit_txm_debug_detach() }
+        clearSentinel()
+        let line = String(cString: buffer)
+        if status == 0 { engineLine = line }
+        return line
+    }
+
+    static func disableEngine() {
+        stride_jit_engine_disable()
+        engineLine = nil
+    }
+
+    static func engineStatsLine() -> String {
+        var buffer = [CChar](repeating: 0, count: 256)
+        _ = stride_jit_engine_stats_line(&buffer, UInt32(buffer.count))
+        return String(cString: buffer)
+    }
+
+    static func benchmarkLine() -> String {
+        var buffer = [CChar](repeating: 0, count: 256)
+        armSentinel()
+        _ = stride_jit_benchmark_line(&buffer, UInt32(buffer.count))
+        clearSentinel()
+        return String(cString: buffer)
+    }
+
     // MARK: - Entry points
 
     /// Run the real capability ladder. Automatic callers (launch path) get the
@@ -183,7 +221,20 @@ enum JitAvailabilityProbe {
         var serverAllocated = false
         let debugged = (codeSigningFlags() ?? 0) & csDebugged != 0
 
-        if region == nil, debugged {
+        // Before iOS 26 an attached debugger (CS_DEBUGGED) lets an ordinary page be written
+        // and then made executable with mprotect; no MAP_JIT and no breakpoint protocol.
+        let needsTXM = ProcessInfo.processInfo.isOperatingSystemAtLeast(
+            OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0))
+        var protectAfterWrite = false
+        if region == nil, debugged, !needsTXM {
+            let writable = mmap(nil, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+            if let writable = writable, writable != failed {
+                region = writable
+                protectAfterWrite = true
+            }
+        }
+
+        if region == nil, debugged, needsTXM {
             // iOS 26 TXM/SPTM: where the hardware protects page tables, a debugger
             // attach alone is not enough — every executable region must be prepared
             // through the attached debug server first (docs/JIT_ENVIRONMENTS.md 3.6).
@@ -196,7 +247,7 @@ enum JitAvailabilityProbe {
             if let prepared = prepared, prepared != failed {
                 region = prepared
                 serverAllocated = true
-                stride_jit_txm_debug_detach()
+                usedDebugProtocol = true // detached after the engine has its arena
                 clearSentinel()
                 log("[MODE] JIT probe: debug server prepared an executable region")
             } else {
@@ -217,11 +268,11 @@ enum JitAvailabilityProbe {
         // A manual retry after a crash with the mapping already present: on TXM
         // hardware the mapping can exist and still not be executable, so the
         // retry asks the debug server to prepare this very region first.
-        if manualRetry && !serverAllocated && debugged {
+        if manualRetry && !serverAllocated && debugged && needsTXM {
             armSentinel()
             let prepared = stride_jit_txm_prepare_region(region, pageSize)
             if let prepared = prepared, prepared != failed {
-                stride_jit_txm_debug_detach()
+                usedDebugProtocol = true
                 clearSentinel()
                 log("[MODE] JIT probe: debug server prepared the mapped region (TXM/SPTM)")
             } else {
@@ -241,6 +292,14 @@ enum JitAvailabilityProbe {
             if let base = bytes.baseAddress { memcpy(region, base, bytes.count) }
         }
         writeProtect?(1)
+        if protectAfterWrite && mprotect(region, pageSize, PROT_READ | PROT_EXEC) != 0 {
+            let osErrno = errno
+            clearSentinel()
+            let detail = "The system refused to make memory executable (errno \(osErrno))."
+            let result = Result(available: false, method: "", eventLine: "", detail: detail)
+            let line = report(result, reason: reasonNoExecutableMemory, errnoValue: osErrno, log: log)
+            return Result(available: false, method: "", eventLine: line, detail: detail)
+        }
         stride_sys_icache_invalidate(region, stub.count * MemoryLayout<UInt32>.size)
 
         log("[MODE] JIT probe: running stub")

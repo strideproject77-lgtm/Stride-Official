@@ -118,6 +118,8 @@ pub struct GuestMemory {
     /// Most recent fault description (address/width/permission or host-call failure) so a bare
     /// `MemoryOutOfBounds` can be diagnosed from device logs.
     last_fault: std::cell::RefCell<Option<String>>,
+    /// Present only when the JIT engine is enabled (or a test attached one).
+    jit: Option<Box<crate::jit_engine::JitAttachment>>,
 }
 
 impl GuestMemory {
@@ -127,13 +129,13 @@ impl GuestMemory {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size).map_err(|_| Arm64Error::MemoryLimit)?;
         bytes.resize(size, 0);
-        Ok(Self { base, bytes, protected_ranges: Vec::new(), last_range: [std::cell::Cell::new(0), std::cell::Cell::new(0)], strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new(), last_fault: std::cell::RefCell::new(None) })
+        Ok(Self { base, bytes, protected_ranges: Vec::new(), last_range: [std::cell::Cell::new(0), std::cell::Cell::new(0)], strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new(), last_fault: std::cell::RefCell::new(None), jit: crate::jit_engine::default_attachment() })
     }
 
     pub fn from_bytes(base: u64, bytes: Vec<u8>) -> Result<Self, Arm64Error> {
         if bytes.len() > MAX_GUEST_MEMORY { return Err(Arm64Error::MemoryLimit); }
         base.checked_add(bytes.len() as u64).ok_or(Arm64Error::AddressOverflow)?;
-        Ok(Self { base, bytes, protected_ranges: Vec::new(), last_range: [std::cell::Cell::new(0), std::cell::Cell::new(0)], strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new(), last_fault: std::cell::RefCell::new(None) })
+        Ok(Self { base, bytes, protected_ranges: Vec::new(), last_range: [std::cell::Cell::new(0), std::cell::Cell::new(0)], strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new(), last_fault: std::cell::RefCell::new(None), jit: crate::jit_engine::default_attachment() })
     }
 
     pub fn base(&self) -> u64 { self.base }
@@ -270,7 +272,51 @@ impl GuestMemory {
     }
 
     /// Enable page/segment permission enforcement. Unmapped bytes become inaccessible.
-    pub fn enable_strict_protections(&mut self) { self.strict_protections = true; }
+    pub fn enable_strict_protections(&mut self) {
+        self.strict_protections = true;
+        self.invalidate_jit();
+    }
+
+    pub(crate) fn strict_protections_enabled(&self) -> bool { self.strict_protections }
+    /// Replaces the JIT attachment (`None` keeps this memory interpreter-only).
+    pub fn set_jit(&mut self, jit: Option<Box<crate::jit_engine::JitAttachment>>) { self.jit = jit; }
+    pub(crate) fn has_jit(&self) -> bool { self.jit.is_some() }
+    pub(crate) fn take_jit(&mut self) -> Option<Box<crate::jit_engine::JitAttachment>> { self.jit.take() }
+    pub(crate) fn put_jit(&mut self, jit: Box<crate::jit_engine::JitAttachment>) { self.jit = Some(jit); }
+    pub(crate) fn jit_bytes(&mut self) -> &mut [u8] { &mut self.bytes }
+    fn invalidate_jit(&mut self) {
+        if let Some(jit) = self.jit.as_mut() { jit.invalidate(); }
+    }
+
+    /// Instruction word for translation: only from pages the guest cannot modify.
+    pub(crate) fn jit_fetch(&self, address: u64) -> Option<u32> {
+        let index = self.protected_ranges.partition_point(|region| region.start <= address).checked_sub(1)?;
+        let region = &self.protected_ranges[index];
+        if !region.protection.executable || region.protection.writable || address.checked_add(4)? > region.end {
+            return None;
+        }
+        let range = self.range(address, 4).ok()?;
+        Some(u32::from_le_bytes(self.bytes[range].try_into().ok()?))
+    }
+
+    /// One byte per 4 KiB page (relative to `base`): which native loads and stores are allowed.
+    /// Only pages lying entirely inside one mapping get bits; everything else is left to the
+    /// interpreter's exact checks.
+    pub(crate) fn jit_page_table(&self) -> Vec<u8> {
+        let mut pages = vec![0u8; self.bytes.len() >> 12];
+        let limit = self.base.saturating_add(self.bytes.len() as u64);
+        for region in &self.protected_ranges {
+            let start = region.start.max(self.base) - self.base;
+            let end = region.end.min(limit).saturating_sub(self.base);
+            let mut bits = 0u8;
+            if region.protection.readable { bits |= crate::arm64_jit::PAGE_READ; }
+            if region.protection.writable && !region.protection.executable { bits |= crate::arm64_jit::PAGE_WRITE; }
+            for page in ((start + 0xFFF) >> 12)..(end >> 12) {
+                pages[page as usize] = bits;
+            }
+        }
+        pages
+    }
 
     /// Assign permissions to a non-overlapping guest range.
     pub fn map_protection(&mut self, address: u64, length: usize, protection: MemoryProtection) -> Result<(), Arm64Error> {
@@ -282,6 +328,7 @@ impl GuestMemory {
         }
         self.protected_ranges.push(ProtectedRange { start: address, end, protection });
         self.protected_ranges.sort_by_key(|region| region.start);
+        self.invalidate_jit();
         self.last_range[0].set(0);
         self.last_range[1].set(0);
         Ok(())
@@ -777,6 +824,10 @@ where
     }
     cpu.halted = false;
     let mut executed_this_run = 0u64;
+    // Translated code is only entered at block heads (after a branch or a side exit).
+    let use_jit = memory.has_jit();
+    let mut at_block_head = use_jit;
+    let mut head_after_next = false;
 
     while executed_this_run < instruction_budget {
         if return_address == Some(cpu.pc) {
@@ -788,7 +839,19 @@ where
             });
         }
         if cpu.pc & 3 != 0 { return Err(Arm64Error::MisalignedProgramCounter); }
+        if at_block_head {
+            at_block_head = false;
+            let run = crate::jit_engine::run_blocks(cpu, memory, return_address, instruction_budget - executed_this_run);
+            executed_this_run += run.instructions;
+            head_after_next = run.side_exit;
+            if run.instructions > 0 { continue; }
+        }
         let instruction = memory.fetch_instruction(cpu.pc)?;
+        if use_jit {
+            // Bits 28:26 = 101 is the branch / exception / system group.
+            at_block_head = instruction & 0x1C00_0000 == 0x1400_0000 || head_after_next;
+            head_after_next = false;
+        }
         let current_pc = cpu.pc;
         trace.ring[(trace.count & 15) as usize] = (current_pc, instruction);
         trace.count += 1;

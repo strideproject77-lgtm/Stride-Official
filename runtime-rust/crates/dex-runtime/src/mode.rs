@@ -1,7 +1,7 @@
 //! Execution policy for Stride's single Android runtime: Auto (JIT when the
 //! probe proved it and the translator ships), Force JIT, Force interpreter.
 use std::fmt;
-pub const BLOCK_JIT_IMPLEMENTED: bool = false;
+pub const BLOCK_JIT_IMPLEMENTED: bool = true;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExecutionMode { #[default] JitLess, Jit, Auto }
 impl ExecutionMode {
@@ -29,7 +29,7 @@ impl ExecutionMode{
 }
 #[cfg(test)] mod tests{use super::*;#[test]fn migrates(){assert_eq!(ExecutionMode::from_stored("jitlessP12"),Some(ExecutionMode::JitLess));assert_eq!(ExecutionMode::from_stored("externalJIT"),Some(ExecutionMode::Jit));}
 #[test]fn jit_fails_closed(){let p=ExecutionMode::Jit.resolve(RuntimeCapabilities::default());assert_eq!(p.effective,None);assert_eq!(p.blocker,Some(UnavailableReason::JitNotAvailable));}
-#[test]fn jit_translator_is_not_claimed(){let p=ExecutionMode::Jit.resolve(RuntimeCapabilities{jit_available:true});assert_eq!(p.blocker,Some(UnavailableReason::JitTranslatorNotImplemented));}
+#[test]fn jit_uses_the_block_translator_when_the_probe_passed(){let p=ExecutionMode::Jit.resolve(RuntimeCapabilities{jit_available:true});assert_eq!(p.effective,Some(ExecutionMode::Jit));assert_eq!(p.native,NativeExecutionBackend::BlockJit);assert_eq!(p.blocker,None);}
 #[test]fn fallback_is_explicit(){let p=ExecutionMode::Jit.resolve_allowing_fallback(RuntimeCapabilities::default(),true);assert_eq!(p.effective,Some(ExecutionMode::JitLess));assert!(p.fell_back);}
 #[test]fn auto_mode_stores_and_round_trips(){assert_eq!(ExecutionMode::from_stored("auto"),Some(ExecutionMode::Auto));assert_eq!(ExecutionMode::from_u8(2),Some(ExecutionMode::Auto));assert_eq!(ExecutionMode::Auto.as_u8(),2);assert_eq!(ExecutionMode::default(),ExecutionMode::JitLess);}
-#[test]fn auto_never_blocks_and_keeps_the_interpreter_until_proven(){let p=ExecutionMode::Auto.resolve(RuntimeCapabilities{jit_available:true});assert_eq!(p.effective,Some(ExecutionMode::JitLess));assert_eq!(p.native,NativeExecutionBackend::Interpreter);assert!(!p.fell_back);assert_eq!(p.blocker,None);let p=ExecutionMode::Auto.resolve(RuntimeCapabilities::default());assert_eq!(p.effective,Some(ExecutionMode::JitLess));assert_eq!(p.blocker,None);}}
+#[test]fn auto_never_blocks_and_uses_jit_only_when_probed(){let p=ExecutionMode::Auto.resolve(RuntimeCapabilities{jit_available:true});assert_eq!(p.effective,Some(ExecutionMode::Jit));assert_eq!(p.native,NativeExecutionBackend::BlockJit);assert!(!p.fell_back);assert_eq!(p.blocker,None);let p=ExecutionMode::Auto.resolve(RuntimeCapabilities::default());assert_eq!(p.effective,Some(ExecutionMode::JitLess));assert_eq!(p.blocker,None);}}
