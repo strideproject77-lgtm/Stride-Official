@@ -523,7 +523,7 @@ struct StrideIOSAppLibraryScreen: View {
 /// Uses the platform's real Liquid Glass material on supported systems and a layered,
 /// wallpaper-sampling material fallback on older iOS releases.
 @ViewBuilder
-private func libraryGlass<S: Shape>(_ shape: S) -> some View {
+private func libraryGlass<S: InsettableShape>(_ shape: S) -> some View {
     if #available(iOS 26.0, *) {
         Color.clear
             .glassEffect(.regular, in: shape)
