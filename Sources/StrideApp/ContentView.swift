@@ -541,6 +541,8 @@ struct ContentView: View {
                         Text(backgroundPolicyDescription).font(.system(size: 12)).foregroundStyle(muted)
                             .fixedSize(horizontal: false, vertical: true)
                     }.padding(14)
+                    settingsDivider
+                    JitStatusSettingsRow()
                 }
 
                 settingsGroup("Personalization", footer: homeExperience == "ios"
@@ -2021,11 +2023,11 @@ private struct APKDetailSheet: View {
                 AppProfileClassifier.classify(packageURLs: packageURLs)
             }.value
             isPreparingLaunch = false
-            beginLaunch(mode: mode, nativeProfile: profile)
+            await beginLaunch(mode: mode, nativeProfile: profile)
         }
     }
 
-    private func beginLaunch(mode: StrideExecutionMode, nativeProfile: AppNativeProfile) {
+    private func beginLaunch(mode: StrideExecutionMode, nativeProfile: AppNativeProfile) async {
                         appNativeProfile = nativeProfile
                         if mode == .jitless, nativeProfile.weight == .heavy,
                            !StrideExecutionPreferences.heavyWarningAcknowledged(for: item.fileURL) {
@@ -2035,10 +2037,17 @@ private struct APKDetailSheet: View {
                             showingHeavyAppAlert = true
                             return
                         }
-                        // Real capability probe at launch time; never assumed.
+                        // Real capability probe at launch time; never assumed. Auto and Force JIT
+                        // probe; Force interpreter never probes (it reports disabled_by_mode below).
+                        // The probe touches executable memory, so it must never run on the main
+                        // thread; it also runs at most once per process launch (JitAvailabilityProbe
+                        // caches the result and enforces the crash sentinel).
                         let allowFallback = jitlessFallbackOnce
                         jitlessFallbackOnce = false
-                        let jitProbe = mode == .jit ? JitAvailabilityProbe.run() : nil
+                        var jitProbe: JitAvailabilityProbe.Result?
+                        if mode == .jit || mode == .auto {
+                            jitProbe = await Task.detached(priority: .userInitiated) { JitAvailabilityProbe.run() }.value
+                        }
                         if mode == .jit, jitProbe?.available != true, !allowFallback {
                             jitUnavailableDetail = jitProbe?.detail ?? ""
                             lastRunLabel = "Blocked · JIT is not enabled"
@@ -2077,6 +2086,9 @@ private struct APKDetailSheet: View {
                             appendSessionLog("[MODE] requested=\(mode.title) · managed backend=interpreter")
                             if let jitProbe {
                                 appendSessionLog("[MODE] JIT probe: \(jitProbe.available ? "available" : "unavailable") — \(jitProbe.detail)")
+                                if !jitProbe.eventLine.isEmpty { appendSessionLog(jitProbe.eventLine) }
+                            } else if mode == .jitless {
+                                appendSessionLog(JitAvailabilityProbe.reportDisabledByMode(log: { _ in }))
                             }
                             appendSessionLog("[SESSION] Started: \(Date().formatted(date: .abbreviated, time: .standard))")
                             do {

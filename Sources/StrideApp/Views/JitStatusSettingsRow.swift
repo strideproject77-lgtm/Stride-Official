@@ -1,9 +1,12 @@
 import SwiftUI
 
-/// Settings "JIT status" row (Phase 1 Part A). Runs the real capability probe on
-/// demand and shows the detected method with per-method help text. Attribution
-/// never gates: only the executed stub grants Available (docs/JIT_ENVIRONMENTS.md
-/// section 7). No SideStore/Husk references anywhere in UI or docs.
+/// Settings "JIT status" row (Phase 1 Part A + Phase 1B Milestone 1). Shows the
+/// latest probe result for this process (or the persistent crash sentinel)
+/// without ever probing on a redraw; tapping runs the real probe on demand.
+/// The tap is also the documented manual retry past the crash sentinel
+/// (docs/JIT_ENVIRONMENTS.md 5.6). Attribution never gates: only the executed
+/// stub grants Available (docs/JIT_ENVIRONMENTS.md section 7). No
+/// SideStore/Husk references anywhere in UI or docs.
 struct JitStatusSettingsRow: View {
     @State private var headline = "Not checked this session"
     @State private var detail = "Tap to run the real probe: it asks the OS for executable memory, writes and runs a stub, and reports how it was made possible."
@@ -35,6 +38,7 @@ struct JitStatusSettingsRow: View {
         }
         .buttonStyle(.plain)
         .disabled(checking)
+        .onAppear { reflectLatestResult() }
     }
 
     private var icon: String {
@@ -47,12 +51,34 @@ struct JitStatusSettingsRow: View {
         return available ? .green : .gray
     }
 
+    /// Reflect the launch probe without probing: reads the process-wide result
+    /// (or the persistent crash sentinel). A SwiftUI redraw never probes
+    /// (Phase 1B Milestone 1: once per process launch, off the main thread).
+    private func reflectLatestResult() {
+        if JitAvailabilityProbe.sentinelActive() {
+            available = false
+            headline = "JIT unavailable — execution test failed"
+            detail = "The last probe crashed or was killed while testing executable memory. Automatic probing stays off for safety. Tap the row to retry manually."
+            return
+        }
+        guard let last = JitAvailabilityProbe.lastResult else { return }
+        apply(last)
+    }
+
+    private func apply(_ result: JitAvailabilityProbe.Result) {
+        let summary = Self.summarize(result)
+        headline = summary.headline
+        detail = summary.detail
+        available = result.available
+    }
+
     private func runProbe() {
         checking = true
         Task.detached(priority: .userInitiated) {
-            // The same probe the launch path uses. It records the result in the Rust
+            // Manual retry: the documented escape hatch past the crash sentinel
+            // and the once-per-launch cache. It records the result in the Rust
             // core and logs the canonical [EVENT] JIT_CAPABILITY line (NSLog here).
-            let result = JitAvailabilityProbe.run(log: { _ in })
+            let result = JitAvailabilityProbe.run(manualRetry: true, log: { _ in })
             let summary = Self.summarize(result)
             await MainActor.run {
                 headline = summary.headline
@@ -63,7 +89,8 @@ struct JitStatusSettingsRow: View {
         }
     }
 
-    /// Per-method help text (docs/JIT_ENVIRONMENTS.md section 7).
+    /// Per-method help text (docs/JIT_ENVIRONMENTS.md section 7). Pure static
+    /// copy only, safe to call from a detached task.
     private static func summarize(_ result: JitAvailabilityProbe.Result) -> (headline: String, detail: String) {
         if result.available {
             switch result.method {
