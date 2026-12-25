@@ -2,13 +2,13 @@ name: Stride
 options:
   bundleIdPrefix: com.strideproject
   deploymentTarget:
-    iOS: "15.0"
+    iOS: "17.0"
   createIntermediateGroups: true
 settings:
   base:
     SWIFT_VERSION: "5.9"
     SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) STRIDE_DEVELOPER_MODE"
-    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     TARGETED_DEVICE_FAMILY: "1"
 packages:
   ZIPFoundation:

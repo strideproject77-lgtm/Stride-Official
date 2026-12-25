@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import LiquidGlass
 
 /// iPhone-style App Library (iOS 27 look). It is drawn over the Home Screen wallpaper with a
 /// blur, shows category tiles with a 2x2 icon grid, and switches to an A-Z list while searching.
@@ -102,55 +103,60 @@ struct StrideIOSAppLibraryScreen: View {
     // MARK: Body
 
     var body: some View {
-        ZStack {
-            // The Home Screen wallpaper stays visible behind this page; blur and dim it the way
-            // iOS does for the App Library.
-            ZStack {
-                Rectangle().fill(.ultraThinMaterial)
-                LinearGradient(
-                    colors: [Color.black.opacity(0.12), Color.black.opacity(0.30), Color.black.opacity(0.16)],
-                    startPoint: .topLeading, endPoint: .bottomTrailing
-                )
-                RadialGradient(colors: [Color.white.opacity(0.12), .clear],
-                               center: .topLeading, startRadius: 4, endRadius: 430)
-                RadialGradient(colors: [accent.opacity(0.13), .clear],
-                               center: .bottomTrailing, startRadius: 12, endRadius: 360)
+        GlassScene(material: .regular, appearance: .dark, motion: .full) {
+            GlassContent {
+                ZStack {
+                    LinearGradient(
+                        colors: [Color(red: 0.025, green: 0.035, blue: 0.075),
+                                 Color(red: 0.075, green: 0.085, blue: 0.15),
+                                 Color(red: 0.025, green: 0.03, blue: 0.065)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    )
+                    RadialGradient(colors: [Color.white.opacity(0.18), .clear],
+                                   center: .topLeading, startRadius: 2, endRadius: 470)
+                    RadialGradient(colors: [accent.opacity(0.26), .clear],
+                                   center: .bottomTrailing, startRadius: 8, endRadius: 390)
+                    RadialGradient(colors: [Color.blue.opacity(0.12), .clear],
+                                   center: .center, startRadius: 4, endRadius: 300)
+                }
             }
             .ignoresSafeArea()
 
-            ScrollViewReader { proxy in
-                ZStack(alignment: .trailing) {
-                    ScrollView(showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 19) {
-                            appLibraryHeading
-                            topBar
-                            if isSearching {
-                                searchResults
-                            } else if packages.isEmpty {
-                                emptyState
-                            } else {
-                                categoryGrid
+            ZStack {
+                ScrollViewReader { proxy in
+                    ZStack(alignment: .trailing) {
+                        ScrollView(showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 19) {
+                                appLibraryHeading
+                                topBar
+                                if isSearching {
+                                    searchResults
+                                } else if packages.isEmpty {
+                                    emptyState
+                                } else {
+                                    categoryGrid
+                                }
                             }
+                            .padding(.horizontal, 18)
+                            .padding(.top, 10)
+                            .padding(.bottom, 40)
                         }
-                        .padding(.horizontal, 18)
-                        .padding(.top, 10)
-                        .padding(.bottom, 40)
-                    }
-                    if isSearching && !alphabetSections.isEmpty {
-                        indexRail(proxy: proxy)
-                            .padding(.trailing, 3)
+                        if isSearching && !alphabetSections.isEmpty {
+                            indexRail(proxy: proxy).padding(.trailing, 3)
+                        }
                     }
                 }
-            }
 
-            if let category = selectedCategory {
-                categoryOverlay(category)
-                    .transition(.opacity)
+                if let category = selectedCategory {
+                    categoryOverlay(category)
+                        .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                        .zIndex(2)
+                }
             }
         }
         .preferredColorScheme(.dark)
-        .animation(.easeInOut(duration: 0.2), value: selectedCategory?.id)
-        .animation(.easeInOut(duration: 0.18), value: isSearching)
+        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: selectedCategory?.id)
+        .animation(.easeInOut(duration: 0.2), value: isSearching)
     }
 
     // MARK: Top bar
@@ -521,8 +527,8 @@ struct StrideIOSAppLibraryScreen: View {
 }
 
 
-/// Uses the platform's real Liquid Glass material on supported systems and a layered,
-/// wallpaper-sampling material fallback on older iOS releases.
+/// Glass renderer: the Metal package powers iOS 17–25; iOS 26+ uses
+/// Apple's native glass material while preserving the same shape and layout.
 @ViewBuilder
 private func libraryGlass<S: InsettableShape>(_ shape: S) -> some View {
     if #available(iOS 26.0, *) {
@@ -531,34 +537,25 @@ private func libraryGlass<S: InsettableShape>(_ shape: S) -> some View {
             .overlay {
                 shape.strokeBorder(
                     LinearGradient(
-                        colors: [.white.opacity(0.28), .white.opacity(0.08), .black.opacity(0.10)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
+                        colors: [.white.opacity(0.30), .white.opacity(0.09), .black.opacity(0.12)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
                     ),
-                    lineWidth: 0.65
+                    lineWidth: 0.7
                 )
             }
     } else {
-        shape
-            .fill(.ultraThinMaterial)
-            .overlay {
-                shape.fill(
-                    LinearGradient(
-                        colors: [.white.opacity(0.11), .clear, .black.opacity(0.09)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-            }
-            .overlay {
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [.white.opacity(0.30), .white.opacity(0.10), .black.opacity(0.10)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 0.75
-                )
-            }
+        GlassSurface(material: .regular, appearance: .dark, radius: 23, interactive: true) {
+            Color.clear
+        }
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [.white.opacity(0.34), .white.opacity(0.12), .black.opacity(0.12)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                ),
+                lineWidth: 0.8
+            )
+        }
     }
 }
