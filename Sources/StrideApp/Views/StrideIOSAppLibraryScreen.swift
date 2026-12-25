@@ -259,25 +259,31 @@ struct StrideIOSAppLibraryScreen: View {
             GeometryReader { geometry in
                 let gap: CGFloat = 10
                 let pad: CGFloat = 12
-                let icon = max(30, (geometry.size.width - pad * 2 - gap) / 2)
+                let icon = min(54, max(30, (geometry.size.height - pad * 2 - gap) / 2))
                 let apps = category.apps
                 let direct = apps.count > 4 ? Array(apps.prefix(3)) : Array(apps.prefix(4))
                 let overflow = apps.count > 4 ? Array(apps.dropFirst(3).prefix(4)) : []
                 let slots = direct.count + (overflow.isEmpty ? 0 : 1)
                 ZStack {
-                    libraryGlass(RoundedRectangle(cornerRadius: 25, style: .continuous))
-                    RoundedRectangle(cornerRadius: 25, style: .continuous)
+                    libraryGlass(RoundedRectangle(cornerRadius: 23, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 23, style: .continuous))
+                        .onTapGesture {
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                                selectedCategory = category
+                            }
+                        }
+                    RoundedRectangle(cornerRadius: 23, style: .continuous)
                         .fill(LinearGradient(
                             colors: [.white.opacity(0.075), .clear, .black.opacity(0.10)],
                             startPoint: .topLeading, endPoint: .bottomTrailing
                         ))
                         .allowsHitTesting(false)
-                    RoundedRectangle(cornerRadius: 25, style: .continuous)
+                    RoundedRectangle(cornerRadius: 23, style: .continuous)
                         .strokeBorder(LinearGradient(
                             colors: [.white.opacity(0.34), .white.opacity(0.13), .black.opacity(0.12)],
                             startPoint: .topLeading, endPoint: .bottomTrailing
                         ), lineWidth: 0.85)
-                    RoundedRectangle(cornerRadius: 25, style: .continuous)
+                    RoundedRectangle(cornerRadius: 23, style: .continuous)
                         .trim(from: 0.02, to: 0.43)
                         .stroke(.white.opacity(0.20), style: StrokeStyle(lineWidth: 0.65, lineCap: .round))
                         .padding(1)
@@ -296,7 +302,7 @@ struct StrideIOSAppLibraryScreen: View {
                     .opacity(slots == 0 ? 0 : 1)
                 }
             }
-            .aspectRatio(1, contentMode: .fit)
+            .aspectRatio(1.28, contentMode: .fit)
 
             Text(category.title)
                 .font(.system(size: 13, weight: .medium))
