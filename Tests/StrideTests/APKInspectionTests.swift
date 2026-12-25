@@ -20,7 +20,7 @@ final class APKInspectionTests: XCTestCase {
     }
 
     func testAppLibraryCategorizerDoesNotMatchPartialArtTokenInsideParty() {
-        XCTAssertEqual(StrideAppLibraryCategorizer.group(for: "Party Planner"), .productivityFinance)
+        XCTAssertEqual(StrideAppLibraryCategorizer.group(for: "Party Planner"), .other)
     }
 
     func testAppLibraryCategorizerFallsBackToOtherForUnknownLabels() {
