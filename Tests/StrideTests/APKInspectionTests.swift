@@ -3,6 +3,30 @@ import ZIPFoundation
 @testable import Stride
 
 final class APKInspectionTests: XCTestCase {
+    func testAppLibraryCategorizerGroupsCommonGameLabels() {
+        XCTAssertEqual(StrideAppLibraryCategorizer.group(for: "Subway Surfers"), .games)
+        XCTAssertEqual(StrideAppLibraryCategorizer.group(for: "Hill Climb Racing"), .games)
+        XCTAssertEqual(StrideAppLibraryCategorizer.group(for: "Beach Buggy Racing 2"), .games)
+        XCTAssertEqual(StrideAppLibraryCategorizer.group(for: "2048"), .games)
+    }
+
+    func testAppLibraryCategorizerUsesPurposeRatherThanOneHardCodedAppList() {
+        XCTAssertEqual(StrideAppLibraryCategorizer.group(for: "WhatsApp Messenger"), .social)
+        XCTAssertEqual(StrideAppLibraryCategorizer.group(for: "Google Photos"), .creativity)
+        XCTAssertEqual(StrideAppLibraryCategorizer.group(for: "Spotify Music"), .entertainment)
+        XCTAssertEqual(StrideAppLibraryCategorizer.group(for: "Microsoft Excel"), .productivityFinance)
+        XCTAssertEqual(StrideAppLibraryCategorizer.group(for: "Wikipedia"), .informationReading)
+        XCTAssertEqual(StrideAppLibraryCategorizer.group(for: "Calculator"), .utilities)
+    }
+
+    func testAppLibraryCategorizerDoesNotMatchPartialArtTokenInsideParty() {
+        XCTAssertEqual(StrideAppLibraryCategorizer.group(for: "Party Planner"), .productivityFinance)
+    }
+
+    func testAppLibraryCategorizerFallsBackToOtherForUnknownLabels() {
+        XCTAssertEqual(StrideAppLibraryCategorizer.group(for: "Orchid Companion"), .other)
+    }
+
     func testInvalidFileIsNotReportedAsRunnable() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
