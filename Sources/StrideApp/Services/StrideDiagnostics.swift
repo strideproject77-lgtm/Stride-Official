@@ -39,6 +39,10 @@ final class StrideDiagnostics: ObservableObject {
     @Published private(set) var currentAPK: String?
     @Published private(set) var issueCount = 0
     @Published private(set) var sessionID = UUID().uuidString
+    @Published private(set) var recoveryAvailable = false
+    @Published private(set) var recoveredAPKName = "Unknown app"
+    @Published private(set) var recoveryStartedAt = "Unknown"
+    @Published private(set) var recoveryReason = "Termination reason unavailable"
 
     private let logger = Logger(subsystem: "com.strideproject.stride", category: "diagnostics")
     private let fileManager = FileManager.default
@@ -639,6 +643,10 @@ final class StrideDiagnostics: ObservableObject {
         lastSessionAPKName = apk
 
         let warning = "Previous session did not write a clean end marker (APK: \(apk), started: \(started)). Cause is unknown; this is not proof of a crash or jetsam."
+        recoveryAvailable = true
+        recoveredAPKName = apk
+        recoveryStartedAt = started
+        recoveryReason = "Previous process ended without a clean session marker. iOS did not provide a confirmed termination reason."
         record(.warning, stage: "SESSION", code: "POSSIBLE_PREVIOUS_RUN_TERMINATION", warning)
 
         // Generate a recovery report immediately, before a new APK launch can rotate or
@@ -659,6 +667,21 @@ final class StrideDiagnostics: ObservableObject {
             splitAPKURLs: splitPaths.map { URL(fileURLWithPath: $0) }
         )
         try? fileManager.removeItem(at: markerURL)
+    }
+
+    func recoveryLogText() -> String {
+        flush()
+        let urls = [lastSessionFileURL, latestDiagnosticReportURL(apkName: recoveredAPKName), Optional(logFileURL)].compactMap { $0 }
+        var sections: [String] = []
+        for url in urls {
+            guard let value = try? String(contentsOf: url, encoding: .utf8), !value.isEmpty else { continue }
+            sections.append("===== \(url.lastPathComponent) =====\n\(value)")
+        }
+        return sections.isEmpty ? "No persisted recovery log was available." : sections.joined(separator: "\n\n")
+    }
+
+    func dismissRecovery() {
+        recoveryAvailable = false
     }
 
     /// Reset rolling host logs for a new run while preserving the last completed
