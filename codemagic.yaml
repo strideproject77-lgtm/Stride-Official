@@ -182,16 +182,14 @@ workflows:
           xcodegen --version
           xcodebuild -version
 
-          # Xcode 26 may omit the separately downloadable Metal compiler.
-          if ! xcrun --find metal >/dev/null 2>&1; then
-            echo "Metal compiler missing; downloading Xcode Metal Toolchain."
-            xcodebuild -downloadComponent MetalToolchain
-          else
-            echo "Metal compiler already available."
-          fi
+          # xcrun --find metal can return a launcher even when the Metal component is absent.
+          # Download explicitly on every run; Xcode handles the already-installed case.
+          echo "Ensuring the Xcode Metal Toolchain component is installed."
+          xcodebuild -downloadComponent MetalToolchain 2>&1 | tee "$LOG_DIR/metal-toolchain-install.log"
           METAL_COMPILER="$(xcrun --find metal)"
           test -x "$METAL_COMPILER"
-          echo "Verified Metal compiler: $METAL_COMPILER"
+          xcrun metal -v 2>&1 | tee "$LOG_DIR/metal-toolchain-verify.log"
+          echo "Verified executable Metal compiler: $METAL_COMPILER"
 
           ICON="$ROOT/Assets.xcassets/AppIcon.appiconset/2A0F30DD-B713-4CC0-B16C-3B6B69596D74.png"
           CONTENTS="$ROOT/Assets.xcassets/AppIcon.appiconset/Contents.json"

@@ -59,15 +59,12 @@ jobs:
       - name: Install Xcode Metal Toolchain
         run: |
           set -euo pipefail
-          if ! xcrun --find metal >/dev/null 2>&1; then
-            echo "Metal compiler missing; downloading Xcode Metal Toolchain."
-            xcodebuild -downloadComponent MetalToolchain
-          else
-            echo "Metal compiler already available."
-          fi
+          # The xcrun shim may exist while the separately installed Metal component is absent.
+          xcodebuild -downloadComponent MetalToolchain
           METAL_COMPILER="$(xcrun --find metal)"
           test -x "$METAL_COMPILER"
-          echo "Verified Metal compiler: $METAL_COMPILER"
+          xcrun metal -v
+          echo "Verified executable Metal compiler: $METAL_COMPILER"
 
       - name: Install XcodeGen
         run: |
