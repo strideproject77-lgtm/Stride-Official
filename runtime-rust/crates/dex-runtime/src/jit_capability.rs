@@ -259,6 +259,56 @@ pub fn session_event_line(state: JitState, detail: &str) -> String {
     line
 }
 
+// ---------------------------------------------------------------------------
+// iOS 26 TXM/SPTM app-side breakpoint protocol (Phase 1B Milestone 1).
+//
+// On iOS 26+ hardware with TXM/SPTM, a debugger attach (`CS_DEBUGGED`) alone
+// no longer makes plain `mmap(MAP_JIT)` pages executable: every executable
+// region must be *prepared through the attached debug server* via the
+// StikDebug/StikJIT breakpoint protocol (docs/JIT_ENVIRONMENTS.md 3.6, from
+// the StikJIT INTEGRATION.md guide, December 2026):
+//   * selector 1 (`mov x16,#1; brk #0xf00d; ret`), x0/x1 = region/length —
+//     mark that region executable, or with x0 null ask the server to
+//     allocate an RX region and return it;
+//   * selector 0 (`mov x16,#0; brk #0xf00d; ret`) — detach the protocol.
+// A `brk` with no debug server attached traps and kills the process, so the
+// caller must confirm `CS_DEBUGGED` first. These accessors fail closed
+// (null / no-op) on every host without the protocol, so nothing ever
+// pretends a debug server is there.
+// ---------------------------------------------------------------------------
+
+/// Ask the attached debug server to make `address..address+length`
+/// executable (or, with a null address, to allocate an RX region of `length`
+/// bytes and return it). Returns null wherever the protocol is unavailable.
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+pub fn txm_prepare_region(address: *mut std::os::raw::c_void, length: usize) -> *mut std::os::raw::c_void {
+    apple_arm64::txm_protocol::prepare_region(address, length)
+}
+
+/// Fails closed off Apple silicon: no debug-server protocol exists there.
+#[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios"))))]
+pub fn txm_prepare_region(_address: *mut std::os::raw::c_void, _length: usize) -> *mut std::os::raw::c_void {
+    std::ptr::null_mut()
+}
+
+/// Release the debug server's breakpoint handling for this process.
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+pub fn txm_debug_detach() {
+    apple_arm64::txm_protocol::debug_detach()
+}
+
+/// No-op wherever the protocol is unavailable.
+#[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios"))))]
+pub fn txm_debug_detach() {}
+
+/// C ABI forwarders for the protocol above (`stride_jit_txm_prepare_region` /
+/// `stride_jit_txm_debug_detach`, declared in `stride_dex_ffi.h`). Kept in a
+/// `#[path]` submodule so the crate root never needs editing for protocol
+/// additions; the symbols export to the final staticlib through the
+/// dependency objects (the iOS XCFramework links them from there).
+#[path = "jit_txm_ffi.rs"]
+pub mod txm_ffi;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +415,18 @@ mod tests {
         assert_eq!(JitMethod::from_u8(0), None);
         assert_eq!(JitUnavailableReason::from_u8(2, 13), Some(JitUnavailableReason::NoExecutableMemory { errno: 13 }));
         assert_eq!(JitUnavailableReason::from_u8(0, 0), None);
+    }
+
+    /// The TXM/SPTM breakpoint protocol must fail closed on every host that
+    /// cannot have it (non-Apple-silicon): a null region and a silent detach.
+    /// On Apple silicon the real trampolines run only when the caller has
+    /// confirmed `CS_DEBUGGED` (the Swift probe); they are deliberately not
+    /// exercised by tests — without a debug server the `brk` traps.
+    #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios"))))]
+    #[test]
+    fn txm_protocol_fails_closed_off_apple_silicon() {
+        assert!(txm_prepare_region(std::ptr::null_mut(), 4096).is_null());
+        txm_debug_detach();
     }
 }
 
@@ -508,6 +570,51 @@ pub mod apple_arm64 {
             } else {
                 Err(ExecutionTestFailure::StubReturned(value))
             }
+        }
+    }
+
+    /// iOS 26 TXM/SPTM breakpoint protocol trampolines (top-level docs in
+    /// this file, docs/JIT_ENVIRONMENTS.md 3.6). Naked `brk` sequences
+    /// exactly as published in the StikJIT integration guide: never inlined,
+    /// never optimized, nothing else in the instruction stream.
+    pub mod txm_protocol {
+        use std::arch::global_asm;
+        use std::os::raw::c_void;
+
+        global_asm!(
+            ".globl _stride_jit26_prepare_region",
+            "_stride_jit26_prepare_region:",
+            "mov x16, #1",
+            "brk #0xf00d",
+            "ret",
+        );
+        global_asm!(
+            ".globl _stride_jit26_debug_detach",
+            "_stride_jit26_debug_detach:",
+            "mov x16, #0",
+            "brk #0xf00d",
+            "ret",
+        );
+
+        extern "C" {
+            fn stride_jit26_prepare_region(address: *mut c_void, length: usize) -> *mut c_void;
+            fn stride_jit26_debug_detach();
+        }
+
+        /// Mark `address..address+length` executable through the attached
+        /// debug server, or with a null address ask it to allocate an RX
+        /// region. The caller must confirm `CS_DEBUGGED` first: without a
+        /// debug server the `brk` traps. Returns null when the server
+        /// refuses or is absent.
+        pub fn prepare_region(address: *mut c_void, length: usize) -> *mut c_void {
+            unsafe { stride_jit26_prepare_region(address, length) }
+        }
+
+        /// Detach the protocol after all initial regions are prepared
+        /// (regions introduced later cannot be prepared by the detached
+        /// script, so everything is preallocated first).
+        pub fn debug_detach() {
+            unsafe { stride_jit26_debug_detach() }
         }
     }
 
