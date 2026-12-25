@@ -5,16 +5,30 @@ import StrideDexFFI
 @_silgen_name("sys_icache_invalidate")
 private func stride_sys_icache_invalidate(_ start: UnsafeMutableRawPointer, _ length: Int)
 
-/// Real JIT capability probe (Phase 1 Part A). It never assumes availability: it
-/// asks the OS for an executable region, writes a two-instruction stub
-/// (`mov x0, #42; ret`) and runs it. Only the executed stub grants "available";
-/// the attribution signals gathered alongside only name *how* executable memory
-/// became possible (docs/JIT_ENVIRONMENTS.md 5.5):
+/// Real JIT capability probe (Phase 1 Part A + Phase 1B Milestone 1). It never
+/// assumes availability: it asks the OS for an executable region, writes a
+/// two-instruction stub (`mov x0, #42; ret`) and runs it. Only the executed
+/// stub grants "available"; the attribution signals gathered alongside only
+/// name *how* executable memory became possible (docs/JIT_ENVIRONMENTS.md 5.5):
 /// debugger attach > entitlement install > jailbreak > unidentified.
 ///
 /// The probe result is recorded into the Rust core via `stride_jit_capability_report`,
 /// which resolves the stable `JitState` and builds the canonical
 /// `[EVENT] JIT_CAPABILITY` session-log line — one source of truth for the format.
+///
+/// Phase 1B Milestone 1:
+/// - Probes at most once per process launch per session (automatic callers share
+///   a cached result); a manual retry is the documented escape hatch.
+/// - A persistent crash sentinel brackets every dangerous operation. A SIGKILL
+///   during the execution test cannot be caught, so the sentinel file is the
+///   only witness: if it is still present on the next launch, the probe died
+///   and every automatic probe reports `execution_test_failed` without
+///   retrying. Only a manual retry (Settings) may attempt again.
+/// - On iOS 26 TXM/SPTM hardware a debugger attach alone is not enough: when
+///   the plain `mmap(MAP_JIT)` mapping is refused while `CS_DEBUGGED` is set,
+///   the probe asks the attached debug server to prepare (or allocate) the
+///   executable region through the StikDebug/StikJIT breakpoint protocol
+///   (docs/JIT_ENVIRONMENTS.md 3.6).
 ///
 /// `pthread_jit_write_protect_np` and `csops` are not declared in the iOS SDK
 /// headers, so both are looked up with `dlsym` and only used when the system
@@ -50,10 +64,112 @@ enum JitAvailabilityProbe {
     ]
     private static let reasonNotArm64Host: UInt8 = 1
     private static let reasonNoExecutableMemory: UInt8 = 2
+    private static let reasonExecutionTestFailed: UInt8 = 5
     private static let reasonExecutionTestWrongResult: UInt8 = 6
     private static let reasonDisabledByMode: UInt8 = 7
 
-    static func run(log: (String) -> Void = { NSLog("%@", $0) }) -> Result {
+    // MARK: - Crash sentinel (Phase 1B Milestone 1)
+
+    /// Decision of the pure crash-sentinel gate. Unit-tested in
+    /// Tests/StrideTests/JitAvailabilityProbeTests.swift.
+    enum GateDecision: Equatable {
+        /// No witness of a previous crash (or the caller is a manual retry): probe.
+        case proceed
+        /// The last probe died during the execution test and this is not a
+        /// manual retry: report `execution_test_failed`, do not probe.
+        case blockedPreviousCrash
+    }
+
+    /// Pure gate: a previous crash blocks every automatic probe; only a manual
+    /// retry from Settings may attempt again (docs/JIT_ENVIRONMENTS.md 5.6).
+    static func gate(sentinelActive: Bool, manualRetry: Bool) -> GateDecision {
+        sentinelActive && !manualRetry ? .blockedPreviousCrash : .proceed
+    }
+
+    /// Persistent "probe in progress" witness. A SIGKILL during the execution
+    /// test cannot be caught, so the file's presence on the next launch is the
+    /// only honest evidence that the probe died. Atomic write, plain delete;
+    /// nothing here ever trusts a positive result across launches.
+    static var sentinelFileURL: URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            .map { $0.appendingPathComponent("jit-probe-in-progress.sentinel") }
+    }
+
+    private static func armSentinel() {
+        guard let url = sentinelFileURL else { return }
+        try? Data("in-progress".utf8).write(to: url, options: .atomic)
+    }
+
+    private static func clearSentinel() {
+        guard let url = sentinelFileURL else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// True when a previous probe armed the sentinel and never came back.
+    static func sentinelActive() -> Bool {
+        guard let url = sentinelFileURL else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    // MARK: - Once-per-launch cache (Phase 1B Milestone 1)
+
+    private static let cacheLock = NSLock()
+    private static var cachedResult: Result?
+
+    private static func storeCached(_ result: Result) {
+        cacheLock.lock()
+        cachedResult = result
+        cacheLock.unlock()
+    }
+
+    /// Latest probe result in this process (automatic result or last manual
+    /// retry). The Settings row reads it without ever probing; a SwiftUI
+    /// redraw never probes.
+    static var lastResult: Result? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedResult
+    }
+
+    // MARK: - Entry points
+
+    /// Run the real capability ladder. Automatic callers (launch path) get the
+    /// once-per-process result; `manualRetry: true` bypasses the cache and the
+    /// crash-sentinel block and is the documented way to probe again from
+    /// Settings after a failure.
+    static func run(manualRetry: Bool = false, log: (String) -> Void = { NSLog("%@$", $0) }) -> Result {
+        if manualRetry {
+            log("[MODE] JIT probe: manual retry requested")
+        } else if let cached = lastResult {
+            // Probe once per process launch per session; never on a redraw.
+            return cached
+        }
+        if gate(sentinelActive: sentinelActive(), manualRetry: manualRetry) == .blockedPreviousCrash {
+            let detail = "A previous probe crashed or was killed during the execution test. Automatic probing stays off for safety; retry manually from Settings when the environment changes."
+            let result = Result(available: false, method: "", eventLine: "", detail: detail)
+            let line = report(result, reason: reasonExecutionTestFailed, errnoValue: 0, log: log)
+            let outcome = Result(available: false, method: "", eventLine: line, detail: detail)
+            storeCached(outcome)
+            return outcome
+        }
+        let outcome = runLadder(manualRetry: manualRetry, log: log)
+        storeCached(outcome)
+        return outcome
+    }
+
+    /// Force-interpreter mode: never probes; records the honest `disabled_by_mode`
+    /// event and returns its canonical session-log line (docs/JIT_ENVIRONMENTS.md 7:
+    /// "JIT never probed beyond a disabled-by-mode log line").
+    static func reportDisabledByMode(log: (String) -> Void = { NSLog("%@$", $0) }) -> String {
+        let detail = "Force interpreter mode: JIT probing disabled by mode selection."
+        let result = Result(available: false, method: "", eventLine: "", detail: detail)
+        return report(result, reason: reasonDisabledByMode, errnoValue: 0, log: log)
+    }
+
+    /// The platform ladder. Phase 1B Milestone 1: the crash sentinel is armed
+    /// around every dangerous operation (the TXM/SPTM breakpoint call, the
+    /// stub write, the stub execution) and cleared only after a clean return.
+    private static func runLadder(manualRetry: Bool, log: (String) -> Void) -> Result {
         #if arch(arm64) && !targetEnvironment(simulator)
         let pageSize = Int(getpagesize())
         let failed = UnsafeMutableRawPointer(bitPattern: -1)
@@ -62,21 +178,64 @@ enum JitAvailabilityProbe {
         log("[MODE] JIT probe: requesting executable memory")
         let mapping = mmap(nil, pageSize, PROT_READ | PROT_WRITE | PROT_EXEC,
                            MAP_PRIVATE | MAP_ANON | mapJit, -1, 0)
-        guard let region = mapping, region != failed else {
+        var region: UnsafeMutableRawPointer?
+        if let mapping = mapping, mapping != failed { region = mapping }
+        var serverAllocated = false
+        let debugged = (codeSigningFlags() ?? 0) & csDebugged != 0
+
+        if region == nil, debugged {
+            // iOS 26 TXM/SPTM: where the hardware protects page tables, a debugger
+            // attach alone is not enough — every executable region must be prepared
+            // through the attached debug server first (docs/JIT_ENVIRONMENTS.md 3.6).
+            // The sentinel is armed across the brk: if no script handles it, the trap
+            // kills the process and the next launch reports execution_test_failed
+            // instead of retrying blindly.
+            log("[MODE] JIT probe: mapping refused; trying the iOS 26 TXM/SPTM breakpoint protocol")
+            armSentinel()
+            let prepared = stride_jit_txm_prepare_region(nil, pageSize)
+            if let prepared = prepared, prepared != failed {
+                region = prepared
+                serverAllocated = true
+                stride_jit_txm_debug_detach()
+                clearSentinel()
+                log("[MODE] JIT probe: debug server prepared an executable region")
+            } else {
+                clearSentinel()
+                log("[MODE] JIT probe: TXM/SPTM protocol returned no region")
+            }
+        }
+
+        guard let region else {
             let osErrno = errno
             let result = Result(available: false, method: "", eventLine: "",
                                 detail: "The system refused an executable memory mapping (errno \(osErrno)).")
             let line = report(result, reason: reasonNoExecutableMemory, errnoValue: osErrno, log: log)
-            return Result(available: false, method: "", eventLine: line,
-                          detail: result.detail)
+            return Result(available: false, method: "", eventLine: line, detail: result.detail)
         }
         defer { munmap(region, pageSize) }
+
+        // A manual retry after a crash with the mapping already present: on TXM
+        // hardware the mapping can exist and still not be executable, so the
+        // retry asks the debug server to prepare this very region first.
+        if manualRetry && !serverAllocated && debugged {
+            armSentinel()
+            let prepared = stride_jit_txm_prepare_region(region, pageSize)
+            if let prepared = prepared, prepared != failed {
+                stride_jit_txm_debug_detach()
+                clearSentinel()
+                log("[MODE] JIT probe: debug server prepared the mapped region (TXM/SPTM)")
+            } else {
+                clearSentinel()
+                log("[MODE] JIT probe: TXM/SPTM prepare of the mapped region returned nothing")
+            }
+        }
 
         typealias WriteProtect = @convention(c) (Int32) -> Void
         let writeProtect: WriteProtect? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "pthread_jit_write_protect_np")
             .map { unsafeBitCast($0, to: WriteProtect.self) }
 
         let stub: [UInt32] = [0xD280_0540, 0xD65F_03C0] // mov x0, #42 ; ret
+        armSentinel() // a kill during the write or the stub leaves the witness behind
         writeProtect?(0)
         stub.withUnsafeBytes { bytes in
             if let base = bytes.baseAddress { memcpy(region, base, bytes.count) }
@@ -88,12 +247,13 @@ enum JitAvailabilityProbe {
         typealias Stub = @convention(c) () -> Int
         let function = unsafeBitCast(region, to: Stub.self)
         let value = function()
+        clearSentinel() // survived the execution test
         if value == 42 {
+            let suffix = serverAllocated ? " (debug-server-prepared region)" : ""
             let result = Result(available: true, method: attributedMethodName(), eventLine: "",
-                                detail: "Executable memory is available; the probe stub ran.")
+                                detail: "Executable memory is available; the probe stub ran\(suffix).")
             let line = report(result, reason: 0, errnoValue: 0, log: log)
-            return Result(available: true, method: result.method, eventLine: line,
-                          detail: result.detail)
+            return Result(available: true, method: result.method, eventLine: line, detail: result.detail)
         }
         let result = Result(available: false, method: "", eventLine: "",
                             detail: "Executable memory mapped, but the probe stub returned \(value).")
@@ -105,15 +265,6 @@ enum JitAvailabilityProbe {
         let line = report(result, reason: reasonNotArm64Host, errnoValue: 0, log: log)
         return Result(available: false, method: "", eventLine: line, detail: result.detail)
         #endif
-    }
-
-    /// Force-interpreter mode: never probes; records the honest `disabled_by_mode`
-    /// event and returns its canonical session-log line (docs/JIT_ENVIRONMENTS.md 7:
-    /// "JIT never probed beyond a disabled-by-mode log line").
-    static func reportDisabledByMode(log: (String) -> Void = { NSLog("%@", $0) }) -> String {
-        let detail = "Force interpreter mode: JIT probing disabled by mode selection."
-        let result = Result(available: false, method: "", eventLine: "", detail: detail)
-        return report(result, reason: reasonDisabledByMode, errnoValue: 0, log: log)
     }
 
     // MARK: - Attribution (never gates availability; names the mechanism only)
