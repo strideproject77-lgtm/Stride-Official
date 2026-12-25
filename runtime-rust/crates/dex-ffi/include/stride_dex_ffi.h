@@ -87,6 +87,19 @@ int32_t stride_jit_capability_state(StrideJitCapability *out);
 /* Canonical "[EVENT] JIT_CAPABILITY ..." session-log line for the last report. */
 int32_t stride_jit_capability_event_line(char *out, uint32_t out_len);
 
+/*
+ * iOS 26 TXM/SPTM breakpoint protocol (StikDebug/StikJIT INTEGRATION.md;
+ * docs/JIT_ENVIRONMENTS.md 3.6). With a non-NULL address, ask the attached
+ * debug server to mark address..address+length executable; with NULL, ask it
+ * to allocate an RX region of `length` bytes and return it. Returns NULL when
+ * the protocol is unavailable (not Apple silicon, or no debug server handled
+ * the breakpoint). The caller must have confirmed CS_DEBUGGED first: without
+ * a debug server the brk traps and kills the process.
+ */
+void *stride_jit_txm_prepare_region(void *address, size_t length);
+/* Release the debug server's breakpoint handling for this process. */
+void stride_jit_txm_debug_detach(void);
+
 
 /*
  * Load a DEX binary into the active runtime.
