@@ -116,12 +116,23 @@ struct StrideIOSAppLibraryScreen: View {
         ZStack {
             // The Home Screen wallpaper stays visible behind this page; blur and dim it the way
             // iOS does for the App Library.
-            Rectangle().fill(.ultraThinMaterial).ignoresSafeArea()
+            ZStack {
+                Rectangle().fill(.ultraThinMaterial)
+                LinearGradient(
+                    colors: [Color.black.opacity(0.12), Color.black.opacity(0.30), Color.black.opacity(0.16)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                )
+                RadialGradient(colors: [Color.white.opacity(0.12), .clear],
+                               center: .topLeading, startRadius: 4, endRadius: 430)
+                RadialGradient(colors: [accent.opacity(0.13), .clear],
+                               center: .bottomTrailing, startRadius: 12, endRadius: 360)
+            }
+            .ignoresSafeArea()
 
             ScrollViewReader { proxy in
                 ZStack(alignment: .trailing) {
                     ScrollView(showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 17) {
+                        VStack(alignment: .leading, spacing: 19) {
                             appLibraryHeading
                             topBar
                             if isSearching {
@@ -159,7 +170,7 @@ struct StrideIOSAppLibraryScreen: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {
                 Text("App Library")
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .font(.system(size: 31, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
                 Spacer()
                 Text("\(packages.count) APPS")
@@ -168,8 +179,8 @@ struct StrideIOSAppLibraryScreen: View {
                     .foregroundStyle(.white.opacity(0.7))
             }
             Text(isSearching ? "Search all imported apps" : "Everything you have installed in Stride")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white.opacity(0.68))
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(.white.opacity(0.74))
         }
         .padding(.top, 8)
     }
@@ -197,8 +208,18 @@ struct StrideIOSAppLibraryScreen: View {
             .font(.system(size: 16))
             .padding(.horizontal, 14)
             .frame(height: 44)
-            .background(.regularMaterial, in: Capsule())
-            .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.7))
+            .background {
+                libraryGlass(Capsule())
+                    .overlay(Capsule().fill(
+                        LinearGradient(colors: [.white.opacity(0.075), .clear, .black.opacity(0.08)],
+                                       startPoint: .top, endPoint: .bottom)
+                    ))
+            }
+            .overlay(Capsule().strokeBorder(
+                LinearGradient(colors: [.white.opacity(0.34), .white.opacity(0.10), .black.opacity(0.12)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8
+            ))
+            .shadow(color: .black.opacity(0.13), radius: 14, y: 6)
 
             if isSearching {
                 Button("Cancel") {
@@ -213,8 +234,12 @@ struct StrideIOSAppLibraryScreen: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .background(.regularMaterial, in: Circle())
-                        .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 0.7))
+                        .background { libraryGlass(Circle()) }
+                        .overlay(Circle().strokeBorder(
+                            LinearGradient(colors: [.white.opacity(0.38), .white.opacity(0.10)],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8
+                        ))
+                        .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Add app")
@@ -225,7 +250,7 @@ struct StrideIOSAppLibraryScreen: View {
     // MARK: Category tiles
 
     private var categoryGrid: some View {
-        StrideAppIconGrid(columns: 2, columnSpacing: 16, rowSpacing: 18) {
+        StrideAppIconGrid(columns: 2, columnSpacing: 12, rowSpacing: 17) {
             ForEach(categories) { category in categoryTile(category) }
         }
     }
@@ -233,19 +258,33 @@ struct StrideIOSAppLibraryScreen: View {
     private func categoryTile(_ category: LibraryCategory) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             GeometryReader { geometry in
-                let gap: CGFloat = 12
-                let pad: CGFloat = 13
+                let gap: CGFloat = 10
+                let pad: CGFloat = 12
                 let icon = max(30, (geometry.size.width - pad * 2 - gap) / 2)
                 let apps = category.apps
                 let direct = apps.count > 4 ? Array(apps.prefix(3)) : Array(apps.prefix(4))
                 let overflow = apps.count > 4 ? Array(apps.dropFirst(3).prefix(4)) : []
                 let slots = direct.count + (overflow.isEmpty ? 0 : 1)
                 ZStack {
-                    RoundedRectangle(cornerRadius: 26, style: .continuous)
-                        .fill(.regularMaterial)
-                    RoundedRectangle(cornerRadius: 26, style: .continuous)
-                        .stroke(LinearGradient(colors: [.white.opacity(0.26), .white.opacity(0.05)],
-                                               startPoint: .top, endPoint: .bottom), lineWidth: 0.8)
+                    RoundedRectangle(cornerRadius: 25, style: .continuous)
+                        .fill(.ultraThinMaterial)
+                    libraryGlass(RoundedRectangle(cornerRadius: 25, style: .continuous))
+                    RoundedRectangle(cornerRadius: 25, style: .continuous)
+                        .fill(LinearGradient(
+                            colors: [.white.opacity(0.075), .clear, .black.opacity(0.10)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        ))
+                        .allowsHitTesting(false)
+                    RoundedRectangle(cornerRadius: 25, style: .continuous)
+                        .strokeBorder(LinearGradient(
+                            colors: [.white.opacity(0.34), .white.opacity(0.13), .black.opacity(0.12)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        ), lineWidth: 0.85)
+                    RoundedRectangle(cornerRadius: 25, style: .continuous)
+                        .trim(from: 0.02, to: 0.43)
+                        .stroke(.white.opacity(0.20), style: StrokeStyle(lineWidth: 0.65, lineCap: .round))
+                        .padding(1)
+                        .allowsHitTesting(false)
                     VStack(spacing: gap) {
                         HStack(spacing: gap) {
                             tileSlot(index: 0, direct: direct, overflow: overflow, category: category, size: icon)
@@ -263,8 +302,8 @@ struct StrideIOSAppLibraryScreen: View {
             .aspectRatio(1, contentMode: .fit)
 
             Text(category.title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white.opacity(0.92))
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.white.opacity(0.96))
                 .lineLimit(1)
                 .padding(.leading, 4)
         }
@@ -361,10 +400,19 @@ struct StrideIOSAppLibraryScreen: View {
                 .frame(maxHeight: 420)
             }
             .padding(18)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 34, style: .continuous))
+            .background {
+                let panel = RoundedRectangle(cornerRadius: 34, style: .continuous)
+                libraryGlass(panel)
+                panel.fill(LinearGradient(
+                    colors: [.white.opacity(0.075), .clear, .black.opacity(0.12)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                ))
+            }
             .overlay(RoundedRectangle(cornerRadius: 34, style: .continuous)
-                .stroke(LinearGradient(colors: [.white.opacity(0.30), .white.opacity(0.06)],
-                                       startPoint: .top, endPoint: .bottom), lineWidth: 0.9))
+                .strokeBorder(LinearGradient(
+                    colors: [.white.opacity(0.38), .white.opacity(0.12), .black.opacity(0.12)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                ), lineWidth: 0.9))
             .padding(.horizontal, 22)
             .shadow(color: .black.opacity(0.3), radius: 24, y: 10)
         }
@@ -407,7 +455,12 @@ struct StrideIOSAppLibraryScreen: View {
                         }
                     }
                 }
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .background {
+                    let rowShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    libraryGlass(rowShape)
+                }
+                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(.white.opacity(0.16), lineWidth: 0.7))
                 .padding(.trailing, 14)
             }
             if matchingApps.isEmpty {
@@ -460,5 +513,17 @@ struct StrideIOSAppLibraryScreen: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 55)
+    }
+}
+
+
+/// Uses the platform's real Liquid Glass material on supported systems and a layered,
+/// wallpaper-sampling material fallback on older iOS releases.
+@ViewBuilder
+private func libraryGlass<S: Shape>(_ shape: S) -> some View {
+    if #available(iOS 26.0, *) {
+        Color.clear.glassEffect(.regular, in: shape)
+    } else {
+        shape.fill(.ultraThinMaterial)
     }
 }
