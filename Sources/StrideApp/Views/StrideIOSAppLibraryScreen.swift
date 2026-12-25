@@ -218,20 +218,30 @@ struct StrideIOSAppLibraryScreen: View {
                 .font(.system(size: 16))
                 .foregroundStyle(.white)
             } else {
-                Button(action: onImport) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 15, weight: .semibold))
+                Menu {
+                    Button(action: onImport) {
+                        Label("Import App", systemImage: "plus")
+                    }
+                    Button {
+                        if let recent = categories.first(where: { $0.title == "Recently Added" }) {
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) { selectedCategory = recent }
+                        }
+                    } label: { Label("Recently Added", systemImage: "clock") }
+                    Button {
+                        if let games = categories.first(where: { $0.title == "Games" }) {
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) { selectedCategory = games }
+                        }
+                    } label: { Label("Games", systemImage: "gamecontroller") }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
                         .background { libraryGlass(Circle()) }
-                        .overlay(Circle().strokeBorder(
-                            LinearGradient(colors: [.white.opacity(0.38), .white.opacity(0.10)],
-                                           startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8
-                        ))
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8))
                         .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Add app")
+                .accessibilityLabel("App Library options")
             }
         }
     }
