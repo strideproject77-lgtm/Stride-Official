@@ -137,7 +137,7 @@ enum JitAvailabilityProbe {
     /// once-per-process result; `manualRetry: true` bypasses the cache and the
     /// crash-sentinel block and is the documented way to probe again from
     /// Settings after a failure.
-    static func run(manualRetry: Bool = false, log: (String) -> Void = { NSLog("%@$", $0) }) -> Result {
+    static func run(manualRetry: Bool = false, log: (String) -> Void = { NSLog("%@", $0) }) -> Result {
         if manualRetry {
             log("[MODE] JIT probe: manual retry requested")
         } else if let cached = lastResult {
@@ -160,7 +160,7 @@ enum JitAvailabilityProbe {
     /// Force-interpreter mode: never probes; records the honest `disabled_by_mode`
     /// event and returns its canonical session-log line (docs/JIT_ENVIRONMENTS.md 7:
     /// "JIT never probed beyond a disabled-by-mode log line").
-    static func reportDisabledByMode(log: (String) -> Void = { NSLog("%@$", $0) }) -> String {
+    static func reportDisabledByMode(log: (String) -> Void = { NSLog("%@", $0) }) -> String {
         let detail = "Force interpreter mode: JIT probing disabled by mode selection."
         let result = Result(available: false, method: "", eventLine: "", detail: detail)
         return report(result, reason: reasonDisabledByMode, errnoValue: 0, log: log)
