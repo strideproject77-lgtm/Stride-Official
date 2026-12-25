@@ -14,6 +14,9 @@ packages:
   ZIPFoundation:
     url: https://github.com/weichsel/ZIPFoundation
     from: 0.9.19
+  LiquidGlass:
+    url: https://github.com/rookasrudzianskas/liquid-glass-mac-windows-ios-android
+    from: 1.0.2
 targets:
   Stride:
     type: application
@@ -24,6 +27,8 @@ targets:
     dependencies:
       - package: ZIPFoundation
         product: ZIPFoundation
+      - package: LiquidGlass
+        product: LiquidGlass
       - framework: runtime-rust/target/StrideDexFFI.xcframework
         embed: false
     info:
