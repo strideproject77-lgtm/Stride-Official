@@ -173,6 +173,139 @@ pub unsafe extern "C" fn stride_runtime_mode_status(
     0
 }
 
+// --- JIT capability ladder (Phase 1 Part A) ---------------------------------
+//
+// The platform host (Swift `JitAvailabilityProbe`) performs the real device
+// probe — mmap(MAP_JIT), W^X toggle, stub execution and the attribution
+// signals — and reports the outcome here. The Rust core owns the vocabulary
+// and the resolution logic (`stride_dex_runtime::jit_capability`) so the
+// session-log line and the wire codes have exactly one source of truth.
+
+/// Last reported capability, encoded as `jit_capability::JitState::to_parts`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StrideJitCapability {
+    /// 0 unknown, 1 available, 2 unavailable
+    pub state: u8,
+    /// 0 none, 1 debugger_attached, 2 entitlement_install, 3 jailbreak, 4 map_jit
+    pub method: u8,
+    /// 0 none, 1 not_arm64_host, 2 no_executable_memory, 3 wx_toggle_failed,
+    /// 4 icache_flush_failed, 5 execution_test_failed,
+    /// 6 execution_test_wrong_result, 7 disabled_by_mode
+    pub reason: u8,
+    /// errno for `no_executable_memory`, otherwise 0
+    pub errno_value: i32,
+}
+
+fn reported_capability() -> &'static Mutex<(StrideJitCapability, String)> {
+    static CAPABILITY: OnceLock<Mutex<(StrideJitCapability, String)>> = OnceLock::new();
+    CAPABILITY.get_or_init(|| Mutex::new((StrideJitCapability::default(), String::new())))
+}
+
+/// Records the platform probe result. `available`: 0 = not available,
+/// 1 = available, anything else leaves the state unknown. `method`/`reason`
+/// are the stable u8 codes documented in `StrideJitCapability`. Returns
+/// 0 when accepted, 2 when a code is invalid.
+#[no_mangle]
+pub unsafe extern "C" fn stride_jit_capability_report(
+    available: u8,
+    method: u8,
+    reason: u8,
+    errno_value: i32,
+    detail: *const c_char,
+) -> i32 {
+    let state = match available {
+        1 => stride_dex_runtime::jit_capability::JitMethod::from_u8(method)
+            .map(stride_dex_runtime::jit_capability::JitState::Available),
+        0 => stride_dex_runtime::jit_capability::JitUnavailableReason::from_u8(reason, errno_value)
+            .map(stride_dex_runtime::jit_capability::JitState::Unavailable),
+        _ => Some(stride_dex_runtime::jit_capability::JitState::Unknown),
+    };
+    let Some(state) = state else { return 2; };
+    let detail_text = if detail.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(detail).to_string_lossy().into_owned()
+    };
+    let (state_code, method_code, reason_code, errno_code) = state.to_parts();
+    let Ok(mut slot) = reported_capability().lock() else { return 3; };
+    *slot = (
+        StrideJitCapability {
+            state: state_code,
+            method: method_code,
+            reason: reason_code,
+            errno_value: errno_code,
+        },
+        detail_text,
+    );
+    0
+}
+
+/// Reads the last reported capability. 0 = written, 1 = null pointer.
+#[no_mangle]
+pub unsafe extern "C" fn stride_jit_capability_state(out: *mut StrideJitCapability) -> i32 {
+    if out.is_null() { return 1; }
+    let Ok(slot) = reported_capability().lock() else { return 3; };
+    unsafe { out.write(slot.0) };
+    0
+}
+
+/// Writes the canonical `[EVENT] JIT_CAPABILITY ...` session-log line for the
+/// last report into `out` (NUL-terminated). Returns 0 = written, 1 = null
+/// pointer or too-small buffer (needs 256 bytes to be safe).
+#[no_mangle]
+pub unsafe extern "C" fn stride_jit_capability_event_line(out: *mut u8, out_len: u32) -> i32 {
+    if out.is_null() || out_len < 16 { return 1; }
+    let Ok(slot) = reported_capability().lock() else { return 3; };
+    let state = stride_dex_runtime::jit_capability::JitState::from_parts(
+        slot.0.state, slot.0.method, slot.0.reason, slot.0.errno_value,
+    )
+    .unwrap_or(stride_dex_runtime::jit_capability::JitState::Unknown);
+    let line = stride_dex_runtime::jit_capability::session_event_line(state, &slot.1);
+    let destination = unsafe { slice::from_raw_parts_mut(out, out_len as usize) };
+    write_c_string(destination, &line);
+    0
+}
+
+#[cfg(test)]
+mod jit_capability_tests {
+    use super::*;
+
+    /// The full device round trip: report, read back, and reproduce the exact
+    /// canonical session-log line from the Rust core (single source of truth).
+    #[test]
+    fn report_state_and_event_line_round_trip() {
+        unsafe {
+            let detail = c"debugserver attached";
+            assert_eq!(stride_jit_capability_report(1, 1, 0, 0, detail.as_ptr()), 0);
+            let mut state = StrideJitCapability::default();
+            assert_eq!(stride_jit_capability_state(&mut state), 0);
+            assert_eq!((state.state, state.method, state.reason, state.errno_value), (1, 1, 0, 0));
+
+            let mut buffer = [0u8; 256];
+            assert_eq!(stride_jit_capability_event_line(buffer.as_mut_ptr(), buffer.len() as u32), 0);
+            let line = CStr::from_bytes_until_nul(&buffer).unwrap().to_string_lossy().into_owned();
+            assert_eq!(line, "[EVENT] JIT_CAPABILITY status=available method=debugger_attached detail=debugserver attached");
+
+            assert_eq!(stride_jit_capability_report(0, 0, 2, 13, c"".as_ptr()), 0);
+            let mut buffer = [0u8; 256];
+            assert_eq!(stride_jit_capability_event_line(buffer.as_mut_ptr(), buffer.len() as u32), 0);
+            let line = CStr::from_bytes_until_nul(&buffer).unwrap().to_string_lossy().into_owned();
+            assert_eq!(line, "[EVENT] JIT_CAPABILITY status=unavailable reason=no_executable_memory errno=13");
+        }
+    }
+
+    /// Invalid wire codes are rejected instead of being coerced into a claim.
+    #[test]
+    fn report_rejects_unknown_method_and_reason_codes() {
+        unsafe {
+            assert_eq!(stride_jit_capability_report(1, 7, 0, 0, c"".as_ptr()), 2);
+            assert_eq!(stride_jit_capability_report(0, 0, 9, 0, c"".as_ptr()), 2);
+            assert_eq!(stride_jit_capability_report(1, 0, 0, 0, c"".as_ptr()), 2);
+        }
+    }
+}
+
 
 /// Inspect one DEX buffer and return the total class and encoded method counts.
 #[no_mangle]
