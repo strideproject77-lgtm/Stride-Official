@@ -511,8 +511,39 @@ struct StrideIOSAppLibraryScreen: View {
 @ViewBuilder
 private func libraryGlass<S: Shape>(_ shape: S) -> some View {
     if #available(iOS 26.0, *) {
-        Color.clear.glassEffect(.regular, in: shape)
+        Color.clear
+            .glassEffect(.regular, in: shape)
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(0.28), .white.opacity(0.08), .black.opacity(0.10)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.65
+                )
+            }
     } else {
-        shape.fill(.ultraThinMaterial)
+        shape
+            .fill(.ultraThinMaterial)
+            .overlay {
+                shape.fill(
+                    LinearGradient(
+                        colors: [.white.opacity(0.11), .clear, .black.opacity(0.09)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            }
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(0.30), .white.opacity(0.10), .black.opacity(0.10)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.75
+                )
+            }
     }
 }
