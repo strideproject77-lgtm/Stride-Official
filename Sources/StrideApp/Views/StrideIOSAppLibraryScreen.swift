@@ -45,39 +45,28 @@ struct StrideIOSAppLibraryScreen: View {
     // MARK: Data
 
     private var categories: [LibraryCategory] {
-        let rules: [(String, String, [String])] = [
-            ("Utilities", "wrench.and.screwdriver.fill", ["tool", "file", "calculator", "clock", "settings", "browser", "vpn"]),
-            ("Creativity", "paintpalette.fill", ["camera", "photo", "draw", "editor", "design", "paint"]),
-            ("Social", "person.2.fill", ["chat", "social", "message", "telegram", "discord", "whatsapp", "instagram", "facebook"]),
-            ("Entertainment", "play.rectangle.fill", ["video", "music", "player", "stream", "movie", "tv", "media"]),
-            ("Productivity", "briefcase.fill", ["office", "document", "sheet", "finance", "bank", "wallet", "pay"]),
-            ("Information", "book.fill", ["book", "news", "reader", "wiki"]),
-            ("Games", "gamecontroller.fill", ["game", "racing", "surfer", "hill", "driving", "2048", "pool", "clash", "subway", "angry", "car", "football", "soccer"])
-        ]
-        var assigned = Set<String>()
-        var output: [LibraryCategory] = []
-        let sorted = packages.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
-        let recent = Array(packages.sorted {
-            Self.creationDate(of: $0) > Self.creationDate(of: $1)
-        }.prefix(8))
+        let sorted = packages.sorted {
+            $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+        }
         let suggested = Array(packages.sorted {
-            let a = UserDefaults.standard.object(forKey: lastPlayedKey(for: $0)) as? Date ?? .distantPast
-            let b = UserDefaults.standard.object(forKey: lastPlayedKey(for: $1)) as? Date ?? .distantPast
-            return a > b
+            let lhsPlayed = UserDefaults.standard.object(forKey: lastPlayedKey(for: $0)) as? Date ?? .distantPast
+            let rhsPlayed = UserDefaults.standard.object(forKey: lastPlayedKey(for: $1)) as? Date ?? .distantPast
+            if lhsPlayed != rhsPlayed { return lhsPlayed > rhsPlayed }
+            return Self.creationDate(of: $0) > Self.creationDate(of: $1)
         }.prefix(8))
+        let recent = Array(packages.sorted { Self.creationDate(of: $0) > Self.creationDate(of: $1) }.prefix(8))
+        var output: [LibraryCategory] = []
         if !suggested.isEmpty { output.append(LibraryCategory(title: "Suggestions", symbol: "sparkles", apps: suggested)) }
         if !recent.isEmpty { output.append(LibraryCategory(title: "Recently Added", symbol: "clock", apps: recent)) }
-        for (name, symbol, terms) in rules {
-            let matches = sorted.filter { item in
-                let key = item.packageDirectoryURL.standardizedFileURL.path
-                guard !assigned.contains(key), terms.contains(where: { item.displayName.localizedCaseInsensitiveContains($0) }) else { return false }
-                assigned.insert(key)
-                return true
-            }
-            if !matches.isEmpty { output.append(LibraryCategory(title: name, symbol: symbol, apps: matches)) }
+        let groups = Dictionary(grouping: sorted) { item in
+            StrideAppLibraryCategorizer.group(for: item.displayName, sourceName: item.packageDirectoryURL.deletingPathExtension().lastPathComponent)
         }
-        let others = sorted.filter { !assigned.contains($0.packageDirectoryURL.standardizedFileURL.path) }
-        if !others.isEmpty { output.append(LibraryCategory(title: "Other", symbol: "square.grid.2x2.fill", apps: others)) }
+        let orderedGroups: [StrideAppLibraryGroup] = [.utilities, .creativity, .social, .entertainment, .productivityFinance, .informationReading, .games, .other]
+        for group in orderedGroups {
+            let apps = groups[group, default: []]
+            guard !apps.isEmpty else { continue }
+            output.append(LibraryCategory(title: group.title, symbol: group.symbol, apps: apps))
+        }
         return output
     }
 
