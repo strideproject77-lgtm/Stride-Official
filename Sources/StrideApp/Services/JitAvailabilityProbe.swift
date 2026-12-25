@@ -39,11 +39,11 @@ enum JitAvailabilityProbe {
         let available: Bool
         /// "debugger_attached" | "entitlement_install" | "jailbreak" | "map_jit" | "" when unavailable.
         let method: String
-        let detail: String
         /// Canonical `[EVENT] JIT_CAPABILITY ...` line built by the Rust core for this
         /// report. Empty when the FFI is unavailable. Callers append it to the session
         /// log so the device log carries the exact wire-format event.
         let eventLine: String
+        let detail: String
     }
 
     private static let mapJit: Int32 = 0x0800
