@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import LiquidGlass
 
 /// iPhone-style App Library (iOS 27 look). It is drawn over the Home Screen wallpaper with a
 /// blur, shows category tiles with a 2x2 icon grid, and switches to an A-Z list while searching.
