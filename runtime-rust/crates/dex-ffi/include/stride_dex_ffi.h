@@ -61,12 +61,32 @@ int32_t stride_runtime_set_display_size(AndroidRuntime *runtime, uint32_t width,
 int32_t stride_runtime_set_storage_dir(AndroidRuntime *runtime, const char *path);
 /* Classify an APK from "path<TAB>size" lines. UI hint only. */
 int32_t stride_app_profile_classify(const uint8_t *listing, size_t length, StrideAppProfile *out);
-/* Select the native execution mode (0 JIT-less, 1 JIT) for the single runtime. */
+/* Select the native execution mode (0 JIT-less, 1 JIT, 2 Auto) for the single runtime. */
 int32_t stride_runtime_set_mode(AndroidRuntime *runtime, uint8_t mode, uint8_t allow_jitless_fallback);
 /* Record the host JIT capability probe result. */
 int32_t stride_runtime_set_jit_available(AndroidRuntime *runtime, uint8_t available);
 /* Read requested/effective mode and any blocking reason. */
 int32_t stride_runtime_mode_status(const AndroidRuntime *runtime, StrideModeStatus *out);
+
+typedef struct StrideJitCapability {
+    uint8_t state;           /* 0 unknown, 1 available, 2 unavailable */
+    uint8_t method;          /* 0 none, 1 debugger_attached, 2 entitlement_install, 3 jailbreak, 4 map_jit */
+    uint8_t reason;          /* 0 none, 1 not_arm64_host, 2 no_executable_memory, 3 wx_toggle_failed, 4 icache_flush_failed, 5 execution_test_failed, 6 execution_test_wrong_result, 7 disabled_by_mode */
+    int32_t errno_value;     /* errno for no_executable_memory, otherwise 0 */
+} StrideJitCapability;
+
+/*
+ * Record the platform JIT probe result performed by the Swift host adapter
+ * (mmap(MAP_JIT) + W^X toggle + executed stub + attribution signals).
+ * available: 0 = unavailable, 1 = available, other = unknown.
+ * Returns 0 when accepted, 2 when a method/reason code is invalid.
+ */
+int32_t stride_jit_capability_report(uint8_t available, uint8_t method, uint8_t reason, int32_t errno_value, const char *detail);
+/* Read the last reported capability. Returns 0 = written. */
+int32_t stride_jit_capability_state(StrideJitCapability *out);
+/* Canonical "[EVENT] JIT_CAPABILITY ..." session-log line for the last report. */
+int32_t stride_jit_capability_event_line(char *out, uint32_t out_len);
+
 
 /*
  * Load a DEX binary into the active runtime.
