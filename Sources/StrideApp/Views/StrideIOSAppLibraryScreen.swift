@@ -283,6 +283,7 @@ struct StrideIOSAppLibraryScreen: View {
                             colors: [.white.opacity(0.34), .white.opacity(0.13), .black.opacity(0.12)],
                             startPoint: .topLeading, endPoint: .bottomTrailing
                         ), lineWidth: 0.85)
+                        .allowsHitTesting(false)
                     RoundedRectangle(cornerRadius: 23, style: .continuous)
                         .trim(from: 0.02, to: 0.43)
                         .stroke(.white.opacity(0.20), style: StrokeStyle(lineWidth: 0.65, lineCap: .round))
@@ -337,7 +338,7 @@ struct StrideIOSAppLibraryScreen: View {
                 }
                 .frame(width: size, height: size)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(StrideIconPressStyle())
             .accessibilityLabel("\(category.title), \(category.apps.count) apps")
         } else {
             Color.clear.frame(width: size, height: size)
@@ -391,7 +392,7 @@ struct StrideIOSAppLibraryScreen: View {
                                 }
                                 .frame(maxWidth: .infinity)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(StrideIconPressStyle())
                             .contextMenu {
                                 Button { onQuickLaunch(item) } label: { Label("Open", systemImage: "play.fill") }
                                 Button(role: .destructive) { onDelete(item) } label: { Label("Delete", systemImage: "trash") }
@@ -448,7 +449,7 @@ struct StrideIOSAppLibraryScreen: View {
                             .padding(.horizontal, 12)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(StrideIconPressStyle())
                         .contextMenu {
                             Button { onQuickLaunch(item) } label: { Label("Open", systemImage: "play.fill") }
                             Button(role: .destructive) { onDelete(item) } label: { Label("Delete", systemImage: "trash") }
