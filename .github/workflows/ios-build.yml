@@ -56,6 +56,19 @@ jobs:
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
+      - name: Install Xcode Metal Toolchain
+        run: |
+          set -euo pipefail
+          if ! xcrun --find metal >/dev/null 2>&1; then
+            echo "Metal compiler missing; downloading Xcode Metal Toolchain."
+            xcodebuild -downloadComponent MetalToolchain
+          else
+            echo "Metal compiler already available."
+          fi
+          METAL_COMPILER="$(xcrun --find metal)"
+          test -x "$METAL_COMPILER"
+          echo "Verified Metal compiler: $METAL_COMPILER"
+
       - name: Install XcodeGen
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
