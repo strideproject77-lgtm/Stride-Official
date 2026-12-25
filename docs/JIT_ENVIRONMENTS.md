@@ -137,6 +137,39 @@ offers `pthread_jit_write_with_callback_np` with an allowlist of permitted write
 callbacks ([porting guide][porting-jit]); Stride uses the simpler explicit-toggle
 discipline so one code path serves iOS and macOS.
 
+### 3.6 iOS 26 TXM/SPTM: the app-side breakpoint protocol (Phase 1B Milestone 1)
+
+Where TXM/SPTM hardware is present (it is absent on older Apple silicon, e.g.
+M1 iPads), iOS 26 changed what a debugger attach buys: `CS_DEBUGGED` alone no
+longer makes plain `mmap(MAP_JIT)` pages executable. Every executable region
+must be *prepared through the attached debug server* before it can run
+([StikJIT integration guide][stikjit-integration], December 2026 — primary
+source for this section):
+
+1. The app confirms `CS_DEBUGGED` first: a `brk` with no debug server attached
+   traps and kills the process — the crash sentinel (5.6) exists for exactly
+   that case.
+2. Selector 1 (`mov x16,#1; brk #0xf00d; ret`), with `x0/x1` =
+   region/length, asks the server to mark a region executable; `x0 = null`
+   asks the server to allocate the RX region and return it. The engine keeps
+   responsibility for writable aliases and W^X.
+3. Selector 0 (`mov x16,#0; brk #0xf00d; ret`) detaches the protocol after
+   all initial regions are prepared — regions introduced later cannot be
+   prepared by the detached script, so everything is preallocated first.
+
+Stride implements the two trampolines as naked `global_asm!` sequences in
+`runtime-rust/crates/dex-runtime/src/jit_capability.rs`
+(`apple_arm64::txm_protocol`, Apple-silicon-gated) with C ABI forwarders in
+`runtime-rust/crates/dex-runtime/src/jit_txm_ffi.rs` (declared in
+`stride_dex_ffi.h`, exported through the staticlib dependency objects). The
+Swift probe uses them only when the plain `mmap(MAP_JIT)` path is refused
+while `CS_DEBUGGED` is set, or on a manual retry after a crash. Every other
+host fails closed (null region), and no test ever executes a trampoline —
+without a debug server the `brk` traps. Whether a server-allocated region can
+be written through the ordinary W^X window on TXM hardware is **unverified**
+(no device session yet); the probe attempts it honestly under the crash
+sentinel and reports the outcome either way.
+
 ## 4. `CS_DEBUGGED` mechanics (method attribution)
 
 - `csops(getpid(), CS_OPS_STATUS, &flags, sizeof(flags))` returns the task's code
@@ -191,6 +224,22 @@ Attribution probes (run alongside, all logged, never gating by themselves):
 Reason codes (session event + Settings): `not_arm64_host`,
 `no_executable_memory(errno)`, `wx_toggle_failed`, `icache_flush_failed`,
 `execution_test_failed`, `execution_test_wrong_result`, `disabled_by_mode`.
+
+5.6 Crash sentinel, once-per-launch probing and the TXM/SPTM stage
+(Phase 1B Milestone 1):
+
+- The Swift probe brackets every dangerous operation with a persistent
+  `jit-probe-in-progress.sentinel` file in the app container. A SIGKILL during
+  the execution test cannot be caught; the file still being present on the
+  next launch is the only witness. Automatic probes then report
+  `Unavailable(execution_test_failed)` and do not retry on their own; the
+  Settings row's tap is the documented manual retry.
+- Probing happens at most once per process launch per session, always off the
+  main thread; a SwiftUI redraw never probes.
+- When the `mmap(MAP_JIT)` mapping is refused while `CS_DEBUGGED` is set (or on
+  a manual retry after a crash), the probe asks the attached debug server to
+  prepare or allocate the executable region through the iOS 26 TXM/SPTM
+  breakpoint protocol (3.6) before executing the stub.
 
 ## 6. W^X discipline (non-negotiable invariants)
 
@@ -256,6 +305,8 @@ Reason codes (session event + Settings): `not_arm64_host`,
 | `PT_TRACE_ME` self-attach unusable since iOS 14 | verified (all current enablers are external-attach; StikJIT architecture) |
 | TrollStore ranges (14.0–16.6.1, 16.7 RC, 17.0) | verified ([wiki][trollstore-wiki]) |
 | Dopamine ranges (15.0–17.3.1 arm64e; 15.0–18.7.1 arm64; 26.0–26.0.1 A12/A13) | verified ([repo][dopamine]) |
+| iOS 26 TXM/SPTM requires the prepare-region breakpoint protocol (StikJIT INTEGRATION.md) | verified (primary guide, Dec 2026); on-device behaviour **unverified** |
+| Server-allocated TXM regions writable through the ordinary W^X window | **unverified** — the probe attempts it honestly under the crash sentinel |
 | Jailbreak marker paths current | best-effort; **re-check per release** |
 
 ## 10. References

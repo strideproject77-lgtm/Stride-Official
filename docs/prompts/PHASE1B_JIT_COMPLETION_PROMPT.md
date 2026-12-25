@@ -62,3 +62,11 @@ Session log events: capability and method; engine chosen; blocks compiled; cache
 
 ## Not in this task
 Guest threads, GLES/Vulkan graphics, audio, engine-specific work, Play services, asset streaming.
+
+## Progress log (2026-12-25, Phase 1B Milestone 1)
+
+- **Milestone 1 implemented** (2026-12-25 commits on main): crash sentinel (`jit-probe-in-progress.sentinel`, `execution_test_failed`, no auto retry, manual retry = Settings tap), once-per-launch cache, probe off the main thread (`beginLaunch` async, `Task.detached`), iOS 26 TXM/SPTM breakpoint protocol (`jit_capability::txm_protocol` + `jit_txm_ffi.rs` C ABI forwarders + `stride_dex_ffi.h` + Swift probe use), `JitStatusSettingsRow` in Settings ▸ Runtime, Auto-mode probing, canonical `[EVENT] JIT_CAPABILITY` line in every mode, CI job `jit-execution-tests` on macos-14, `docs/JIT_ENVIRONMENTS.md` 3.6 + 5.6.
+- **Verified**: Rust content byte-identical to the tree that passed the full suite on Linux x86_64 (14/14, including `txm_protocol_fails_closed_off_apple_silicon`). Swift sources were NOT compiled (no Swift toolchain in the Linux sandbox); pure-gate unit tests live in `Tests/StrideTests/JitAvailabilityProbeTests.swift` (run in Xcode on macOS). Nothing verified on a physical iPhone; no device session log exists.
+- **Milestone 0**: not closed — CI must re-run on the new commits (earlier runs for 2611a32/15f3067/117807b were cancelled for lack of a macOS runner, not code failures).
+- **Milestone 2+**: untouched — `arm64_jit.rs` still has `BLOCK_JIT_IMPLEMENTED = false` and nothing outside it uses it.
+- **Local-only in the agent sandbox** (not pushable through the content-based GitHub API tooling available there; present in that clone's commit chain — publish with a plain `git push` from any authenticated environment): the `Sources/StrideApp/ContentView.swift` Phase 1B hunks and the `STRIDE_HANDOFF.md` "Updated" line + Update 54 entry.

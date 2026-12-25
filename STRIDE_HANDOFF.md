@@ -1,6 +1,6 @@
 # Stride Handoff
 
-Updated: 2026-11-15 (Phase 51 Rust suite + physical iOS app compile passed in workflow #918; no IPA packaging; device retest pending)
+Updated: 2026-12-25 (Phase 1B Milestone 1: crash-safe JIT probe, once-per-launch caching, off-main-thread probing, iOS 26 TXM/SPTM breakpoint protocol; Rust content byte-identical to the locally green suite; Swift changes source-only until the next macOS CI run)
 
 ## Goal
 
@@ -46,7 +46,7 @@ Build an iOS app that runs a growing, measured set of Android APKs, with a long-
     - MotionEvent input dispatch via InputQueue.
     - ServiceManager lifecycle (start_service, foreground promotion, stop_service).
     - PerformanceTelemetry rolling FPS and ANR watchdog verification.
-- 2026-11-08: **Performance Telemetry, FPS Tracking, ANR Watchdog & Swift Metrics (	elemetry.rs, ExecutionBackend.swift, ContentView.swift)**:
+- 2026-11-08: **Performance Telemetry, FPS Tracking, ANR Watchdog & Swift Metrics (     elemetry.rs, ExecutionBackend.swift, ContentView.swift)**:
   - Implemented PerformanceTelemetry with rolling 60-frame FPS estimation and 1% low frame-time calculation (one_percent_low_fps).
   - Implemented Android 5-second AnrWatchdog tracking main-thread dispatch duration and flagging application hangs.
   - Exposed stride_runtime_record_frame in C FFI, expanded StrideLaunchReport with verage_fps and heap_allocated_bytes.
@@ -2482,3 +2482,12 @@ Status: no native app verified. Swift/iOS builds not run locally.
 
 ## Update 53 — UI liveliness pass 1 (Swift, NOT compiled locally)
 - New `Views/StrideMotion.swift`: `strideStaggeredAppear(index:)` (icons spring in with a 28 ms stagger) and `strideIconGlassRim(size:)` (faint gradient rim). Applied in `StrideIOSHomeScreen.appIcon`. Needs CodeMagic compile check + on-device look.
+
+## Update 54 — Phase 1B Milestone 1: finish Part A of the JIT capability layer (2026-12-25)
+- Context: `docs/prompts/PHASE1B_JIT_COMPLETION_PROMPT.md` (commit 3eb90ec) audited the Part A state at 117807b; this batch lands its Milestone 1 in full. Part A itself (commits fd050bf–117807b) had no handoff entry yet, so it is covered here.
+- Crash-safe probe (`JitAvailabilityProbe`): a persistent `jit-probe-in-progress.sentinel` file in Documents brackets every dangerous operation (TXM/SPTM breakpoint call, stub write, stub execution). A SIGKILL cannot be caught, so the file's presence on the next launch is the only witness: automatic probes then report `Unavailable(execution_test_failed)` (reason code 5) and never retry on their own; the Settings row's tap is the documented manual retry.
+- Once per process launch: automatic callers share a cached result (`lastResult`); the Settings row reflects it without probing; a SwiftUI redraw never probes. The launch-path probe now runs on `Task.detached`, never the main thread (`beginLaunch` is async and awaited by `startGame`).
+- iOS 26 TXM/SPTM research (Milestone 1 item 4): primary source is the StikDebug/StikJIT INTEGRATION.md guide (December 2026). On TXM/SPTM hardware a debugger attach alone is not sufficient — every executable region must be prepared through the attached debug server via the breakpoint protocol (`mov x16,#1; brk #0xf00d; ret` with x0/x1 = region/length, or x0 null to have the server allocate; `mov x16,#0; brk #0xf00d; ret` detaches). Implemented as naked `global_asm!` trampolines in `jit_capability.rs` (`apple_arm64::txm_protocol`), C ABI forwarders in `runtime-rust/crates/dex-runtime/src/jit_txm_ffi.rs` (declared in `stride_dex_ffi.h`, exported through the staticlib dependency objects), used by the Swift probe only when the plain `mmap(MAP_JIT)` mapping is refused while `CS_DEBUGGED` is set, or on a manual retry after a crash. Fails closed (null) on every other host; documented in `docs/JIT_ENVIRONMENTS.md` 3.6 with unverified marks.
+- Also in this batch: `JitStatusSettingsRow` placed in the Settings "Runtime" group, Auto mode probes at launch, the canonical `[EVENT] JIT_CAPABILITY` line is appended to the session log in every mode (`disabled_by_mode` for force-interpreter), and a dedicated CI job `jit-execution-tests` (macos-14) runs the capability ladder on real Apple-silicon executable memory (`.github/workflows/ios-build.yml`).
+- Verification (honest): the Rust tree is byte-identical to the one that passed the full suite on Linux x86_64 earlier the same day (14/14 `test result: ok`, including `txm_protocol_fails_closed_off_apple_silicon`; the sandbox later lost its toolchain to a recycle, so the final tree was re-verified by byte-identity against that green tree). Pure-gate unit tests added in `Tests/StrideTests/JitAvailabilityProbeTests.swift` (run in Xcode on macOS — the Linux sandbox has no Swift toolchain and CI compiles without executing unit tests, so the Swift changes are source-reviewed only until the next macOS CI run). Nothing is verified on a physical iPhone; no device session log exists yet.
+- Milestone 2+ (connect the translator to real execution) is untouched and remains next: `arm64_jit.rs` still has `BLOCK_JIT_IMPLEMENTED = false` and nothing outside it uses it.
