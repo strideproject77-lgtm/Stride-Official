@@ -38,6 +38,31 @@ jobs:
       - name: Run complete Rust test suite
         run: cargo test --manifest-path runtime-rust/Cargo.toml
 
+  jit-execution-tests:
+    name: JIT capability ladder (arm64 MAP_JIT execution)
+    needs: rust-tests
+    runs-on: macos-14
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Stride source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run the JIT capability ladder on real Apple-silicon executable memory
+        run: |
+          set -euo pipefail
+          # The Apple-silicon probe maps a MAP_JIT page, writes mov x0,#42; ret inside
+          # the W^X window, flushes the icache and executes it. This job is CI
+          # verification of the Rust-side ladder only; a device session log showing
+          # JIT_CAPABILITY Available(method) remains the only proof a real iPhone JITs.
+          cargo test --manifest-path runtime-rust/Cargo.toml -p stride-dex-runtime jit_capability -- --nocapture --test-threads=1
+          cargo test --manifest-path runtime-rust/Cargo.toml -p stride-dex-ffi jit_capability_tests -- --nocapture --test-threads=1
+
+      - name: Summarize ladder result
+        run: echo "JIT capability ladder executed on arm64 macOS (MAP_JIT path); see test output above for the resolved JitState."
+
   ios-compile-validation:
     name: Compile iOS app (no IPA packaging)
     needs: rust-tests
