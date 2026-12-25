@@ -31,7 +31,7 @@ struct GlassOutlineState: Equatable {
 }
 
 enum GlassRendering {
-    static let library = ShaderLibrary.bundle(.module)
+    static let library = ShaderLibrary.bundle(.main)
 
     /// SwiftUI's `blur(radius:)` is a Gaussian with σ ≈ 0.947 · radius
     /// (measured on iOS 18 and macOS 15 by fitting blurred step edges).
@@ -241,15 +241,35 @@ struct GlassShaderParameters {
         let glow = GlassOptics.glow(width: rect.width, height: rect.height, dark: style.dark)
         let margin: Float = frosted ? Float(3 * GlassOptics.frostSigma) : 0.5
         let tint = style.tint ?? .zero
+        // Keep shader arguments individually typed: a single large
+        // overloaded expression can exceed Swift's type-checking budget.
+        let surfaceArgument = Shader.Argument.float4(center.x, center.y, rect.width, rect.height)
+        let geometryArgument = Shader.Argument.float4(
+            style.radius.shaderValue, Float(style.refraction),
+            Float(outline.scale.width), Float(outline.scale.height)
+        )
+        let materialArgument = Shader.Argument.float4(
+            style.material == .regular ? 1 : 0, style.dark ? 1 : 0,
+            style.nested ? 1 : 0, Float(style.pixel)
+        )
+        let tintArgument = Shader.Argument.float4(
+            tint.x, tint.y, tint.z, style.tint == nil ? 0 : 1
+        )
+        let glowArgument = Shader.Argument.float4(
+            Float(outline.glowPoint.x + padding), Float(outline.glowPoint.y + padding),
+            Float(glow.radius), Float(outline.glow)
+        )
+        let effectsArgument = Shader.Argument.float4(
+            Float(outline.opacity), style.increaseContrast ? 1 : 0, mode,
+            frosted ? Float(GlassRendering.fillKernelSigma(dark: style.dark)) : 0
+        )
+        let boundsArgument = Shader.Argument.float4(
+            margin, margin, Float(layer.width) - margin, Float(layer.height) - margin
+        )
+        let legibilityArgument = Shader.Argument.float(Float(style.legibility))
         return GlassRendering.library.liquidGlass(
-            .float4(center.x, center.y, rect.width, rect.height),
-            .float4(style.radius.shaderValue, Float(style.refraction), Float(outline.scale.width), Float(outline.scale.height)),
-            .float4(style.material == .regular ? 1 : 0, style.dark ? 1 : 0, style.nested ? 1 : 0, Float(style.pixel)),
-            .float4(tint.x, tint.y, tint.z, style.tint == nil ? 0 : 1),
-            .float4(Float(outline.glowPoint.x + padding), Float(outline.glowPoint.y + padding), Float(glow.radius), Float(outline.glow)),
-            .float4(Float(outline.opacity), style.increaseContrast ? 1 : 0, mode, frosted ? Float(GlassRendering.fillKernelSigma(dark: style.dark)) : 0),
-            .float4(margin, margin, Float(layer.width) - margin, Float(layer.height) - margin),
-            .float(Float(style.legibility))
+            surfaceArgument, geometryArgument, materialArgument, tintArgument,
+            glowArgument, effectsArgument, boundsArgument, legibilityArgument
         )
     }
 }
