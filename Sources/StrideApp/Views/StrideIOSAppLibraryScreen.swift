@@ -265,8 +265,6 @@ struct StrideIOSAppLibraryScreen: View {
                 let overflow = apps.count > 4 ? Array(apps.dropFirst(3).prefix(4)) : []
                 let slots = direct.count + (overflow.isEmpty ? 0 : 1)
                 ZStack {
-                    RoundedRectangle(cornerRadius: 25, style: .continuous)
-                        .fill(.ultraThinMaterial)
                     libraryGlass(RoundedRectangle(cornerRadius: 25, style: .continuous))
                     RoundedRectangle(cornerRadius: 25, style: .continuous)
                         .fill(LinearGradient(
@@ -318,7 +316,7 @@ struct StrideIOSAppLibraryScreen: View {
                 StrideLauncherIcon(data: item.iconData, accent: accent, size: size)
                     .shadow(color: .black.opacity(0.22), radius: 3, y: 1)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(StrideIconPressStyle())
             .contextMenu {
                 Button { onQuickLaunch(item) } label: { Label("Open", systemImage: "play.fill") }
                 Button(role: .destructive) { onDelete(item) } label: { Label("Delete", systemImage: "trash") }
