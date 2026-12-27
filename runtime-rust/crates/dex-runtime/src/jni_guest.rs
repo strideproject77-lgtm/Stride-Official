@@ -304,6 +304,19 @@ impl JniGuestState {
         handle
     }
 
+    /// Register a host-known string with the boundary so DEX-side String
+    /// arguments can be handed to native code as jstring handles (the DEX→
+    /// native bridge uses this; GetStringUTFChars then serves the contents).
+    pub fn adopt_string(&mut self, contents: String) -> u64 {
+        self.allocate_string_handle(contents)
+    }
+
+    /// Register a class descriptor and get a stable jclass handle for it
+    /// (used by the DEX→native bridge for static method calls).
+    pub fn adopt_class(&mut self, descriptor: String) -> u64 {
+        self.allocate_class_handle(descriptor)
+    }
+
     /// Mirror the interpreter's static-field store into the guest JNI state so
     /// native readers (GetStaticObjectField/GetStaticIntField) observe current
     /// Java values, and object ids stay resolvable to their classes. Values

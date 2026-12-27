@@ -280,6 +280,23 @@ fn validate_invoke_kind(
     Ok(())
 }
 
+/// DEX→native bridge: invoked when a method has no app code and no framework
+/// handler, before declaring the invoke unresolved. The implementation runs
+/// the method inside the shared native process (registered natives or
+/// JNI-mangled exports) and marshals arguments both ways. `Ok(None)` means
+/// "no native target exists" so resolution continues to its fallbacks.
+pub trait GuestNativeBridge {
+    fn invoke(
+        &mut self,
+        class: &str,
+        name: &str,
+        prototype: &str,
+        is_static: bool,
+        arguments: &[Value],
+        heap: &mut ManagedHeap,
+    ) -> Result<Option<Value>, String>;
+}
+
 pub struct ArtVm<'a> {
     pub heap: &'a mut ManagedHeap,
     pub hierarchy: &'a mut ClassHierarchy,
@@ -288,6 +305,9 @@ pub struct ArtVm<'a> {
     pub methods: &'a HashMap<u32, MethodCode>,
     pub static_fields: HashMap<(String, String), Value>,
     shared_static_fields: Option<&'a mut HashMap<(String, String), Value>>,
+    /// Optional DEX→native bridge for app-declared native methods that live
+    /// in guest .so images (Unity's NativeLoader and UnityPlayer natives).
+    pub native_bridge: Option<&'a mut dyn GuestNativeBridge>,
     pub strings: &'a [String],
     pub diagnostics: Option<&'a RuntimeDiagnostics>,
     pub method_references: Option<&'a [MethodReference]>,
@@ -612,6 +632,7 @@ impl<'a> ArtVm<'a> {
             methods,
             static_fields: HashMap::new(),
             shared_static_fields: None,
+            native_bridge: None,
             strings,
             diagnostics: None,
             method_references: None,
@@ -629,6 +650,11 @@ impl<'a> ArtVm<'a> {
             class_mirrors: HashMap::new(),
             argument_kinds: HashMap::default(),
         }
+    }
+
+    /// Attaches the DEX→native bridge (see `GuestNativeBridge`).
+    pub fn attach_native_bridge(&mut self, bridge: &'a mut dyn GuestNativeBridge) {
+        self.native_bridge = Some(bridge);
     }
 
     /// Decodes invoke arguments using the prototype-kind cache, so repeated
@@ -5652,6 +5678,34 @@ impl<'a> ArtVm<'a> {
                             pending_result = bridge_result;
                             pc += 3;
                             continue;
+                        }
+                        // DEX→native bridge: app-declared native/abstract methods
+                        // whose implementation lives in a guest .so (registered
+                        // natives or JNI-mangled exports) run in the shared native
+                        // process before any compatibility fallback.
+                        if let Some(bridge) = self.native_bridge.as_deref_mut() {
+                            match bridge.invoke(target_class, target_name, target_proto, is_static_invoke, &args, self.heap) {
+                                Ok(Some(value)) => {
+                                    pending_result = Some(value);
+                                    pc += 3;
+                                    continue;
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    if let Some(diagnostics) = self.diagnostics {
+                                        diagnostics.record_detailed(
+                                            DiagnosticSeverity::RuntimeError, "NativeExecution", "DEX_NATIVE_BRIDGE_FAILED",
+                                            "A guest native method invocation failed inside the shared native process",
+                                            Some(&format!("target={}->{}{} error={}", target_class, target_name, target_proto, error)),
+                                            Some("The native fault report names the failing instruction and recent native calls"),
+                                        );
+                                    }
+                                    return Err(format!(
+                                        "Guest native {}->{}{} failed: {}",
+                                        target_class, target_name, target_proto, error
+                                    ));
+                                }
+                            }
                         }
                         // Last-resort compatibility shim: an unresolved void method whose
                         // receiver inherits from an unresolvable class. Real Android never

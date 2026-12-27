@@ -63,6 +63,135 @@ pub enum LaunchStatus {
     ManifestError(String),
 }
 
+/// DEX→native bridge: executes app-declared native methods inside the shared
+/// native process. Resolution order: RegisterNatives bindings from JNI_OnLoad,
+/// then JNI-mangled exports (`Java_...`). String arguments are registered with
+/// the guest JNI boundary so native GetStringUTFChars serves them; object
+/// arguments pass their managed heap ids (the boundary's object_classes map is
+/// kept in sync so GetObjectClass resolves). Floating-point arguments are also
+/// placed in v0..v7 as AAPCS64 requires (integer/pointer slots get a zero
+/// placeholder); results come back from x0 (integers/pointers) or v0 (floats).
+pub struct DexNativeBridge<'a> {
+    process: &'a mut NativeGuestProcess,
+    cpu: &'a mut Arm64Cpu,
+    instruction_budget: u64,
+}
+
+impl DexNativeBridge<'_> {
+    /// Split a prototype's parameter list into individual descriptors
+    /// ("Ljava/lang/String;", "[I", "J", ...).
+    fn parse_parameter_descriptors(prototype: &str) -> Vec<String> {
+        let Some((parameters, _)) = prototype.split_once('(').and_then(|(_, rest)| rest.split_once(')')) else {
+            return Vec::new();
+        };
+        let mut descriptors = Vec::new();
+        let mut chars = parameters.chars().peekable();
+        while let Some(first) = chars.next() {
+            let mut descriptor = String::new();
+            descriptor.push(first);
+            match first {
+                'L' => { for ch in chars.by_ref() { descriptor.push(ch); if ch == ';' { break; } } }
+                '[' => {
+                    while matches!(chars.peek(), Some('[')) { descriptor.push(chars.next().unwrap()); }
+                    if let Some(component) = chars.next() {
+                        descriptor.push(component);
+                        if component == 'L' {
+                            for ch in chars.by_ref() { descriptor.push(ch); if ch == ';' { break; } }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            descriptors.push(descriptor);
+        }
+        descriptors
+    }
+}
+
+impl<'a> crate::interpreter::GuestNativeBridge for DexNativeBridge<'a> {
+    fn invoke(
+        &mut self,
+        class: &str,
+        name: &str,
+        prototype: &str,
+        is_static: bool,
+        arguments: &[Value],
+        heap: &mut crate::heap::ManagedHeap,
+    ) -> Result<Option<Value>, String> {
+        let target = self.process.resolve_registered_native(class, name, prototype)
+            .or_else(|| {
+                NativeGuestImage::jni_export_candidates(class, name, prototype).iter()
+                    .find_map(|candidate| self.process.module_exports.values()
+                        .find_map(|exports| exports.get(candidate).copied()))
+            });
+        let target = match target { Some(target) => target, None => return Ok(None) };
+        let layout = self.process.jni_state.layout
+            .ok_or_else(|| "guest JNI boundary is not installed".to_owned())?;
+        let env = layout.env_struct();
+        let class_handle = self.process.jni_state.adopt_class(class.to_owned());
+        let descriptors = Self::parse_parameter_descriptors(prototype);
+        // The invoke's argument list carries the receiver first for instance calls.
+        let values: &[Value] = if is_static || arguments.is_empty() { arguments } else { &arguments[1..] };
+        if values.len() != descriptors.len() {
+            return Err(format!(
+                "argument count {} does not match prototype {} ({} parameters)",
+                values.len(), prototype, descriptors.len()
+            ));
+        }
+        let mut abi_arguments = vec![env, class_handle];
+        let mut float_index = 0usize;
+        for (descriptor, value) in descriptors.iter().zip(values.iter()) {
+            match value {
+                Value::Object(id) if *id != 0 => {
+                    if descriptor == "Ljava/lang/String;" {
+                        let contents = heap.get_string(*id)
+                            .map_err(|error| format!("string argument lookup failed: {error:?}"))?.to_owned();
+                        let handle = self.process.jni_state.adopt_string(contents);
+                        abi_arguments.push(handle);
+                    } else {
+                        if let Ok(object) = heap.get(*id) {
+                            self.process.jni_state.object_classes.insert(*id, object.class_descriptor().to_owned());
+                        }
+                        abi_arguments.push(u64::from(*id));
+                    }
+                }
+                Value::Object(_) | Value::Null => abi_arguments.push(0),
+                Value::Int(value) => abi_arguments.push(*value as i64 as u64),
+                Value::Long(value) => abi_arguments.push(*value as u64),
+                Value::Float(value) => {
+                    self.cpu.v[float_index] = u64::from(value.to_bits()) as u128;
+                    float_index += 1;
+                    abi_arguments.push(0);
+                }
+                Value::Double(value) => {
+                    self.cpu.v[float_index] = value.to_bits() as u128;
+                    float_index += 1;
+                    abi_arguments.push(0);
+                }
+            }
+        }
+        let report = self.process.run_address(target, &abi_arguments, self.cpu, self.instruction_budget)
+            .map_err(|error| {
+                let fault = self.process.memory.peek_fault()
+                    .map(|detail| format!(" | guest fault: {}", detail))
+                    .unwrap_or_default();
+                format!("native execution failed: {error:?}{}", fault)
+            })?;
+        let returns = prototype.rsplit(')').next().unwrap_or("V");
+        let value = match returns {
+            "V" => Value::Null,
+            "Z" | "B" => Value::Int(self.cpu.x[0] as u8 as i32),
+            "C" | "S" | "I" => Value::Int(self.cpu.x[0] as u32 as i32),
+            "J" => Value::Long(self.cpu.x[0] as i64),
+            "F" => Value::Float(f32::from_bits(self.cpu.v[0] as u32)),
+            "D" => Value::Double(f64::from_bits(self.cpu.v[0] as u64)),
+            _ => Value::Object(self.cpu.x[0] as u32),
+        };
+        let _ = report;
+        Ok(Some(value))
+    }
+}
+
 /// The runtime instance managing the lifecycle of an executed Android APK.
 pub struct AndroidRuntime {
     pub class_loader: AppClassLoader,
@@ -832,11 +961,13 @@ impl AndroidRuntime {
                 let root = stride_axml::parse_layout_tree(&self.manifest_bytes).ok()?;
                 crate::resource_api::manifest_theme(&root, &package, Some(&class_name))
             })();
-            let mut vm = ArtVm::new(
+            let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
+                let mut vm = ArtVm::new(
                 &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                 &mut self.jni, &method_map, dex_strings,
             );
             vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
+            if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
             vm.attach_diagnostics(&self.diagnostics);
             vm.attach_static_fields(&mut self.static_fields);
             let dex_inventories = self.class_loader.dex_inventories.clone();
@@ -902,11 +1033,13 @@ impl AndroidRuntime {
         let dex_strings = dex_metadata.as_ref()
             .map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
         let handled = {
-            let mut vm = ArtVm::new(
+            let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
+                let mut vm = ArtVm::new(
                 &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                 &mut self.jni, &method_map, dex_strings,
             );
             vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
+            if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
             vm.attach_diagnostics(&self.diagnostics);
             vm.attach_static_fields(&mut self.static_fields);
             let dex_inventories = self.class_loader.dex_inventories.clone();
@@ -997,12 +1130,14 @@ impl AndroidRuntime {
         let metadata = self.class_loader.dex_inventories.first().cloned();
         let strings = metadata.as_ref()
             .map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
-        let mut vm = ArtVm::new(
+        let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
+                let mut vm = ArtVm::new(
             &mut self.heap, &mut self.hierarchy, &mut self.monitors,
             &mut self.jni, &method_map, strings,
         );
         vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
-        vm.attach_diagnostics(&self.diagnostics);
+        if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
+            vm.attach_diagnostics(&self.diagnostics);
         vm.attach_static_fields(&mut self.static_fields);
         vm.attach_multi_dex_metadata(
             &self.class_loader.dex_inventories, &self.class_loader.method_dex_indices,
@@ -1042,7 +1177,7 @@ impl AndroidRuntime {
     }
 
     /// Flushes the current package's in-memory preferences before runtime teardown.
-    pub fn flush_shared_preferences(&self) -> Result<usize, String> {
+        pub fn flush_shared_preferences(&self) -> Result<usize, String> {
         let names: Vec<String> = self.shared_preferences_store.lock()
             .map_err(|_| "SharedPreferences store lock poisoned".to_owned())?
             .keys().cloned().collect();
@@ -2102,12 +2237,14 @@ impl AndroidRuntime {
                 let dex_metadata = self.class_loader.dex_inventories.first().cloned();
                 let dex_strings = dex_metadata.as_ref()
                     .map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
+                let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
                 let mut vm = ArtVm::new(
                     &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                     &mut self.jni, &method_map, dex_strings,
                 );
                 vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
-                vm.attach_diagnostics(&self.diagnostics);
+                if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
+            vm.attach_diagnostics(&self.diagnostics);
                 vm.attach_static_fields(&mut self.static_fields);
                 vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
                 if let Some(inventory) = dex_metadata.as_ref() {
@@ -2190,6 +2327,7 @@ impl AndroidRuntime {
                 let method_map = self.class_loader.export_method_codes();
                 let dex_metadata = self.class_loader.dex_inventories.first().cloned();
                 let dex_strings = dex_metadata.as_ref().map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
+                let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
                 let mut vm = ArtVm::new(
                     &mut self.heap,
                     &mut self.hierarchy,
@@ -2199,7 +2337,8 @@ impl AndroidRuntime {
                     dex_strings,
                 );
                 vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
-                vm.attach_diagnostics(&self.diagnostics);
+                if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
+            vm.attach_diagnostics(&self.diagnostics);
                 vm.attach_static_fields(&mut self.static_fields);
                 vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
                 if let Some(inventory) = dex_metadata.as_ref() {
@@ -2297,12 +2436,14 @@ impl AndroidRuntime {
                 let method_map = self.class_loader.export_method_codes();
                 let dex_metadata = self.class_loader.dex_inventories.first().cloned();
                 let dex_strings = dex_metadata.as_ref().map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
+                let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
                 let mut vm = ArtVm::new(
                     &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                     &mut self.jni, &method_map, dex_strings,
                 );
                 vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
-                vm.attach_diagnostics(&self.diagnostics);
+                if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
+            vm.attach_diagnostics(&self.diagnostics);
                 vm.attach_static_fields(&mut self.static_fields);
                 vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
                 if let Some(inventory) = dex_metadata.as_ref() {
@@ -2392,6 +2533,7 @@ impl AndroidRuntime {
                 let method_map = self.class_loader.export_method_codes();
                 let dex_metadata = self.class_loader.dex_inventories.first().cloned();
                 let dex_strings = dex_metadata.as_ref().map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
+                let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
                 let mut vm = ArtVm::new(
                     &mut self.heap,
                     &mut self.hierarchy,
@@ -2401,7 +2543,8 @@ impl AndroidRuntime {
                     dex_strings,
                 );
                 vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
-                vm.attach_diagnostics(&self.diagnostics);
+                if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
+            vm.attach_diagnostics(&self.diagnostics);
                 vm.attach_static_fields(&mut self.static_fields);
                 vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
                 if let Some(inventory) = dex_metadata.as_ref() {
@@ -2560,11 +2703,13 @@ impl AndroidRuntime {
             let metadata = self.class_loader.dex_inventories.first().cloned();
             let strings = metadata.as_ref()
                 .map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
-            let mut vm = ArtVm::new(
+            let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
+                let mut vm = ArtVm::new(
                 &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                 &mut self.jni, &methods, strings,
             );
             vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
+            if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
             vm.attach_diagnostics(&self.diagnostics);
             vm.attach_static_fields(&mut self.static_fields);
             vm.attach_multi_dex_metadata(
@@ -3242,12 +3387,14 @@ impl AndroidRuntime {
                     let method_map = self.class_loader.export_method_codes();
                     let metadata = self.class_loader.dex_inventories.first().cloned();
                     let strings = metadata.as_ref().map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
-                    let mut vm = ArtVm::new(
+                    let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
+                let mut vm = ArtVm::new(
                         &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                         &mut self.jni, &method_map, strings,
                     );
                     vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
-                    vm.attach_diagnostics(&self.diagnostics);
+                    if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
+            vm.attach_diagnostics(&self.diagnostics);
                     vm.attach_static_fields(&mut self.static_fields);
                     vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
                     if let Some(inventory) = metadata.as_ref() {
@@ -3291,11 +3438,13 @@ impl AndroidRuntime {
             let method_map = self.class_loader.export_method_codes();
             let metadata = self.class_loader.dex_inventories.first().cloned();
             let strings = metadata.as_ref().map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
-            let mut vm = ArtVm::new(
+            let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
+                let mut vm = ArtVm::new(
                 &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                 &mut self.jni, &method_map, strings,
             );
             vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
+            if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
             vm.attach_diagnostics(&self.diagnostics);
             vm.attach_static_fields(&mut self.static_fields);
             vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
@@ -3445,12 +3594,14 @@ impl AndroidRuntime {
         let method_map = self.class_loader.export_method_codes();
         let dex_metadata = self.class_loader.dex_inventories.first().cloned();
         let dex_strings = dex_metadata.as_ref().map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
-        let mut vm = ArtVm::new(
+        let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
+                let mut vm = ArtVm::new(
             &mut self.heap, &mut self.hierarchy, &mut self.monitors,
             &mut self.jni, &method_map, dex_strings,
         );
         vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
-        vm.attach_diagnostics(&self.diagnostics);
+        if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
+            vm.attach_diagnostics(&self.diagnostics);
         vm.attach_static_fields(&mut self.static_fields);
         vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
         if let Some(inventory) = dex_metadata.as_ref() {
@@ -3553,9 +3704,11 @@ impl AndroidRuntime {
         let method_map = self.class_loader.export_method_codes();
         let metadata = self.class_loader.dex_inventories.first().cloned();
         let strings = metadata.as_ref().map(|i| i.strings.as_slice()).unwrap_or(&[]);
-        let mut vm = ArtVm::new(&mut self.heap, &mut self.hierarchy, &mut self.monitors, &mut self.jni, &method_map, strings);
+        let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
+                let mut vm = ArtVm::new(&mut self.heap, &mut self.hierarchy, &mut self.monitors, &mut self.jni, &method_map, strings);
         vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
-        vm.attach_diagnostics(&self.diagnostics);
+        if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
+            vm.attach_diagnostics(&self.diagnostics);
         vm.attach_static_fields(&mut self.static_fields);
                 vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
         if let Some(inventory) = metadata.as_ref() {
@@ -3621,7 +3774,8 @@ impl AndroidRuntime {
         let dex_metadata = self.class_loader.dex_inventories.first().cloned();
         let dex_strings = dex_metadata.as_ref()
             .map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
-        let mut vm = ArtVm::new(
+        let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
+                let mut vm = ArtVm::new(
             &mut self.heap,
             &mut self.hierarchy,
             &mut self.monitors,
@@ -3630,7 +3784,8 @@ impl AndroidRuntime {
             dex_strings,
         );
         vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
-        vm.attach_diagnostics(&self.diagnostics);
+        if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
+            vm.attach_diagnostics(&self.diagnostics);
         vm.attach_static_fields(&mut self.static_fields);
                 vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
         if let Some(inventory) = dex_metadata.as_ref() {
@@ -3690,11 +3845,13 @@ impl AndroidRuntime {
             let metadata = self.class_loader.dex_inventories.first().cloned();
             let strings = metadata.as_ref()
                 .map(|inventory| inventory.strings.as_slice()).unwrap_or(&[]);
-            let mut vm = ArtVm::new(
+            let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
+                let mut vm = ArtVm::new(
                 &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                 &mut self.jni, &methods, strings,
             );
             vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
+            if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
             vm.attach_diagnostics(&self.diagnostics);
             vm.attach_static_fields(&mut self.static_fields);
             vm.attach_multi_dex_metadata(
@@ -3758,11 +3915,13 @@ impl AndroidRuntime {
         let mut ticked = false;
 
         for (view_id, descriptor, method_id) in tick_methods {
-            let mut vm = ArtVm::new(
+            let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
+                let mut vm = ArtVm::new(
                 &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                 &mut self.jni, &method_map, strings,
             );
             vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
+            if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
             vm.attach_diagnostics(&self.diagnostics);
             vm.attach_static_fields(&mut self.static_fields);
             vm.attach_multi_dex_metadata(
@@ -3887,12 +4046,14 @@ impl AndroidRuntime {
                     .map_err(|error| format!("MotionEvent Y setup failed: {:?}", error))?;
                 self.heap.set_instance_field(event_obj, "pressure", Value::Float(pointer.map(|p| p.pressure).unwrap_or(0.0)))
                     .map_err(|error| format!("MotionEvent pressure setup failed: {:?}", error))?;
+                let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
                 let mut vm = ArtVm::new(
                     &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                     &mut self.jni, &method_map, dex_strings,
                 );
                 vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
-                vm.attach_diagnostics(&self.diagnostics);
+                if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
+            vm.attach_diagnostics(&self.diagnostics);
                 vm.attach_static_fields(&mut self.static_fields);
                 vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
                 if let Some(inventory) = dex_metadata.as_ref() {
@@ -4016,12 +4177,14 @@ impl AndroidRuntime {
                         heap.get_string(text).ok().map(str::to_owned)
                     };
                     let display_before = display_text(&self.heap);
-                    let mut vm = ArtVm::new(
+                    let mut native_bridge = self.native_process.as_mut().map(|process| DexNativeBridge { process, cpu: &mut self.native_cpu, instruction_budget: 20_000_000 });
+                let mut vm = ArtVm::new(
                         &mut self.heap, &mut self.hierarchy, &mut self.monitors,
                         &mut self.jni, &method_map, dex_strings,
                     );
                     vm.restore_dispatch_caches(std::mem::take(&mut self.dispatch_caches));
-                    vm.attach_diagnostics(&self.diagnostics);
+                    if let Some(bridge) = native_bridge.as_mut() { vm.attach_native_bridge(bridge); }
+            vm.attach_diagnostics(&self.diagnostics);
                     vm.attach_static_fields(&mut self.static_fields);
                     vm.attach_multi_dex_metadata(&self.class_loader.dex_inventories, &self.class_loader.method_dex_indices);
                     if let Some(inventory) = dex_metadata.as_ref() {
