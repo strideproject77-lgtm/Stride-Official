@@ -608,6 +608,10 @@ fn across_lanes(instruction: u32, cpu: &mut Arm64Cpu) -> R<bool> {
     let mask = ones(esize) as u64;
     let result = match (opcode, u) {
         (0b11011, 0) => values.iter().fold(0u64, |a, v| a.wrapping_add(*v)) & mask,
+        // SADDLV/UADDLV: accumulate into a result of double the element size
+        // (e.g. UADDLV h0, v0.8b sums 8 zero-extended bytes into a halfword).
+        (0b00011, 0) => values.iter().fold(0u64, |a, v| a.wrapping_add(sx(*v, esize) as u64)) & ones(esize * 2) as u64,
+        (0b00011, 1) => values.iter().fold(0u64, |a, v| a.wrapping_add(*v & mask)) & ones(esize * 2) as u64,
         (0b01010, 1) => *values.iter().max().unwrap(),
         (0b11010, 1) => *values.iter().min().unwrap(),
         (0b01010, 0) => values.iter().map(|v| sx(*v, esize)).max().unwrap() as u64 & mask,
@@ -1137,6 +1141,26 @@ mod tests {
         assert_eq!(c.v[7], v4s(1, 5, 2, 6));
     }
 
+    #[test]
+    fn saddlv_and_uaddlv_accumulate_into_double_width() {
+        // UADDLV H0, V0.8B (0x2E303800 — the libunity JNI_OnLoad encoding) and
+        // SADDLV H1, V0.8B: byte lanes summed into a 16-bit halfword result.
+        let mut c = cpu();
+        let mut m = machine(&[]);
+        // Eight byte lanes: 1,2,3,4,5,6,7,8 -> 36.
+        c.v[0] = 0x0807_0605_0403_0201u128;
+        run(&mut c, &mut m, &[0x2E30_3800, 0x0E30_3801]);
+        assert_eq!(c.v[0] as u64 & 0xFFFF, 36, "UADDLV sums zero-extended bytes into a halfword");
+        assert_eq!(c.v[1] as u64 & 0xFFFF, 36, "SADDLV matches for non-negative lanes");
+        // Signed accumulation: 0xFF (-1) x8 -> -8, seen as 0xFFF8 in 16 bits.
+        let mut s = cpu();
+        let mut sm = machine(&[]);
+        s.v[0] = 0xFFFF_FFFF_FFFF_FFFFu128;
+        run(&mut s, &mut sm, &[0x0E30_3802]);
+        assert_eq!(s.v[2] as u64 & 0xFFFF, 0xFFF8, "SADDLV sign-extends lanes");
+    }
+
+    #[test]
     #[test]
     fn unsupported_vector_form_stays_unsupported() {
         let mut c = cpu();

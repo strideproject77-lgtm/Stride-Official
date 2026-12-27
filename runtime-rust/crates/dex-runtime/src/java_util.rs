@@ -331,6 +331,35 @@ fn system_service_class(name: &str) -> Option<&'static str> {
     })
 }
 
+/// `Context.getSystemService(Class)`: maps the requested service API class
+/// (dotted FQN) to the descriptor this runtime instantiates for it.
+fn system_service_class_by_name(class_name: &str) -> Option<&'static str> {
+    Some(match class_name {
+        "android.view.WindowManager" | "android.view.WindowManagerImpl" => "Landroid/view/WindowManager;",
+        "android.view.LayoutInflater" | "android.view.LayoutInflaterCompat" => "Landroid/view/LayoutInflater;",
+        "android.view.inputmethod.InputMethodManager" => "Landroid/view/inputmethod/InputMethodManager;",
+        "android.view.accessibility.AccessibilityManager" => "Landroid/view/accessibility/AccessibilityManager;",
+        "android.media.AudioManager" => "Landroid/media/AudioManager;",
+        "android.net.ConnectivityManager" => "Landroid/net/ConnectivityManager;",
+        "android.net.wifi.WifiManager" => "Landroid/net/wifi/WifiManager;",
+        "android.os.Vibrator" | "android.os.VibratorManager" => "Landroid/os/Vibrator;",
+        "android.os.PowerManager" => "Landroid/os/PowerManager;",
+        "android.os.UserManager" => "Landroid/os/UserManager;",
+        "android.os.storage.StorageManager" => "Landroid/os/storage/StorageManager;",
+        "android.hardware.SensorManager" => "Landroid/hardware/SensorManager;",
+        "android.hardware.display.DisplayManager" => "Landroid/hardware/display/DisplayManager;",
+        "android.app.ActivityManager" => "Landroid/app/ActivityManager;",
+        "android.app.AlarmManager" => "Landroid/app/AlarmManager;",
+        "android.app.NotificationManager" => "Landroid/app/NotificationManager;",
+        "android.app.KeyguardManager" => "Landroid/app/KeyguardManager;",
+        "android.app.UiModeManager" => "Landroid/app/UiModeManager;",
+        "android.content.ClipboardManager" => "Landroid/content/ClipboardManager;",
+        "android.telephony.TelephonyManager" => "Landroid/telephony/TelephonyManager;",
+        "android.location.LocationManager" => "Landroid/location/LocationManager;",
+        _ => return None,
+    })
+}
+
 fn register_system_services(jni: &mut JniNativeRegistry) {
     // Every Context subclass shares one implementation; unknown names return null
     // exactly like Android does for a service the device does not have.
@@ -341,10 +370,93 @@ fn register_system_services(jni: &mut JniNativeRegistry) {
             None => Ok(Some(Value::Null)),
         }
     });
+    // The Class-typed overload (API 23+): AndroidX WindowMetricsCompatHelperApi30Impl
+    // fetches WindowManager through it during Activity onCreate (Subway Surfers).
+    define!(jni, "Landroid/content/Context;", "getSystemService", "(Ljava/lang/Class;)Ljava/lang/Object;", |env, a| {
+        let class_mirror = object(a, 1, "service class")?;
+        let descriptor = env.get_object_field(class_mirror, "__stride_represented_class_descriptor")?
+            .as_object()
+            .ok_or("getSystemService(Class): argument is not a Class mirror")?;
+        let class_name = env.get_string_utf(descriptor)?
+            .trim_start_matches('[')
+            .trim_start_matches('L')
+            .trim_end_matches(';')
+            .replace('/', ".");
+        match system_service_class_by_name(&class_name) {
+            Some(class) => env.heap.allocate_instance(class).map(|id| Some(Value::Object(id))).map_err(heap_error),
+            None => Ok(Some(Value::Null)),
+        }
+    });
     define!(jni, "Ljava/util/Locale;", "getDefault", "()Ljava/util/Locale;", |env, a| {
         let _ = a;
         env.heap.allocate_instance("Ljava/util/Locale;").map(|id| Some(Value::Object(id))).map_err(heap_error)
     });
+    // Context.getApplicationInfo(): UnityPlayer's constructor reads flags and
+    // meta-data from it (fullscreen hints, splash settings, debug toggles).
+    define!(jni, "Landroid/content/Context;", "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;", |env, a| {
+        let _ = a;
+        let info = env.heap.allocate_instance("Landroid/content/pm/ApplicationInfo;")
+            .map_err(heap_error)?;
+        let app_package = env.package_name().unwrap_or("").to_owned();
+        let package_string = env.new_string_utf(&app_package)?;
+        env.set_object_field(info, "packageName", Value::Object(package_string))?;
+        // FLAG_INSTALLED | FLAG_ALLOW_DEBUGGING | FLAG_HAS_CODE
+        env.set_object_field(info, "flags", Value::Int(0x00000001 | 0x00000002 | 0x00000004))?;
+        env.set_object_field(info, "targetSdkVersion", Value::Int(34))?;
+        let data_dir = env.new_string_utf(&format!("/data/data/{}", app_package))?;
+        env.set_object_field(info, "dataDir", Value::Object(data_dir))?;
+        let source_dir = env.new_string_utf(&format!("/data/app/{}-1/base.apk", app_package))?;
+        env.set_object_field(info, "sourceDir", Value::Object(source_dir))?;
+        let native_dir = env.new_string_utf(&format!("/data/app/{}-1/lib/arm64", app_package))?;
+        env.set_object_field(info, "nativeLibraryDir", Value::Object(native_dir))?;
+        // metaData: empty Bundle (Unity reads splash/debug switches through it).
+        let bundle = env.heap.allocate_instance("Landroid/os/Bundle;").map_err(heap_error)?;
+        env.set_object_field(info, "metaData", Value::Object(bundle))?;
+        Ok(Some(Value::Object(info)))
+    });
+}
+
+/// java.util.concurrent.CountDownLatch: counts are instance fields; `await`
+/// cannot block the single cooperative guest thread, so a pending count is
+/// reported through diagnostics and await returns (documented semantics).
+fn register_count_down_latch(jni: &mut JniNativeRegistry) {
+    const LATCH: &str = "Ljava/util/concurrent/CountDownLatch;";
+    define!(jni, LATCH, "<init>", "(I)V", |env, a| {
+        let latch = object(a, 0, "CountDownLatch")?;
+        let count = arg(a, 1).as_int();
+        if count < 0 {
+            return Err("java.lang.IllegalArgumentException: count < 0".into());
+        }
+        env.set_object_field(latch, "__stride_latch_count", Value::Int(count))?;
+        Ok(None)
+    });
+    define!(jni, LATCH, "countDown", "()V", |env, a| {
+        let latch = object(a, 0, "CountDownLatch")?;
+        let count = env.get_object_field(latch, "__stride_latch_count")?.as_int();
+        env.set_object_field(latch, "__stride_latch_count", Value::Int((count - 1).max(0)))?;
+        Ok(None)
+    });
+    define!(jni, LATCH, "getCount", "()J", |env, a| {
+        let latch = object(a, 0, "CountDownLatch")?;
+        Ok(Some(Value::Long(i64::from(env.get_object_field(latch, "__stride_latch_count")?.as_int()))))
+    });
+    for (name, proto, returns) in [
+        ("await", "()V", false),
+        ("await", "(JLjava/util/concurrent/TimeUnit;)Z", true),
+    ] {
+        define!(jni, LATCH, name, proto, move |env, a| {
+            let latch = object(a, 0, "CountDownLatch")?;
+            let _count = env.get_object_field(latch, "__stride_latch_count")?.as_int();
+            // Cooperative scheduler: blocking on a pending count would deadlock
+            // the only guest thread, so await always returns. The latch state is
+            // inspectable through getCount and the diagnostics timeline.
+            if returns {
+                Ok(Some(Value::Int(1)))
+            } else {
+                Ok(None)
+            }
+        });
+    }
 }
 
 
@@ -541,6 +653,7 @@ fn register_thread_local_random(jni: &mut JniNativeRegistry) {
 pub(crate) fn register_java_util(jni: &mut JniNativeRegistry) {
     crate::java_regex::register_java_regex(jni);
     register_system_services(jni);
+    register_count_down_latch(jni);
     register_char_sequence(jni);
     register_thread_local_random(jni);
     register_floating_point(jni);

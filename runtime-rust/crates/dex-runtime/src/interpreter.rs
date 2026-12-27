@@ -4501,7 +4501,25 @@ impl<'a> ArtVm<'a> {
                         if !self.heap.contains(receiver) {
                             return Err(format!("Thread.getStackTrace receiver is invalid at PC {}", pc));
                         }
-                        let mut frames = trace.frames.clone();
+                        let mut frames = vec![
+                            // Real Android prepends the hidden VM entry frames; kotlin's
+                            // Intrinsics sanitizeStackTrace walks the trace assuming they
+                            // exist, and a 1-element trace made it read index 1 of a
+                            // length-1 array (ArrayIndexOutOfBounds, Subway Surfers).
+                            crate::exceptions::StackFrameInfo {
+                                class_descriptor: "Ldalvik/system/VMStack;".to_owned(),
+                                method_name: "getThreadStackTrace".to_owned(),
+                                prototype: "([Ljava/lang/Thread;)[Ljava/lang/StackTraceElement;".to_owned(),
+                                code_unit_offset: 0,
+                            },
+                            crate::exceptions::StackFrameInfo {
+                                class_descriptor: "Ljava/lang/Thread;".to_owned(),
+                                method_name: "getStackTrace".to_owned(),
+                                prototype: "()[Ljava/lang/StackTraceElement;".to_owned(),
+                                code_unit_offset: 0,
+                            },
+                        ];
+                        frames.extend(trace.frames.clone());
                         frames.push(crate::exceptions::StackFrameInfo {
                             class_descriptor: method_class.to_owned(),
                             method_name: method_name.to_owned(),
@@ -4511,7 +4529,9 @@ impl<'a> ArtVm<'a> {
                         let array = self.heap.allocate_array(
                             "[Ljava/lang/StackTraceElement;", frames.len() as i32
                         ).map_err(|error| format!("Thread.getStackTrace array allocation failed: {:?}", error))?;
-                        for (index, frame) in frames.iter().rev().enumerate() {
+                        // Android stack traces list the innermost frame first:
+                        // [VMStack.getThreadStackTrace, Thread.getStackTrace, caller…].
+                        for (index, frame) in frames.iter().enumerate() {
                             let element = self.heap.allocate_instance("Ljava/lang/StackTraceElement;")
                                 .map_err(|error| format!("StackTraceElement allocation failed: {:?}", error))?;
                             let class_name = frame.class_descriptor
@@ -8396,8 +8416,11 @@ mod tests {
             ExecutionStopReason::ReturnedValue(Value::Object(id)) => id,
             other => panic!("Expected stack trace array, got {:?}", other),
         };
-        assert_eq!(vm.heap.array_length(array).unwrap(), 1);
-        let frame = vm.heap.get_array_element(array, 0).unwrap().as_object().unwrap();
+        // Real Android prepends the hidden VM entry frames (VMStack, Thread);
+        // the guest caller frame is last. Kotlin's Intrinsics sanitizer walks
+        // the trace assuming those leading frames exist.
+        assert_eq!(vm.heap.array_length(array).unwrap(), 3);
+        let frame = vm.heap.get_array_element(array, 2).unwrap().as_object().unwrap();
         assert_eq!(vm.heap.get(frame).unwrap().class_descriptor(), "Ljava/lang/StackTraceElement;");
         let declaring = match vm.heap.get_instance_field(frame, "declaringClass").unwrap() {
             Value::Object(id) => vm.heap.get_string(id).unwrap(),
@@ -8409,6 +8432,18 @@ mod tests {
             other => panic!("Expected method name string, got {:?}", other),
         };
         assert_eq!(method, "capture");
+        let vm_frame = vm.heap.get_array_element(array, 0).unwrap().as_object().unwrap();
+        let vm_declaring = match vm.heap.get_instance_field(vm_frame, "declaringClass").unwrap() {
+            Value::Object(id) => vm.heap.get_string(id).unwrap(),
+            other => panic!("Expected VM declaring class string, got {:?}", other),
+        };
+        assert_eq!(vm_declaring, "dalvik.system.VMStack");
+        let thread_frame = vm.heap.get_array_element(array, 1).unwrap().as_object().unwrap();
+        let thread_declaring = match vm.heap.get_instance_field(thread_frame, "declaringClass").unwrap() {
+            Value::Object(id) => vm.heap.get_string(id).unwrap(),
+            other => panic!("Expected Thread declaring class string, got {:?}", other),
+        };
+        assert_eq!(thread_declaring, "java.lang.Thread");
     }
 
     // ------------------------------------------------------------------

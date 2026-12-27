@@ -5,7 +5,7 @@
 //! overrides are not invoked yet. Key, value and entry views are snapshots, not
 //! live views. Iteration follows insertion order.
 use crate::heap::ManagedHeap;
-use crate::hierarchy::ClassHierarchy;
+use crate::hierarchy::{ClassHierarchy, RuntimeClass};
 use crate::types::Value;
 use std::cmp::Ordering;
 
@@ -236,6 +236,60 @@ pub(crate) fn elements(heap: &ManagedHeap, hierarchy: &ClassHierarchy, source: V
             .map(|index| heap.get_instance_field(id, &format!("__stride_arraylist_entry_{index}")).map_err(heap_error))
             .collect();
     }
+    // App-defined Collection implementations (kotlin stdlib ships R8-renamed
+    // array-backed list views, e.g. kotlin/collections/l holding one Object[]
+    // plus a read-only flag). Real ART enumerates them through iterator();
+    // Stride mirrors that by reading the single backing object-array field.
+    if hierarchy.is_assignable_from("Ljava/util/Collection;", &class) {
+        let mut backing_array: Option<u32> = None;
+        let mut field_count = 0usize;
+        for field in heap.instance_field_names(id).map_err(heap_error)? {
+            field_count += 1;
+            if let Ok(Value::Object(candidate)) = heap.get_instance_field(id, &field) {
+                if candidate == 0 { continue; }
+                if let Ok(object) = heap.get(candidate) {
+                    if matches!(object, crate::heap::HeapObject::Array(_)) {
+                        backing_array = Some(candidate);
+                    }
+                }
+            }
+        }
+        if let Some(array) = backing_array {
+            let length = heap.array_length(array).map_err(heap_error)?;
+            return (0..length as i32)
+                .map(|index| heap.get_array_element(array, index).map_err(heap_error))
+                .collect();
+        }
+        if field_count == 0 {
+            // Field-less singleton collections (kotlin EmptyList) hold no elements.
+            return Ok(Vec::new());
+        }
+        let mut linked: Option<u32> = None;
+        for field in heap.instance_field_names(id).map_err(heap_error)? {
+            if let Ok(Value::Object(candidate)) = heap.get_instance_field(id, &field) {
+                if candidate != 0 && heap.get(candidate).map(|o| o.class_descriptor().to_owned())
+                    .map(|descriptor| descriptor == "Ljava/util/LinkedList;" || descriptor == "Ljava/util/ArrayDeque;")
+                    .unwrap_or(false) {
+                    linked = Some(candidate);
+                }
+            }
+        }
+        if let Some(list) = linked {
+            // Managed deque storage: size field + per-index element fields from head.
+            let size = heap.get_instance_field(list, "__stride_deque_size")
+                .ok().map(|v| v.as_int()).unwrap_or(0);
+            let head = heap.get_instance_field(list, "__stride_deque_head")
+                .ok().map(|v| v.as_int()).unwrap_or(0);
+            let mut items = Vec::with_capacity(size.max(0) as usize);
+            for index in 0..size {
+                let field = format!("__stride_deque_e_{}", head.wrapping_add(index));
+                if let Ok(value) = heap.get_instance_field(list, &field) {
+                    items.push(value);
+                }
+            }
+            return Ok(items);
+        }
+    }
     Err(format!("Unsupported source collection {class}"))
 }
 
@@ -464,6 +518,46 @@ mod tests {
         run(&mut heap, "Ljava/util/ArrayList;", "<init>", "(Ljava/util/Collection;)V", &[copy, source]);
         let items = elements(&heap, &ClassHierarchy::new(), copy).unwrap();
         assert_eq!(items, vec![Value::Int(4), Value::Int(8)]);
+    }
+
+    #[test]
+    #[test]
+    fn app_collection_with_a_backing_array_enumerates_like_art() {
+        // kotlin/collections/l (Subway Surfers): a Collection implementation
+        // holding one Object[] field. ART enumerates it through iterator();
+        // Stride reads the single backing object-array field (first-wins
+        // multidex + WindowMetricsCalculatorCompat hit this).
+        let mut heap = ManagedHeap::default();
+        let mut hierarchy = ClassHierarchy::new();
+        hierarchy.register_class(RuntimeClass::new(
+            "Lkotlin/collections/l;",
+            Some("Ljava/lang/Object;"),
+        ));
+        hierarchy.get_class_mut("Lkotlin/collections/l;").unwrap()
+            .interface_descriptors.push("Ljava/util/Collection;".to_owned());
+
+        let view = heap.allocate_instance("Lkotlin/collections/l;").unwrap();
+        let array = heap.allocate_array("[Ljava/lang/Object;", 3).unwrap();
+        let a = Value::Object(heap.allocate_string("a").unwrap());
+        let b = Value::Object(heap.allocate_string("b").unwrap());
+        heap.set_array_element(array, 0, a).unwrap();
+        heap.set_array_element(array, 1, b).unwrap();
+        heap.set_array_element(array, 2, Value::Null).unwrap();
+        heap.set_instance_field(view, "a", Value::Object(array)).unwrap();
+        heap.set_instance_field(view, "b", Value::Int(0)).unwrap();
+
+        let items = elements(&heap, &hierarchy, Value::Object(view)).unwrap();
+        assert_eq!(items, vec![a, b, Value::Null]);
+
+        // A field-less singleton collection (kotlin EmptyList) is empty.
+        let empty = heap.allocate_instance("Lkotlin/collections/EmptyList;").unwrap();
+        hierarchy.register_class(RuntimeClass::new(
+            "Lkotlin/collections/EmptyList;",
+            Some("Ljava/lang/Object;"),
+        ));
+        hierarchy.get_class_mut("Lkotlin/collections/EmptyList;").unwrap()
+            .interface_descriptors.push("Ljava/util/Collection;".to_owned());
+        assert_eq!(elements(&heap, &hierarchy, Value::Object(empty)).unwrap(), Vec::<Value>::new());
     }
 
     #[test]

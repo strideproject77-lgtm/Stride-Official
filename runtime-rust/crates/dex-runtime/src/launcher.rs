@@ -496,6 +496,9 @@ impl AndroidRuntime {
                         Some(process) => process,
                         None => break,
                     };
+                    // Mirror current managed statics (e.g. UnityPlayer.currentActivity)
+                    // so native constructors and JNI_OnLoad read live Java values.
+                    process.jni_state.refresh_managed_statics(&self.static_fields, &self.heap);
                     match process.run_initializers_for_module(&soname, &mut self.native_cpu, 100_000) {
                         Ok(reports) => self.diagnostics.record_detailed(
                             DiagnosticSeverity::Info, "NativeExecution", "SHARED_INITIALIZERS_EXECUTED",
@@ -518,6 +521,7 @@ impl AndroidRuntime {
 
                     let has_jni_onload = process.resolve_export(&soname, "JNI_OnLoad").is_some();
                     if has_jni_onload {
+                        process.jni_state.refresh_managed_statics(&self.static_fields, &self.heap);
                         match process.run_jni_onload_checked(&soname, &mut self.native_cpu, 100_000) {
                             Ok(Some((report, version))) => self.diagnostics.record_detailed(
                                 DiagnosticSeverity::Info, "NativeExecution", "SHARED_JNI_ONLOAD_EXECUTED",
@@ -744,6 +748,9 @@ impl AndroidRuntime {
         } else {
             return Err("native library readiness lock is poisoned".into());
         }
+        // Keep native readers on current managed statics (e.g. a UnityPlayer
+        // field assigned by Java between pumps).
+        process.jni_state.refresh_managed_statics(&self.static_fields, &self.heap);
         let outcome = process.run_export(soname, symbol, arguments, &mut self.native_cpu, instruction_budget);
         outcome.map_err(|error| {
             // Attach the enriched fault record (pc/insn/registers/region) so a
@@ -1678,6 +1685,7 @@ impl AndroidRuntime {
         });
 
         let ready_libraries = native_library_ready.clone();
+        let load_ready = native_library_ready.clone();
         jni.register(
             "Ljava/lang/System;",
             "loadLibrary",
@@ -1696,6 +1704,34 @@ impl AndroidRuntime {
                     format!("lib{}.so", requested)
                 };
                 let ready = ready_libraries.lock()
+                    .map_err(|_| "native library registry lock poisoned".to_string())?;
+                if ready.contains(&soname) {
+                    Ok(None)
+                } else {
+                    Err(format!(
+                        "UnsatisfiedLinkError: {} is not fully linked and initialized",
+                        soname
+                    ))
+                }
+            },
+        );
+        // System.load("/…/libunity.so"): UnityPlayer's constructor loads the
+        // engine by absolute path. All package libraries already live in the
+        // shared native process, so accept exactly those (basename match).
+        jni.register(
+            "Ljava/lang/System;",
+            "load",
+            "(Ljava/lang/String;)V",
+            move |env, args| {
+                let path_id = args.first().and_then(Value::as_object)
+                    .filter(|id| *id != 0)
+                    .ok_or_else(|| "UnsatisfiedLinkError: load path is null".to_string())?;
+                let requested = env.get_string_utf(path_id)?.to_owned();
+                let soname = requested.rsplit('/').next().unwrap_or(&requested).to_owned();
+                if !soname.ends_with(".so") || soname.contains('\\') {
+                    return Err(format!("UnsatisfiedLinkError: invalid library path '{}'", requested));
+                }
+                let ready = load_ready.lock()
                     .map_err(|_| "native library registry lock poisoned".to_string())?;
                 if ready.contains(&soname) {
                     Ok(None)

@@ -36,27 +36,40 @@ pub const JNI_SVC_RELEASE_STRING_UTF_CHARS: u16 = 0x9009;
 pub const JNI_SVC_IDENTITY_REF: u16 = 0x900A;
 pub const JNI_SVC_IS_SAME_OBJECT: u16 = 0x900B;
 pub const JNI_SVC_POP_LOCAL_FRAME: u16 = 0x900C;
+pub const JNI_SVC_GET_STATIC_FIELD_ID: u16 = 0x900D;
+pub const JNI_SVC_GET_STATIC_OBJECT_FIELD: u16 = 0x900E;
+pub const JNI_SVC_SET_STATIC_OBJECT_FIELD: u16 = 0x900F;
+pub const JNI_SVC_GET_STATIC_INT_FIELD: u16 = 0x9010;
+pub const JNI_SVC_GET_OBJECT_CLASS: u16 = 0x9011;
+pub const JNI_SVC_EXCEPTION_CHECK: u16 = 0x9012;
 
-const JNI_SVC_LAST: u16 = 0x900C;
+const JNI_SVC_LAST: u16 = 0x9012;
 
 pub fn is_jni_svc(call_id: u16) -> bool {
     (JNI_SVC_ZERO..=JNI_SVC_LAST).contains(&call_id)
 }
 
-/// JNINativeInterface (JNI 1.6) table indices for the entries with dedicated
-/// behaviour. Every other slot points at the generic zero-return thunk.
+/// JNINativeInterface (JNI 1.6) table indices (Oracle JNI spec, Chapter 4)
+/// for the entries with dedicated behaviour. Every other slot points at the
+/// generic zero-return thunk.
 const ENV_GET_VERSION: u64 = 4;
 const ENV_FIND_CLASS: u64 = 6;
+const ENV_GET_OBJECT_CLASS: u64 = 31;
 const ENV_POP_LOCAL_FRAME: u64 = 20;
 const ENV_NEW_GLOBAL_REF: u64 = 21;
 const ENV_IS_SAME_OBJECT: u64 = 24;
 const ENV_NEW_LOCAL_REF: u64 = 25;
+const ENV_GET_STATIC_FIELD_ID: u64 = 144;
+const ENV_GET_STATIC_OBJECT_FIELD: u64 = 145;
+const ENV_GET_STATIC_INT_FIELD: u64 = 150;
+const ENV_SET_STATIC_OBJECT_FIELD: u64 = 154;
 const ENV_NEW_STRING_UTF: u64 = 167;
 const ENV_GET_STRING_UTF_LENGTH: u64 = 168;
 const ENV_GET_STRING_UTF_CHARS: u64 = 169;
 const ENV_RELEASE_STRING_UTF_CHARS: u64 = 170;
 const ENV_REGISTER_NATIVES: u64 = 215;
 const ENV_GET_JAVA_VM: u64 = 219;
+const ENV_EXCEPTION_CHECK: u64 = 228;
 const ENV_TABLE_ENTRIES: u64 = 250;
 
 /// JNIInvokeInterface table indices.
@@ -135,6 +148,17 @@ pub struct JniGuestState {
     /// Fake jstring handles -> UTF-8 contents.
     pub string_handles: HashMap<u64, String>,
     next_string_handle: u64,
+    /// jfieldID handles -> (class descriptor, field name).
+    pub field_handles: HashMap<u64, (String, String)>,
+    next_field_handle: u64,
+    /// Managed static field values mirrored from the interpreter's static-field
+    /// store at every native execution entry point (single cooperative thread:
+    /// the guest only observes Java state at those quiescent points).
+    /// Keyed (class descriptor, field name).
+    pub managed_statics: HashMap<(String, String), crate::types::Value>,
+    /// Managed heap object id -> class descriptor, for jobjects handed to
+    /// native code through the static-field bridge (GetObjectClass).
+    pub object_classes: HashMap<u32, String>,
     /// (class descriptor, method name, prototype) -> guest function address.
     pub registered_natives: HashMap<(String, String, String), u64>,
     /// Diagnostics counters surfaced by the executors.
@@ -152,6 +176,10 @@ impl Default for JniGuestState {
             next_class_handle: 0x1_0000,
             string_handles: HashMap::new(),
             next_string_handle: 0x2_0000,
+            field_handles: HashMap::new(),
+            next_field_handle: 0x3_0000,
+            managed_statics: HashMap::new(),
+            object_classes: HashMap::new(),
             registered_natives: HashMap::new(),
             jni_onload_calls: 0,
             registered_native_count: 0,
@@ -193,15 +221,21 @@ impl JniGuestState {
             let svc = match index {
                 ENV_GET_VERSION => JNI_SVC_GET_VERSION,
                 ENV_FIND_CLASS => JNI_SVC_FIND_CLASS,
+                ENV_GET_OBJECT_CLASS => JNI_SVC_GET_OBJECT_CLASS,
                 ENV_POP_LOCAL_FRAME => JNI_SVC_POP_LOCAL_FRAME,
                 ENV_NEW_GLOBAL_REF | ENV_NEW_LOCAL_REF => JNI_SVC_IDENTITY_REF,
                 ENV_IS_SAME_OBJECT => JNI_SVC_IS_SAME_OBJECT,
+                ENV_GET_STATIC_FIELD_ID => JNI_SVC_GET_STATIC_FIELD_ID,
+                ENV_GET_STATIC_OBJECT_FIELD => JNI_SVC_GET_STATIC_OBJECT_FIELD,
+                ENV_GET_STATIC_INT_FIELD => JNI_SVC_GET_STATIC_INT_FIELD,
+                ENV_SET_STATIC_OBJECT_FIELD => JNI_SVC_SET_STATIC_OBJECT_FIELD,
                 ENV_NEW_STRING_UTF => JNI_SVC_NEW_STRING_UTF,
                 ENV_GET_STRING_UTF_LENGTH => JNI_SVC_GET_STRING_UTF_LENGTH,
                 ENV_GET_STRING_UTF_CHARS => JNI_SVC_GET_STRING_UTF_CHARS,
                 ENV_RELEASE_STRING_UTF_CHARS => JNI_SVC_RELEASE_STRING_UTF_CHARS,
                 ENV_REGISTER_NATIVES => JNI_SVC_REGISTER_NATIVES,
                 ENV_GET_JAVA_VM => JNI_SVC_GET_JAVA_VM,
+                ENV_EXCEPTION_CHECK => JNI_SVC_EXCEPTION_CHECK,
                 _ => JNI_SVC_ZERO,
             };
             memory.write_u64(layout.env_table() + index * 8, layout.trampoline(svc))
@@ -241,6 +275,28 @@ impl JniGuestState {
         self.next_string_handle = self.next_string_handle.wrapping_add(1).max(0x2_0000);
         self.string_handles.insert(handle, contents);
         handle
+    }
+
+    /// Mirror the interpreter's static-field store into the guest JNI state so
+    /// native readers (GetStaticObjectField/GetStaticIntField) observe current
+    /// Java values, and object ids stay resolvable to their classes. Values
+    /// written earlier by native SetStaticObjectField are preserved for keys
+    /// the managed side has not touched.
+    pub fn refresh_managed_statics(
+        &mut self,
+        statics: &HashMap<(String, String), crate::types::Value>,
+        heap: &crate::heap::ManagedHeap,
+    ) {
+        for (key, value) in statics {
+            if let crate::types::Value::Object(id) = value {
+                if *id != 0 {
+                    if let Ok(object) = heap.get(*id) {
+                        self.object_classes.insert(*id, object.class_descriptor().to_owned());
+                    }
+                }
+            }
+            self.managed_statics.insert(key.clone(), value.clone());
+        }
     }
 
     /// Dispatch one JNI SVC. Registers are AAPCS64: x0 is the first JNI
@@ -378,6 +434,83 @@ impl JniGuestState {
             }
             JNI_SVC_IS_SAME_OBJECT => {
                 cpu.x[0] = u64::from(cpu.x[1] == cpu.x[2]);
+                Ok(())
+            }
+            JNI_SVC_GET_STATIC_FIELD_ID => {
+                // GetStaticFieldID(env, jclass, const char* name, const char* sig).
+                let name = read_c_string(memory, cpu.x[2])?;
+                let Some(descriptor) = self.class_handles.get(&cpu.x[1]).cloned() else {
+                    cpu.x[0] = 0;
+                    return Ok(());
+                };
+                if name.is_empty() {
+                    cpu.x[0] = 0;
+                    return Ok(());
+                }
+                let handle = self.next_field_handle;
+                self.next_field_handle = self.next_field_handle.wrapping_add(1).max(0x3_0000);
+                self.field_handles.insert(handle, (descriptor, name));
+                cpu.x[0] = handle;
+                Ok(())
+            }
+            JNI_SVC_GET_STATIC_OBJECT_FIELD => {
+                // GetStaticObjectField(env, jclass, jfieldID): hand back the
+                // managed heap object id as the opaque jobject (this is the
+                // same id form the registered-native marshalling uses), or 0.
+                let Some((class, field)) = self.field_handles.get(&cpu.x[2]).cloned() else {
+                    cpu.x[0] = 0;
+                    return Ok(());
+                };
+                cpu.x[0] = match self.managed_statics.get(&(class, field)) {
+                    Some(crate::types::Value::Object(id)) if *id != 0 => u64::from(*id),
+                    _ => 0,
+                };
+                Ok(())
+            }
+            JNI_SVC_SET_STATIC_OBJECT_FIELD => {
+                // SetStaticObjectField(env, jclass, jfieldID, jobject): store
+                // into the mirrored static store (objects are heap ids).
+                if let Some((class, field)) = self.field_handles.get(&cpu.x[2]).cloned() {
+                    self.managed_statics.insert((class, field), crate::types::Value::Object(cpu.x[3] as u32));
+                }
+                Ok(())
+            }
+            JNI_SVC_GET_STATIC_INT_FIELD => {
+                let Some((class, field)) = self.field_handles.get(&cpu.x[2]).cloned() else {
+                    cpu.x[0] = 0;
+                    return Ok(());
+                };
+                cpu.x[0] = match self.managed_statics.get(&(class, field)) {
+                    Some(crate::types::Value::Int(value)) => u64::from(*value as u32),
+                    Some(crate::types::Value::Long(value)) => (*value) as u64,
+                    _ => 0,
+                };
+                Ok(())
+            }
+            JNI_SVC_GET_OBJECT_CLASS => {
+                // GetObjectClass(env, jobject): the jobject is a managed heap id
+                // mirrored from the static-field snapshot; recover its class.
+                let object = cpu.x[1] as u32;
+                if object == 0 {
+                    cpu.x[0] = 0;
+                    return Ok(());
+                }
+                let Some(descriptor) = self.object_classes.get(&object).cloned() else {
+                    cpu.x[0] = 0;
+                    return Ok(());
+                };
+                let handle = self
+                    .class_handles
+                    .iter()
+                    .find(|(_, class)| **class == descriptor)
+                    .map(|(handle, _)| *handle)
+                    .unwrap_or_else(|| self.allocate_class_handle(descriptor));
+                cpu.x[0] = handle;
+                Ok(())
+            }
+            JNI_SVC_EXCEPTION_CHECK => {
+                // This boundary never raises pending exceptions; report none.
+                cpu.x[0] = 0;
                 Ok(())
             }
             JNI_SVC_POP_LOCAL_FRAME => {
@@ -533,5 +666,63 @@ mod tests {
         cpu.x[0] = 42;
         state.dispatch(JNI_SVC_ZERO, &mut cpu, &mut memory).expect("zero dispatch");
         assert_eq!(cpu.x[0], 0);
+    }
+
+    #[test]
+    fn static_field_bridge_roundtrips_managed_values() {
+        // The Firebase/libil2cpp path: FindClass(UnityPlayer) ->
+        // GetStaticFieldID("currentActivity") -> GetStaticObjectField.
+        let (mut memory, base) = memory_with_region();
+        let mut state = JniGuestState::default();
+        let layout = state.install(&mut memory, base).expect("install");
+        let name_addr = layout.string_scratch();
+        memory.write_bytes(name_addr, b"currentActivity\0").unwrap();
+
+        // FindClass("com/unity3d/player/UnityPlayer").
+        let class_addr = layout.string_scratch() + 0x40;
+        memory.write_bytes(class_addr, b"com/unity3d/player/UnityPlayer\0").unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[1] = class_addr;
+        state.dispatch(JNI_SVC_FIND_CLASS, &mut cpu, &mut memory).expect("FindClass");
+        let class_handle = cpu.x[0];
+        assert!(class_handle != 0);
+
+        // GetStaticFieldID(env, clazz, "currentActivity", "Landroid/app/Activity;").
+        let signature_addr = class_addr + 0x40;
+        memory.write_bytes(signature_addr, b"Landroid/app/Activity;\0").unwrap();
+        cpu.x[1] = class_handle;
+        cpu.x[2] = name_addr;
+        cpu.x[3] = signature_addr;
+        state.dispatch(JNI_SVC_GET_STATIC_FIELD_ID, &mut cpu, &mut memory).expect("GetStaticFieldID");
+        let field_id = cpu.x[0];
+        assert!(field_id != 0);
+
+        // Before any Java assignment the field reads as null (0).
+        cpu.x[1] = class_handle;
+        cpu.x[2] = field_id;
+        state.dispatch(JNI_SVC_GET_STATIC_OBJECT_FIELD, &mut cpu, &mut memory).expect("get null");
+        assert_eq!(cpu.x[0], 0);
+
+        // Mirror the interpreter static store (heap object id 77) and read it back.
+        let mut statics = std::collections::HashMap::new();
+        statics.insert(
+            ("Lcom/unity3d/player/UnityPlayer;".to_owned(), "currentActivity".to_owned()),
+            crate::types::Value::Object(77),
+        );
+        state.refresh_managed_statics(&statics, &crate::heap::ManagedHeap::default());
+        cpu.x[1] = class_handle;
+        cpu.x[2] = field_id;
+        state.dispatch(JNI_SVC_GET_STATIC_OBJECT_FIELD, &mut cpu, &mut memory).expect("get value");
+        assert_eq!(cpu.x[0], 77);
+
+        // Native writes flow back into the mirrored store.
+        cpu.x[1] = class_handle;
+        cpu.x[2] = field_id;
+        cpu.x[3] = 99;
+        state.dispatch(JNI_SVC_SET_STATIC_OBJECT_FIELD, &mut cpu, &mut memory).expect("set");
+        cpu.x[1] = class_handle;
+        cpu.x[2] = field_id;
+        state.dispatch(JNI_SVC_GET_STATIC_OBJECT_FIELD, &mut cpu, &mut memory).expect("get after set");
+        assert_eq!(cpu.x[0], 99);
     }
 }

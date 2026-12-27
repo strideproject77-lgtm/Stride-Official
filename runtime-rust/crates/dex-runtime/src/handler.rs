@@ -528,6 +528,88 @@ pub fn register_looper_jni(registry: &mut JniNativeRegistry, main: MainLooperRef
         let alive = env.get_object_field(thread_id, "mStrideAlive")?.as_int();
         Ok(Some(Value::Int(i32::from(alive != 0))))
     });
+    // Uncaught-exception chaining: UnityPlayer's <clinit> reads the default
+    // handler (null = none installed yet) and installs its own through
+    // setDefaultUncaughtExceptionHandler; the value is stored, never invoked.
+    let uncaught_shared = main.clone();
+    registry.register(
+        "Ljava/lang/Thread;",
+        "getDefaultUncaughtExceptionHandler",
+        "()Ljava/lang/Thread$UncaughtExceptionHandler;",
+        move |env, _args| {
+            let main = get_or_create_main_thread(env, &uncaught_shared)?;
+            // An unset field reads as a non-object default; the JNI contract
+            // here is "no handler installed" = Java null.
+            let handler = match env.get_object_field(main, "mStrideDefaultUncaughtExceptionHandler") {
+                Ok(Value::Object(id)) if id != 0 => Value::Object(id),
+                _ => Value::Null,
+            };
+            Ok(Some(handler))
+        },
+    );
+    let uncaught_setter_shared = main.clone();
+    registry.register(
+        "Ljava/lang/Thread;",
+        "setDefaultUncaughtExceptionHandler",
+        "(Ljava/lang/Thread$UncaughtExceptionHandler;)V",
+        move |env, args| {
+            let main = get_or_create_main_thread(env, &uncaught_setter_shared)?;
+            let handler = args.get(1).cloned().unwrap_or(Value::Null);
+            env.set_object_field(main, "mStrideDefaultUncaughtExceptionHandler", handler)?;
+            Ok(None)
+        },
+    );
+    // Thread construction + cooperative start. Unity's UnityPlayer constructor
+    // spawns the engine "UnityMain" thread; this runtime has one cooperative
+    // guest thread, so start() marks the Thread alive and queues its Runnable
+    // (or the Thread itself when run() is overridden) on the same pump that
+    // delivers Handler callbacks.
+    let thread_runnables = runnables.clone();
+    registry.register(
+        "Ljava/lang/Thread;",
+        "start",
+        "()V",
+        move |env, args| {
+            let thread = args.first().and_then(Value::as_object)
+                .filter(|id| *id != 0).ok_or("Thread.start receiver is null")?;
+            let alive = env.get_object_field(thread, "mStrideAlive")?.as_int();
+            if alive != 0 {
+                return Err("java.lang.IllegalThreadStateException: Thread already started".into());
+            }
+            env.set_object_field(thread, "mStrideAlive", Value::Int(1))?;
+            let target = match env.get_object_field(thread, "mStrideThreadTarget") {
+                Ok(value @ Value::Object(id)) if id != 0 => value,
+                _ => Value::Object(thread),
+            };
+            if let Value::Object(runnable) = target {
+                thread_runnables.lock().map_err(|_| "Runnable queue lock poisoned")?.push(PendingRunnable {
+                    handler_id: thread,
+                    runnable_id: runnable,
+                    delivery_at: std::time::Instant::now(),
+                });
+            }
+            Ok(None)
+        },
+    );
+    for (proto, takes_target) in [
+        ("(Ljava/lang/Runnable;)V", true),
+        ("(Ljava/lang/Runnable;Ljava/lang/String;)V", true),
+        ("()V", false),
+        ("(Ljava/lang/String;)V", false),
+    ] {
+        registry.register("Ljava/lang/Thread;", "<init>", proto, move |env, args| {
+            let thread = args.first().and_then(Value::as_object)
+                .filter(|id| *id != 0).ok_or("Thread constructor receiver is null")?;
+            let target = if takes_target {
+                args.get(1).cloned().unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
+            env.set_object_field(thread, "mStrideThreadTarget", target)?;
+            env.set_object_field(thread, "mStrideAlive", Value::Int(0))?;
+            Ok(None)
+        });
+    }
 
     let shared = main.clone();
     registry.register("Landroid/os/Handler;", "<init>", "()V", move |env, args| {

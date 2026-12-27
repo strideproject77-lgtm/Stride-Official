@@ -1636,7 +1636,11 @@ impl JniNativeRegistry {
         });
         self.register("Landroid/content/Intent;", "getData", "()Landroid/net/Uri;", |env, args| {
             let receiver = args.first().and_then(Value::as_object).ok_or("Intent.getData receiver is null")?;
-            Ok(Some(env.get_object_field(receiver, "mData").unwrap_or(Value::Null)))
+            // Missing fields read as Int(0); the contract here is Java null.
+            Ok(Some(match env.get_object_field(receiver, "mData") {
+                Ok(value @ Value::Object(id)) if id != 0 => value,
+                _ => Value::Null,
+            }))
         });
         self.register("Landroid/content/Intent;", "getDataString", "()Ljava/lang/String;", |env, args| {
             let receiver = args.first().and_then(Value::as_object).ok_or("Intent.getDataString receiver is null")?;

@@ -91,6 +91,132 @@ pub(crate) fn register_display(jni: &mut JniNativeRegistry, catalog: SharedResou
             Ok(None)
         });
     }
+    // WindowMetrics (API 30+): the current and maximum window are the full
+    // host display for this runtime (no insets / no decor). AndroidX
+    // WindowMetricsCompatHelperApi30Impl reads them during Activity onCreate.
+    const WINDOW_METRICS: &str = "Landroid/view/WindowMetrics;";
+    const RECT: &str = "Landroid/graphics/Rect;";
+    let metrics_catalog = catalog.clone();
+    let make_window_metrics = move |env: &mut JniEnv<'_>| -> Result<u32, String> {
+        let display = metrics_catalog.lock().map_err(|_| "Resource catalog lock poisoned")?.display();
+        let bounds = env.heap.allocate_instance(RECT).map_err(|e| format!("{e:?}"))?;
+        env.set_object_field(bounds, "left", Value::Int(0))?;
+        env.set_object_field(bounds, "top", Value::Int(0))?;
+        env.set_object_field(bounds, "right", Value::Int(display.width_pixels as i32))?;
+        env.set_object_field(bounds, "bottom", Value::Int(display.height_pixels as i32))?;
+        let metrics = env.heap.allocate_instance(WINDOW_METRICS).map_err(|e| format!("{e:?}"))?;
+        env.set_object_field(metrics, "bounds", Value::Object(bounds))?;
+        Ok(metrics)
+    };
+    for name in ["getCurrentWindowMetrics", "getMaximumWindowMetrics"] {
+        let make = make_window_metrics.clone();
+        jni.register(WINDOW_MANAGER, name, "()Landroid/view/WindowMetrics;", move |env, _args| {
+            make(env).map(|id| Some(Value::Object(id)))
+        });
+    }
+    jni.register(WINDOW_METRICS, "getBounds", "()Landroid/graphics/Rect;", |env, args| {
+        env.get_object_field(object_arg(args, 0, "WindowMetrics")?, "bounds").map(Some)
+    });
+    let density_catalog = catalog.clone();
+    jni.register(WINDOW_METRICS, "getDensity", "()F", move |env, args| {
+        let _ = object_arg(args, 0, "WindowMetrics")?;
+        let display = density_catalog.lock().map_err(|_| "Resource catalog lock poisoned")?.display();
+        Ok(Some(Value::Float(display.density)))
+    });
+    // Window attributes (API 1+): Unity reads LayoutParams.flags to add
+    // FLAG_FULLSCREEN/KEEP_SCREEN_ON during EarlyEnableFullScreenIfEnabled.
+    const WINDOW: &str = "Landroid/view/Window;";
+    const LAYOUT_PARAMS: &str = "Landroid/view/WindowManager$LayoutParams;";
+    let new_layout_params = |env: &mut JniEnv<'_>| -> Result<u32, String> {
+        let params = env.heap.allocate_instance(LAYOUT_PARAMS).map_err(|e| format!("{e:?}"))?;
+        env.set_object_field(params, "flags", Value::Int(0))?;
+        env.set_object_field(params, "gravity", Value::Int(0))?;
+        env.set_object_field(params, "width", Value::Int(-1))?;
+        env.set_object_field(params, "height", Value::Int(-1))?;
+        env.set_object_field(params, "format", Value::Int(1))?;
+        env.set_object_field(params, "type", Value::Int(2))?;
+        env.set_object_field(params, "softInputMode", Value::Int(0))?;
+        env.set_object_field(params, "screenBrightness", Value::Float(-1.0))?;
+        Ok(params)
+    };
+    let getter_params = new_layout_params;
+    jni.register(WINDOW, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;", move |env, args| {
+        let window = object_arg(args, 0, "Window")?;
+        // Return the window's own attributes, creating them on first read.
+        if let Ok(Value::Object(id)) = env.get_object_field(window, "mAttributes") {
+            if id != 0 {
+                return Ok(Some(Value::Object(id)));
+            }
+        }
+        let params = getter_params(env)?;
+        env.set_object_field(window, "mAttributes", Value::Object(params))?;
+        Ok(Some(Value::Object(params)))
+    });
+    jni.register(WINDOW, "setAttributes", "(Landroid/view/WindowManager$LayoutParams;)V", |env, args| {
+        let window = object_arg(args, 0, "Window")?;
+        let params = object_arg(args, 1, "WindowManager.LayoutParams")?;
+        env.set_object_field(window, "mAttributes", Value::Object(params))?;
+        Ok(None)
+    });
+    jni.register(LAYOUT_PARAMS, "<init>", "()V", |env, args| {
+        let params = object_arg(args, 0, "WindowManager.LayoutParams")?;
+        env.set_object_field(params, "flags", Value::Int(0))?;
+        env.set_object_field(params, "width", Value::Int(-1))?;
+        env.set_object_field(params, "height", Value::Int(-1))?;
+        env.set_object_field(params, "format", Value::Int(1))?;
+        Ok(None)
+    });
+    // Rect geometry helpers over the left/top/right/bottom fields.
+    fn fill_rect(env: &mut JniEnv<'_>, rect: u32, left: i32, top: i32, right: i32, bottom: i32) -> Result<(), String> {
+        env.set_object_field(rect, "left", Value::Int(left))?;
+        env.set_object_field(rect, "top", Value::Int(top))?;
+        env.set_object_field(rect, "right", Value::Int(right))?;
+        env.set_object_field(rect, "bottom", Value::Int(bottom))?;
+        Ok(())
+    }
+    fn rect_fields(args: &[Value]) -> (i32, i32, i32, i32) {
+        (
+            args.get(1).map(Value::as_int).unwrap_or(0),
+            args.get(2).map(Value::as_int).unwrap_or(0),
+            args.get(3).map(Value::as_int).unwrap_or(0),
+            args.get(4).map(Value::as_int).unwrap_or(0),
+        )
+    }
+    jni.register(RECT, "<init>", "(IIII)V", |env, args| {
+        let rect = object_arg(args, 0, "Rect")?;
+        let (left, top, right, bottom) = rect_fields(args);
+        fill_rect(env, rect, left, top, right, bottom)?;
+        Ok(None)
+    });
+    jni.register(RECT, "<init>", "()V", |env, args| {
+        let rect = object_arg(args, 0, "Rect")?;
+        fill_rect(env, rect, 0, 0, 0, 0)?;
+        Ok(None)
+    });
+    jni.register(RECT, "set", "(IIII)V", |env, args| {
+        let rect = object_arg(args, 0, "Rect")?;
+        let (left, top, right, bottom) = rect_fields(args);
+        fill_rect(env, rect, left, top, right, bottom)?;
+        Ok(None)
+    });
+    fn rect_width(l: i32, _t: i32, r: i32, _b: i32) -> i32 { r.wrapping_sub(l) }
+    fn rect_height(_l: i32, t: i32, _r: i32, b: i32) -> i32 { b.wrapping_sub(t) }
+    fn rect_center_x(l: i32, _t: i32, r: i32, _b: i32) -> i32 { l.wrapping_add(r) / 2 }
+    fn rect_center_y(_l: i32, t: i32, _r: i32, b: i32) -> i32 { t.wrapping_add(b) / 2 }
+    for (name, compute) in [
+        ("width", rect_width as fn(i32, i32, i32, i32) -> i32),
+        ("height", rect_height),
+        ("centerX", rect_center_x),
+        ("centerY", rect_center_y),
+    ] {
+        jni.register(RECT, name, "()I", move |env, args| {
+            let rect = object_arg(args, 0, "Rect")?;
+            let field = |name: &str| -> Result<i32, String> {
+                Ok(env.get_object_field(rect, name)?.as_int())
+            };
+            Ok(Some(Value::Int(compute(field("left")?, field("top")?, field("right")?, field("bottom")?))))
+        });
+    }
 }
 
 #[cfg(test)]

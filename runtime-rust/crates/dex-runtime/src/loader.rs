@@ -135,20 +135,33 @@ impl AppClassLoader {
             return Err(detail);
         }
 
-        // Reject duplicate class definitions before mutating the loader, avoiding partial overwrite.
+        // ART multidex semantics: a class defined in several DEX inputs resolves to
+        // the FIRST definition seen; later duplicates are skipped, never fatal.
+        // Real-world multidex packages (e.g. Subway Surfers 3.73: Lkotlin/Metadata;)
+        // legitimately ship duplicates across classes*.dex, so reject nothing here.
         let mut seen_classes = HashSet::new();
+        let mut duplicates = HashSet::new();
         for class_def in &inventory.classes {
             let descriptor = class_def.descriptor.as_str();
             if self.classes.contains_key(descriptor) || !seen_classes.insert(descriptor.to_owned()) {
-                let detail = format!("Duplicate class definition across DEX inputs: {}", descriptor);
-                if let Some(diagnostics) = diagnostics {
-                    diagnostics.record_detailed(
-                        DiagnosticSeverity::RuntimeError, "ClassLoader", "DUPLICATE_CLASS_DEFINITION",
-                        "DEX contains a duplicate class definition", Some(&detail),
-                        Some("Remove duplicate class definitions or inspect split/multidex packaging before loading"),
-                    );
-                }
-                return Err(detail);
+                duplicates.insert(descriptor.to_owned());
+            }
+        }
+        if !duplicates.is_empty() {
+            if let Some(diagnostics) = diagnostics {
+                let mut samples: Vec<&str> = duplicates.iter().map(String::as_str).collect();
+                samples.sort_unstable();
+                let sample_list = samples.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                diagnostics.record_detailed(
+                    DiagnosticSeverity::Warning, "ClassLoader", "DUPLICATE_CLASS_SKIPPED",
+                    "Duplicate class definitions skipped (first definition wins, ART multidex semantics)",
+                    Some(&format!(
+                        "{} duplicate class definition(s) in this DEX were skipped; first definitions kept. Samples: {}{}",
+                        duplicates.len(), sample_list,
+                        if samples.len() > 5 { " …" } else { "" }
+                    )),
+                    Some("Later definitions lose to earlier DEX inputs, matching Android ART; no action needed"),
+                );
             }
         }
 
@@ -164,6 +177,11 @@ impl AppClassLoader {
 
         for class_def in &inventory.classes {
             let descriptor = class_def.descriptor.clone();
+            // First definition wins: skip classes already provided by an earlier
+            // DEX input or earlier in this same DEX (ART multidex semantics).
+            if duplicates.contains(&descriptor) {
+                continue;
+            }
             // DEX superclass_idx is a type_idx, not a class_def_idx.
             // Resolve against the owning DEX type table, including external parents.
             let super_descriptor = class_def.superclass_index

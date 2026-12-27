@@ -1347,6 +1347,64 @@ where
             write_reg(cpu, rs, if success { 0 } else { 1 }, false, false)?;
             continue;
         }
+        // LDXP/LDAXP (exclusive pair load; the acquire hint folds into the same
+        // single-interpreter ordering as the single form, bit 21 marks "pair"):
+        // size 001000 0 1 1 xxxxx Rt2 Rn Rt — bits 20-16 are ignored for loads.
+        // libunity constructors read 16-byte C++ atomics through LDAXP.
+        if instruction & 0x3FE0_0000 == 0x0860_0000 {
+            let size_code = instruction >> 30;
+            let width = 1usize << size_code;
+            let rt2 = (instruction >> 10) & 0x1F;
+            let rn = (instruction >> 5) & 0x1F;
+            let rt = instruction & 0x1F;
+            let address = read_reg(cpu, rn, true, true)?;
+            let second_address = address.checked_add(width as u64).ok_or(Arm64Error::AddressOverflow)?;
+            let first_value = match width {
+                1 => memory.read_u8(address)? as u64,
+                2 => memory.read_u16(address)? as u64,
+                4 => memory.read_u32(address)? as u64,
+                8 => memory.read_u64(address)?,
+                _ => unreachable!(),
+            };
+            let second_value = match width {
+                1 => memory.read_u8(second_address)? as u64,
+                2 => memory.read_u16(second_address)? as u64,
+                4 => memory.read_u32(second_address)? as u64,
+                8 => memory.read_u64(second_address)?,
+                _ => unreachable!(),
+            };
+            write_reg(cpu, rt, first_value, width == 8, false)?;
+            write_reg(cpu, rt2, second_value, width == 8, false)?;
+            cpu.exclusive_monitor = Some((address, width * 2));
+            continue;
+        }
+        // STXP/STAXP/STLXP (exclusive pair store):
+        // size 001000 0 0 1 Rs Rt2 Rn Rt — reservation must cover both slots.
+        if instruction & 0x3FE0_0000 == 0x0820_0000 {
+            let size_code = instruction >> 30;
+            let width = 1usize << size_code;
+            let rs = (instruction >> 16) & 0x1F;
+            let rt2 = (instruction >> 10) & 0x1F;
+            let rn = (instruction >> 5) & 0x1F;
+            let rt = instruction & 0x1F;
+            let address = read_reg(cpu, rn, true, true)?;
+            let second_address = address.checked_add(width as u64).ok_or(Arm64Error::AddressOverflow)?;
+            let first_value = read_reg(cpu, rt, width == 8, false)?;
+            let second_value = read_reg(cpu, rt2, width == 8, false)?;
+            let success = cpu.exclusive_monitor == Some((address, width * 2));
+            cpu.exclusive_monitor = None;
+            if success {
+                match width {
+                    1 => { memory.write_u8(address, first_value as u8)?; memory.write_u8(second_address, second_value as u8)?; }
+                    2 => { memory.write_u16(address, first_value as u16)?; memory.write_u16(second_address, second_value as u16)?; }
+                    4 => { memory.write_u32(address, first_value as u32)?; memory.write_u32(second_address, second_value as u32)?; }
+                    8 => { memory.write_u64(address, first_value)?; memory.write_u64(second_address, second_value)?; }
+                    _ => unreachable!(),
+                }
+            }
+            write_reg(cpu, rs, if success { 0 } else { 1 }, false, false)?;
+            continue;
+        }
 
         // MRS Xt, NZCV / MSR NZCV, Xt (condition flags in bits 31..28).
         if instruction & 0xFFFF_FFE0 == 0xD53B_4200 {
@@ -1451,30 +1509,32 @@ where
                     let res = (prod >> 64) as u64;
                     write_reg(cpu, rd, res, true, false)?;
                 }
-                // SMADDL / SMSUBL (signed 32x32 -> 64 with accumulate)
-                (false, 1, 0) => {
+                // SMADDL / SMSUBL (signed 32x32 -> 64 with accumulate).
+                // The widening forms always set sf=1 (64-bit result), so the match
+                // arms take is_64=true; sf=0 with op31=001/101 is unallocated.
+                (true, 1, 0) => {
                     let a = read_reg(cpu, ra, true, false)?;
                     let n = read_reg(cpu, rn, false, false)? as u32 as i32 as i64;
                     let m = read_reg(cpu, rm, false, false)? as u32 as i32 as i64;
                     let res = a.wrapping_add(n.wrapping_mul(m) as u64);
                     write_reg(cpu, rd, res, true, false)?;
                 }
-                (false, 1, 1) => {
+                (true, 1, 1) => {
                     let a = read_reg(cpu, ra, true, false)?;
                     let n = read_reg(cpu, rn, false, false)? as u32 as i32 as i64;
                     let m = read_reg(cpu, rm, false, false)? as u32 as i32 as i64;
                     let res = a.wrapping_sub(n.wrapping_mul(m) as u64);
                     write_reg(cpu, rd, res, true, false)?;
                 }
-                // UMADDL / UMSUBL (unsigned 32x32 -> 64 with accumulate)
-                (false, 5, 0) => {
+                // UMADDL / UMSUBL (unsigned 32x32 -> 64 with accumulate); sf=1.
+                (true, 5, 0) => {
                     let a = read_reg(cpu, ra, true, false)?;
                     let n = read_reg(cpu, rn, false, false)? as u32 as u64;
                     let m = read_reg(cpu, rm, false, false)? as u32 as u64;
                     let res = a.wrapping_add(n.wrapping_mul(m));
                     write_reg(cpu, rd, res, true, false)?;
                 }
-                (false, 5, 1) => {
+                (true, 5, 1) => {
                     let a = read_reg(cpu, ra, true, false)?;
                     let n = read_reg(cpu, rn, false, false)? as u32 as u64;
                     let m = read_reg(cpu, rm, false, false)? as u32 as u64;
@@ -1963,6 +2023,58 @@ mod tests {
         assert_eq!(cpu.x[0] as i64, -7);
         assert_eq!(cpu.x[3], 20);
     }
+    #[test]
+    #[test]
+    fn ldxp_stxp_pair_forms_complete_and_clear_the_reservation() {
+        let mut memory = GuestMemory::new(0x1000, 0x1000).unwrap();
+        // LDXP X10, X11, [X0] (0xC87F2C0A — the libunity constructor encoding);
+        // STXP W9, X10, X11, [X0] (0xC8292C0A); RET.
+        memory.write_u32(0x1000, 0xC87F_2C0A).unwrap();
+        memory.write_u32(0x1004, 0xC829_2C0A).unwrap();
+        memory.write_u32(0x1008, 0xD65F_03C0).unwrap();
+        memory.write_u64(0x1800, 0x1111_2222_3333_4444).unwrap();
+        memory.write_u64(0x1808, 0x5555_6666_7777_8888).unwrap();
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[0] = 0x1800;
+        run_aarch64(&mut cpu, &mut memory, 0x1000, 16).unwrap();
+        assert_eq!(cpu.x[10], 0x1111_2222_3333_4444);
+        assert_eq!(cpu.x[11], 0x5555_6666_7777_8888);
+        assert_eq!(cpu.x[9], 0, "paired store with the live reservation succeeds");
+        assert_eq!(memory.read_u64(0x1800).unwrap(), 0x1111_2222_3333_4444);
+        assert_eq!(cpu.exclusive_monitor, None, "STXP clears the monitor");
+
+        // A store without a matching reservation reports failure (Rs = 1).
+        let mut stale = GuestMemory::new(0x1000, 0x1000).unwrap();
+        stale.write_u32(0x1000, 0xC829_2C0A).unwrap(); // STXP W9, X10, X11, [X0]
+        stale.write_u32(0x1004, 0xD65F_03C0).unwrap();
+        let mut stale_cpu = Arm64Cpu::default();
+        stale_cpu.x[0] = 0x1800;
+        stale_cpu.x[10] = 1;
+        stale_cpu.x[11] = 2;
+        run_aarch64(&mut stale_cpu, &mut stale, 0x1000, 8).unwrap();
+        assert_eq!(stale_cpu.x[9], 1, "store without reservation fails");
+    }
+
+    #[test]
+    fn widening_multiplies_decode_with_sf_set() {
+        // UMULL X12, W8, W9 / SMULL X10, W8, W9 (the widening forms always set
+        // sf=1; arms that matched sf=0 were dead code, so every SMULL/UMULL —
+        // including libnms's UMULL X9,W8,W9 — failed as unsupported).
+        let mut memory = words(0x1000, &[
+            0x9BA9_7D0C, // UMULL X12, W8, W9
+            0x9B29_7D0A, // SMULL X10, W8, W9
+            0x1B09_7D0B, // MUL W11, W8, W9 (plain 32-bit MADD alias)
+            0xD65F_03C0,
+        ]);
+        let mut cpu = Arm64Cpu::default();
+        cpu.x[8] = 0x0000_0001_0000_0003; // low 32 bits: 3
+        cpu.x[9] = 0xFFFF_FFFF_FFFF_FFF5; // low 32 bits: -11 as i32
+        run_aarch64(&mut cpu, &mut memory, 0x1000, 16).unwrap();
+        assert_eq!(cpu.x[12], 3u64.wrapping_mul(0xFFFF_FFF5), "UMULL zero-extends both W sources");
+        assert_eq!(cpu.x[10] as i64, 3i64 * (-11i64), "SMULL sign-extends both W sources");
+        assert_eq!(cpu.x[11], (3u32.wrapping_mul(0xFFFF_FFF5)) as u32 as u64, "MUL keeps 32 bits");
+    }
+
     #[test]
     fn ldxr_stxr_use_distinct_decode_classes_and_complete_reservation() {
         let mut memory = GuestMemory::new(0x1000, 0x1000).unwrap();
