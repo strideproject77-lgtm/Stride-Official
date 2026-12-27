@@ -534,8 +534,12 @@ impl NativeGuestProcess {
         memory.map_protection(jni_boundary_base, 0x1000, MemoryProtection {
             readable: true, writable: false, executable: true,
         }).map_err(NativeExecutionError::GuestMemory)?;
-        memory.map_protection(jni_boundary_base + 0x1000, 0x3000, MemoryProtection {
+        memory.map_protection(jni_boundary_base + 0x1000, 0x2000, MemoryProtection {
             readable: true, writable: true, executable: false,
+        }).map_err(NativeExecutionError::GuestMemory)?;
+        // Second RX page: per-slot JNI thunks for unimplemented table entries.
+        memory.map_protection(jni_boundary_base + 0x3000, 0x1000, MemoryProtection {
+            readable: true, writable: false, executable: true,
         }).map_err(NativeExecutionError::GuestMemory)?;
         let mut jni_state = crate::jni_guest::JniGuestState::default();
         jni_state.install(&mut memory, jni_boundary_base)
@@ -1090,8 +1094,12 @@ impl NativeGuestImage {
         memory.map_protection(jni_boundary_base, 0x1000, MemoryProtection {
             readable: true, writable: false, executable: true,
         }).map_err(NativeExecutionError::GuestMemory)?;
-        memory.map_protection(jni_boundary_base + 0x1000, 0x3000, MemoryProtection {
+        memory.map_protection(jni_boundary_base + 0x1000, 0x2000, MemoryProtection {
             readable: true, writable: true, executable: false,
+        }).map_err(NativeExecutionError::GuestMemory)?;
+        // Second RX page: per-slot JNI thunks for unimplemented table entries.
+        memory.map_protection(jni_boundary_base + 0x3000, 0x1000, MemoryProtection {
+            readable: true, writable: false, executable: true,
         }).map_err(NativeExecutionError::GuestMemory)?;
         let mut jni_state = crate::jni_guest::JniGuestState::default();
         jni_state.install(&mut memory, jni_boundary_base)
@@ -1288,8 +1296,12 @@ impl NativeGuestImage {
         memory.map_protection(jni_boundary_base, 0x1000, MemoryProtection {
             readable: true, writable: false, executable: true,
         }).map_err(NativeExecutionError::GuestMemory)?;
-        memory.map_protection(jni_boundary_base + 0x1000, 0x3000, MemoryProtection {
+        memory.map_protection(jni_boundary_base + 0x1000, 0x2000, MemoryProtection {
             readable: true, writable: true, executable: false,
+        }).map_err(NativeExecutionError::GuestMemory)?;
+        // Second RX page: per-slot JNI thunks for unimplemented table entries.
+        memory.map_protection(jni_boundary_base + 0x3000, 0x1000, MemoryProtection {
+            readable: true, writable: false, executable: true,
         }).map_err(NativeExecutionError::GuestMemory)?;
         let mut jni_state = crate::jni_guest::JniGuestState::default();
         jni_state.install(&mut memory, jni_boundary_base)
@@ -2029,8 +2041,11 @@ mod tests {
         memory.map_protection(region_base, 0x1000, MemoryProtection {
             readable: true, writable: false, executable: true,
         }).unwrap();
-        memory.map_protection(region_base + 0x1000, 0x3000, MemoryProtection {
+        memory.map_protection(region_base + 0x1000, 0x2000, MemoryProtection {
             readable: true, writable: true, executable: false,
+        }).unwrap();
+        memory.map_protection(region_base + 0x3000, 0x1000, MemoryProtection {
+            readable: true, writable: false, executable: true,
         }).unwrap();
         let mut jni_state = crate::jni_guest::JniGuestState::default();
         let layout = jni_state.install(&mut memory, region_base).unwrap();
@@ -2077,13 +2092,16 @@ mod tests {
         assert_eq!(vm_vtable, layout.vm_table());
         let env_vtable = image.memory.read_u64(env_ptr).unwrap();
         assert_eq!(env_vtable, layout.env_table());
-        // Every slot is a real trampoline inside the RX page (never null, never
-        // arbitrary guest code): the reserved VM slots and both ends of the
-        // JNIEnv table all point at SVC thunks.
+        // Every slot is a real trampoline (never null, never arbitrary guest
+        // code): the reserved VM slots and both ends of the JNIEnv table all
+        // point at SVC thunks — dedicated ones on the first RX page, per-slot
+        // ones on the second RX page at +0x3000.
         for (table, entries) in [(vm_vtable, 10u64), (env_vtable, 250u64)] {
             for index in 0..entries {
                 let slot = image.memory.read_u64(table + index * 8).unwrap();
-                assert!(slot >= region_base && slot < region_base + 0x1000,
+                let dedicated = slot >= region_base && slot < region_base + 0x1000;
+                let per_slot = slot >= region_base + 0x3000 && slot < region_base + 0x4000;
+                assert!(dedicated || per_slot,
                     "slot {index} must be a trampoline, got {slot:#x}");
             }
         }

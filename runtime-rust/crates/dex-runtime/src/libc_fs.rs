@@ -38,6 +38,7 @@ const O_APPEND: u32 = 0x400;
 const MAP_SHARED: u64 = 0x01;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
+const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
 const PAGE: u64 = 4096;
 /// `MAP_FAILED` is `(void*)-1`.
@@ -374,12 +375,64 @@ pub fn call(name: &str, args: &[u64], memory: &mut GuestMemory, state: &mut Libc
             _ => fail(state, memory, EINVAL),
         },
         "mmap" => {
-            let (length, prot, flags, fd, offset) = (arg(1), arg(2), arg(3), arg(4) as i32, arg(5));
+            let (hint, length, prot, flags, fd, offset) = (arg(0), arg(1), arg(2), arg(3), arg(4) as i32, arg(5));
             if length == 0 { return fail(state, memory, EINVAL); }
-            if flags & MAP_FIXED != 0 { return fail(state, memory, ENOTSUP); }
             let anonymous = flags & MAP_ANONYMOUS != 0;
             if !anonymous && flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 {
                 return fail(state, memory, ENOTSUP);
+            }
+            // MAP_FIXED: only supported as an anonymous re-map of a span that
+            // already lives inside a virtual reservation (allocator commit
+            // pattern); anything else keeps the honest refusal.
+            if flags & MAP_FIXED != 0 {
+                let address = arg(0);
+                let protection = crate::arm64_guest::MemoryProtection {
+                    readable: prot & PROT_READ != 0,
+                    writable: prot & PROT_WRITE != 0,
+                    executable: false,
+                };
+                if anonymous && address != 0 && memory.remap_virtual_anonymous(address, length as usize, protection) {
+                    let line = format!("[mmap] MAP_FIXED anon → {address:#x} (len={length:#x}, prot={prot:#x})");
+                    memory.record_native_call(&format!(
+                        "abi:mmap(hint={hint:#x},len={length:#x},prot={prot:#x},flags={flags:#x},fd={fd},anon={anonymous})→{address:#x}(virtual,MAP_FIXED)"
+                    ));
+                    state.push_log(line);
+                    return Ok(address);
+                }
+                return fail(state, memory, ENOTSUP);
+            }
+            // PROT_NONE reservations and large anonymous maps go to the
+            // lazily-committed virtual layer: real mmap only reserves address
+            // space, and Unity-style allocators reserve half a gigabyte at
+            // startup, which must not be served from (or zero-filled in) the
+            // eager guest heap.
+            let prot_none = prot == 0;
+            let large_anonymous = anonymous && length as usize >= 32 * 1024 * 1024;
+            if prot_none || large_anonymous {
+                let protection = crate::arm64_guest::MemoryProtection {
+                    readable: prot & PROT_READ != 0,
+                    writable: prot & PROT_WRITE != 0,
+                    executable: false,
+                };
+                let (used, total) = memory.heap_usage();
+                return match memory.reserve_virtual(length as usize, protection) {
+                    Ok(address) => {
+                        let line = format!("[mmap] anon → {address:#x} (len={length:#x}, prot={prot:#x}, flags={flags:#x}, hint={hint:#x}, virtual)");
+                        memory.record_native_call(&format!(
+                            "abi:mmap(hint={hint:#x},len={length:#x},prot={prot:#x},flags={flags:#x},fd={fd},anon={anonymous})→{address:#x}(virtual,heap={used:#x}/{total:#x})"
+                        ));
+                        state.push_log(line);
+                        Ok(address)
+                    }
+                    Err(_) => {
+                        let line = format!("[mmap] FAILED ENOMEM (len={length:#x}, prot={prot:#x}, flags={flags:#x}, hint={hint:#x}, virtual)");
+                        memory.record_native_call(&format!(
+                            "abi:mmap(hint={hint:#x},len={length:#x},prot={prot:#x},flags={flags:#x},fd={fd},anon={anonymous})→ENOMEM(virtual,heap={used:#x}/{total:#x})"
+                        ));
+                        state.push_log(line);
+                        fail(state, memory, ENOMEM)
+                    }
+                };
             }
             let size = usize::try_from(length).map_err(|_| "mmap length overflow".to_string())?;
             let contents = if anonymous {
@@ -401,11 +454,29 @@ pub fn call(name: &str, args: &[u64], memory: &mut GuestMemory, state: &mut Libc
                 Some(data)
             };
             let span = size.checked_add(PAGE as usize).ok_or("mmap length overflow")?;
+            let (used, total) = memory.heap_usage();
             let base = match memory.heap_allocate(span) {
                 Ok(base) => base,
-                Err(_) => return fail(state, memory, ENOMEM),
+                Err(_) => {
+                    // Fault attribution: name the failed request and the heap state
+                    // so a following guest crash (MAP_FAILED deref) is diagnosable.
+                    let line = format!("[mmap] FAILED ENOMEM (len={length:#x}, prot={prot:#x}, flags={flags:#x}, hint={hint:#x}, heap)");
+                    memory.record_native_call(&format!(
+                        "abi:mmap(hint={hint:#x},len={length:#x},prot={prot:#x},flags={flags:#x},fd={fd},anon={anonymous})→ENOMEM(heap={used:#x}/{total:#x})"
+                    ));
+                    state.push_log(line);
+                    return fail(state, memory, ENOMEM);
+                }
             };
             let aligned = (base + PAGE - 1) & !(PAGE - 1);
+            if !anonymous {
+                state.push_log(format!("[mmap] file fd={fd} → {aligned:#x} (len={length:#x}, prot={prot:#x}, heap)"));
+            } else {
+                state.push_log(format!("[mmap] anon → {aligned:#x} (len={length:#x}, prot={prot:#x}, hint={hint:#x}, heap)"));
+            }
+            memory.record_native_call(&format!(
+                "abi:mmap(hint={hint:#x},len={length:#x},prot={prot:#x},flags={flags:#x},fd={fd},anon={anonymous})→{aligned:#x}(heap={used:#x}/{total:#x})"
+            ));
             if let Some(data) = contents {
                 memory.write_bytes(aligned, &data).map_err(|e| format!("mmap copy failed: {e:?}"))?;
             }
@@ -414,6 +485,13 @@ pub fn call(name: &str, args: &[u64], memory: &mut GuestMemory, state: &mut Libc
         }
         "munmap" => {
             let (address, length) = (arg(0), arg(1) as usize);
+            // Virtual reservations (PROT_NONE / large anonymous maps) unmap by
+            // dropping materialized pages and splitting the reservation.
+            if memory.unmap_virtual(address, length) {
+                memory.record_native_call(&format!("abi:munmap({address:#x},len={length:#x})→virtual"));
+                state.push_log(format!("[munmap] {address:#x} (len={length:#x}, virtual)"));
+                return Ok(0);
+            }
             match state.fs.mmaps.get(&address).copied() {
                 Some((base, size)) if length == size => {
                     state.fs.mmaps.remove(&address);
@@ -622,6 +700,39 @@ mod tests {
         assert_eq!(e.c("rename", &[file, new_name]), 0);
         assert_eq!(e.c("access", &[file, 0]) as i64, -1);
         assert_eq!(e.c("unlink", &[new_name]), 0);
+    }
+
+    #[test]
+    fn prot_none_and_large_anonymous_mmaps_use_virtual_reservations() {
+        // The Unity allocator startup pattern: a ~512 MiB PROT_NONE
+        // address-space reservation that must not consume the 1 MiB test heap.
+        let mut e = env("mmap-virtual");
+        let none = e.c("mmap", &[0, 0x2000_0000, 0, 0x22, (-1i32) as u32 as u64, 0]);
+        assert_ne!(none, MAP_FAILED, "PROT_NONE reservation must succeed");
+        // PROT_NONE: touching it faults (real mmap semantics).
+        assert!(e.memory.read_u8(none + 0x40).is_err());
+        // mprotect commits a slice to RW (the allocator commit pattern; the
+        // bionic-level mprotect dispatch is covered by protect_virtual tests).
+        assert!(e.memory.protect_virtual(none, 0x2000, crate::arm64_guest::MemoryProtection {
+            readable: true, writable: true, executable: false,
+        }));
+        e.memory.write_u64(none + 0x100, 0x1234_5678_9ABC_DEF0).unwrap();
+        assert_eq!(e.memory.read_u64(none + 0x100).unwrap(), 0x1234_5678_9ABC_DEF0);
+        // Large (>= 32 MiB) RW anonymous maps also go virtual.
+        let big = e.c("mmap", &[0, 64 * 1024 * 1024, 3, 0x22, (-1i32) as u32 as u64, 0]);
+        assert_ne!(big, MAP_FAILED);
+        assert_eq!(e.memory.read_u64(big).unwrap(), 0);
+        e.memory.write_u32(big + 0x10, 7).unwrap();
+        assert_eq!(e.memory.read_u32(big + 0x10).unwrap(), 7);
+        // MAP_FIXED anonymous re-map inside the reservation gives fresh zeros.
+        assert_eq!(e.c("mmap", &[big, 0x1000, 3, 0x32, (-1i32) as u32 as u64, 0]), big);
+        assert_eq!(e.memory.read_u32(big + 0x10).unwrap(), 0);
+        // munmap of the virtual ranges succeeds.
+        assert_eq!(e.c("munmap", &[none, 0x2000_0000]), 0);
+        assert!(e.memory.read_u64(none + 0x100).is_err());
+        // Small anonymous maps keep using the eager heap (existing semantics).
+        let small = e.c("mmap", &[0, 100, 3, 0x22, (-1i32) as u32 as u64, 0]);
+        assert_ne!(small, MAP_FAILED);
     }
 
     #[test]

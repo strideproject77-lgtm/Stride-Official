@@ -26,6 +26,7 @@ const ENOENT: u64 = 2;
 const EBADF: u64 = 9;
 const ECHILD: u64 = 10;
 const EAGAIN: u64 = 11;
+const ENOMEM: u64 = 12;
 const EACCES: u64 = 13;
 const EINVAL: u64 = 22;
 const ERANGE: u64 = 34;
@@ -370,7 +371,29 @@ pub fn call(
         "sched_getscheduler" => ok(0),
 
         // ---- memory and files ----
-        "mprotect" => ok(0),
+        "mprotect" => {
+            // Real behaviour: update permissions of virtual reservations
+            // (PROT_NONE -> RW commits of Unity-style allocators); byte-buffer
+            // ranges keep the legacy no-op success; unmapped spans report
+            // ENOMEM like Linux.
+            let (address, length, prot) = (int(0), int(1) as usize, int(2) as i32);
+            let protection = crate::arm64_guest::MemoryProtection {
+                readable: prot & 1 != 0,
+                writable: prot & 2 != 0,
+                executable: prot & 4 != 0,
+            };
+            if memory.protect_virtual(address, length, protection) {
+                memory.record_native_call(&format!("abi:mprotect({address:#x},len={length:#x},prot={prot:#x})→virtual"));
+                state.push_log(format!("[mprotect] {address:#x} (len={length:#x}, prot={prot:#x}, virtual)"));
+                ok(0)
+            } else if address >= memory.base() && address < memory.base() + memory.len() as u64 {
+                state.push_log(format!("[mprotect] {address:#x} (len={length:#x}, prot={prot:#x}, buffer no-op)"));
+                ok(0)
+            } else {
+                state.push_log(format!("[mprotect] FAILED ENOMEM {address:#x} (len={length:#x}, prot={prot:#x})"));
+                fail(state, memory, ENOMEM)
+            }
+        }
         "fsync" | "fdatasync" => {
             let scratch = memory.heap_allocate(256).map_err(err("fsync scratch"))?;
             let result = crate::libc_fs::call("fstat", &[int(0), scratch], memory, state);

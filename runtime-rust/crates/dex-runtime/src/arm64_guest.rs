@@ -118,8 +118,19 @@ pub struct GuestMemory {
     /// Most recent fault description (address/width/permission or host-call failure) so a bare
     /// `MemoryOutOfBounds` can be diagnosed from device logs.
     last_fault: std::cell::RefCell<Option<String>>,
+    /// Ring of recent native-boundary calls (JNI slot names, bionic ABI names), attached to
+    /// fault reports so a guest crash names the calls that led into the failing sequence.
+    recent_native_calls: std::cell::RefCell<std::collections::VecDeque<String>>,
     /// Present only when the JIT engine is enabled (or a test attached one).
     jit: Option<Box<crate::jit_engine::JitAttachment>>,
+    /// Virtual reservations above the byte buffer: contiguous guest ranges that
+    /// `mmap` reserved without eager heap backing (PROT_NONE address-space
+    /// reservations such as Unity allocator startup, and large anonymous maps).
+    /// Pages materialize as zeroed 4 KiB blocks on first write; unmaterialized
+    /// pages read as zero. `check_permission` enforces their permissions.
+    virtual_ranges: Vec<ProtectedRange>,
+    virtual_pages: std::collections::BTreeMap<u64, Box<[u8; 0x1000]>>,
+    virtual_next: u64,
 }
 
 impl GuestMemory {
@@ -129,13 +140,13 @@ impl GuestMemory {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size).map_err(|_| Arm64Error::MemoryLimit)?;
         bytes.resize(size, 0);
-        Ok(Self { base, bytes, protected_ranges: Vec::new(), last_range: [std::cell::Cell::new(0), std::cell::Cell::new(0)], strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new(), last_fault: std::cell::RefCell::new(None), jit: crate::jit_engine::default_attachment() })
+        Ok(Self { base, bytes, protected_ranges: Vec::new(), last_range: [std::cell::Cell::new(0), std::cell::Cell::new(0)], strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new(), last_fault: std::cell::RefCell::new(None), recent_native_calls: std::cell::RefCell::new(std::collections::VecDeque::new()), jit: crate::jit_engine::default_attachment(), virtual_ranges: Vec::new(), virtual_pages: std::collections::BTreeMap::new(), virtual_next: 0 })
     }
 
     pub fn from_bytes(base: u64, bytes: Vec<u8>) -> Result<Self, Arm64Error> {
         if bytes.len() > MAX_GUEST_MEMORY { return Err(Arm64Error::MemoryLimit); }
         base.checked_add(bytes.len() as u64).ok_or(Arm64Error::AddressOverflow)?;
-        Ok(Self { base, bytes, protected_ranges: Vec::new(), last_range: [std::cell::Cell::new(0), std::cell::Cell::new(0)], strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new(), last_fault: std::cell::RefCell::new(None), jit: crate::jit_engine::default_attachment() })
+        Ok(Self { base, bytes, protected_ranges: Vec::new(), last_range: [std::cell::Cell::new(0), std::cell::Cell::new(0)], strict_protections: false, heap_range: None, heap_next: 0, heap_allocations: BTreeMap::new(), heap_free: BTreeMap::new(), last_fault: std::cell::RefCell::new(None), recent_native_calls: std::cell::RefCell::new(std::collections::VecDeque::new()), jit: crate::jit_engine::default_attachment(), virtual_ranges: Vec::new(), virtual_pages: std::collections::BTreeMap::new(), virtual_next: 0 })
     }
 
     pub fn base(&self) -> u64 { self.base }
@@ -231,6 +242,161 @@ impl GuestMemory {
     }
 
     pub fn record_fault(&self, message: String) { *self.last_fault.borrow_mut() = Some(message); }
+
+    /// Record one native-boundary call (JNI slot name or bionic ABI name) so the next fault
+    /// report can name the calls that led into the failing instruction sequence.
+    pub fn record_native_call(&self, name: &str) {
+        let mut ring = self.recent_native_calls.borrow_mut();
+        if ring.len() >= 64 { ring.pop_front(); }
+        ring.push_back(name.to_owned());
+    }
+
+    /// Recent native-boundary calls, oldest first, for fault reports.
+    pub fn recent_native_calls(&self) -> Vec<String> {
+        self.recent_native_calls.borrow().iter().cloned().collect()
+    }
+
+    /// (bytes handed out so far, total heap bytes) for diagnostics. Freed-but-
+    /// reusable ranges are not subtracted; this is a monotonic usage estimate.
+    pub fn heap_usage(&self) -> (usize, usize) {
+        let total = self.heap_range.map(|(start, end)| (end - start) as usize).unwrap_or(0);
+        let used = self.heap_range.map(|(start, _)| self.heap_next.saturating_sub(start) as usize).unwrap_or(0);
+        (used, total)
+    }
+
+    /// Does [address, address+width) fall entirely inside one virtual
+    /// reservation? Returns its protection.
+    fn virtual_permission(&self, address: u64, width: usize) -> Option<MemoryProtection> {
+        let end = address.checked_add(width as u64)?;
+        self.virtual_ranges.iter()
+            .find(|region| address >= region.start && end <= region.end)
+            .map(|region| region.protection)
+    }
+
+    /// Reserve `size` bytes of guest address space above the byte buffer with
+    /// no eager backing (real mmap only reserves address space too). Returns
+    /// the 16 KiB-aligned start. PROT_NONE reservations cost no host memory
+    /// until pages are materialized by writes or mprotect-driven commits.
+    pub fn reserve_virtual(&mut self, size: usize, protection: MemoryProtection) -> Result<u64, Arm64Error> {
+        const MAX_TOTAL_VIRTUAL: u64 = 32 * 1024 * 1024 * 1024;
+        const ALIGN: u64 = 0x4000;
+        if size == 0 { return Err(Arm64Error::MemoryLimit); }
+        let bytes_end = self.base.checked_add(self.bytes.len() as u64).ok_or(Arm64Error::AddressOverflow)?;
+        let start = self.virtual_next.max((bytes_end + ALIGN - 1) & !(ALIGN - 1));
+        let end = start.checked_add(size as u64).ok_or(Arm64Error::AddressOverflow)?;
+        let reserved_total: u64 = self.virtual_ranges.iter().map(|r| r.end - r.start).sum();
+        if reserved_total.saturating_add(size as u64) > MAX_TOTAL_VIRTUAL { return Err(Arm64Error::MemoryLimit); }
+        if self.virtual_ranges.iter().any(|r| start < r.end && end > r.start) { return Err(Arm64Error::MemoryLimit); }
+        self.virtual_ranges.push(ProtectedRange { start, end, protection });
+        self.virtual_ranges.sort_by_key(|r| r.start);
+        self.virtual_next = end;
+        self.invalidate_jit();
+        self.last_range[0].set(0);
+        self.last_range[1].set(0);
+        Ok(start)
+    }
+
+    /// mprotect on a virtual reservation: update the span's permissions. The
+    /// span must fall entirely inside one reservation. Returns false when the
+    /// span is not virtual.
+    pub fn protect_virtual(&mut self, address: u64, length: usize, protection: MemoryProtection) -> bool {
+        let Some(end) = address.checked_add(length as u64) else { return false };
+        let Some(region) = self.virtual_ranges.iter_mut().find(|r| address >= r.start && end <= r.end) else { return false };
+        region.protection = protection;
+        self.invalidate_jit();
+        self.last_range[0].set(0);
+        self.last_range[1].set(0);
+        true
+    }
+
+    /// MAP_FIXED anonymous re-map of a span inside a virtual reservation
+    /// (allocator commit pattern): fresh zero pages — materialized pages in
+    /// the span are dropped — and updated permissions.
+    pub fn remap_virtual_anonymous(&mut self, address: u64, length: usize, protection: MemoryProtection) -> bool {
+        if !self.protect_virtual(address, length, protection) { return false; }
+        let end = address.saturating_add(length as u64);
+        self.virtual_pages.retain(|&page, _| page < address || page.saturating_add(0x1000) > end);
+        true
+    }
+
+    /// munmap of a span inside a virtual reservation: drops materialized pages
+    /// and splits the reservation around the unmapped span.
+    pub fn unmap_virtual(&mut self, address: u64, length: usize) -> bool {
+        let Some(end) = address.checked_add(length as u64) else { return false };
+        let Some(index) = self.virtual_ranges.iter().position(|r| address >= r.start && end <= r.end) else { return false };
+        let region = self.virtual_ranges.remove(index);
+        if region.start < address {
+            self.virtual_ranges.push(ProtectedRange { start: region.start, end: address, protection: region.protection });
+        }
+        if end < region.end {
+            self.virtual_ranges.push(ProtectedRange { start: end, end: region.end, protection: region.protection });
+        }
+        self.virtual_ranges.sort_by_key(|r| r.start);
+        self.virtual_pages.retain(|&page, _| page < address || page.saturating_add(0x1000) > end);
+        self.invalidate_jit();
+        self.last_range[0].set(0);
+        self.last_range[1].set(0);
+        true
+    }
+
+    /// Serve a read from virtual reservations; unmaterialized pages read as zero.
+    /// Enforces the reservation's read permission itself so PROT_NONE faults even
+    /// when strict protections are off.
+    fn virtual_read(&self, address: u64, width: usize) -> Option<Vec<u8>> {
+        let protection = self.virtual_permission(address, width)?;
+        if !protection.readable { return None; }
+        const VPAGE: u64 = 0x1000;
+        let mut out = vec![0u8; width];
+        let mut page = address & !(VPAGE - 1);
+        let mut done = 0usize;
+        while done < width {
+            let in_page = (address + done as u64 - page) as usize;
+            let take = (VPAGE as usize - in_page).min(width - done);
+            if let Some(data) = self.virtual_pages.get(&page) {
+                out[done..done + take].copy_from_slice(&data[in_page..in_page + take]);
+            }
+            done += take;
+            page += VPAGE;
+        }
+        Some(out)
+    }
+
+    /// Serve a write into virtual reservations, materializing zeroed 4 KiB
+    /// pages on demand. Enforces the write permission itself.
+    fn virtual_write(&mut self, address: u64, data: &[u8]) -> Option<()> {
+        let protection = self.virtual_permission(address, data.len())?;
+        if !protection.writable { return None; }
+        const VPAGE: u64 = 0x1000;
+        let mut page = address & !(VPAGE - 1);
+        let mut done = 0usize;
+        while done < data.len() {
+            let in_page = (address + done as u64 - page) as usize;
+            let take = (VPAGE as usize - in_page).min(data.len() - done);
+            let block = self.virtual_pages.entry(page).or_insert_with(|| Box::new([0u8; 0x1000]));
+            block[in_page..in_page + take].copy_from_slice(&data[done..done + take]);
+            done += take;
+            page += VPAGE;
+        }
+        Some(())
+    }
+
+    /// Fill a span inside a virtual reservation, materializing pages on demand.
+    fn virtual_fill(&mut self, address: u64, length: usize, value: u8) -> Option<()> {
+        let protection = self.virtual_permission(address, length)?;
+        if !protection.writable { return None; }
+        const VPAGE: u64 = 0x1000;
+        let mut page = address & !(VPAGE - 1);
+        let mut done = 0usize;
+        while done < length {
+            let in_page = (address + done as u64 - page) as usize;
+            let take = (VPAGE as usize - in_page).min(length - done);
+            let block = self.virtual_pages.entry(page).or_insert_with(|| Box::new([0u8; 0x1000]));
+            block[in_page..in_page + take].fill(value);
+            done += take;
+            page += VPAGE;
+        }
+        Some(())
+    }
     pub fn take_fault(&self) -> Option<String> { self.last_fault.borrow_mut().take() }
     pub fn peek_fault(&self) -> Option<String> { self.last_fault.borrow().clone() }
 
@@ -239,6 +405,9 @@ impl GuestMemory {
     /// Used by the fault reporter so every execution error names a region and
     /// permission instead of a bare enum variant.
     pub fn describe_region_of(&self, address: u64) -> Option<String> {
+        if let Some(region) = self.virtual_ranges.iter().find(|r| address >= r.start && address < r.end) {
+            return Some(format!("{:#x}..{:#x} {} virtual", region.start, region.end, Self::protection_text(&region.protection)));
+        }
         let index = self.protected_ranges.partition_point(|region| region.start <= address);
         let candidate = index.checked_sub(1).map(|i| &self.protected_ranges[i]);
         let nearest = match candidate {
@@ -344,6 +513,14 @@ impl GuestMemory {
         let region = match cached {
             Some(region) => region,
             None => {
+                // Virtual reservations live above the byte buffer; enforce their
+                // permissions with the same semantics as byte-buffer ranges.
+                if let Some(protection) = self.virtual_permission(address, width) {
+                    let allowed = if executable { protection.executable } else if write { protection.writable } else { protection.readable };
+                    if allowed { return Ok(()); }
+                    self.record_fault(format!("{} of {} byte(s) at {:#x}: virtual reservation is not {}", if executable { "fetch" } else if write { "write" } else { "read" }, width, address, if executable { "executable" } else if write { "writable" } else { "readable" }));
+                    return Err(Arm64Error::MemoryOutOfBounds);
+                }
                 let index = self.protected_ranges.partition_point(|region| region.start <= address);
                 let Some(candidate) = index.checked_sub(1) else {
                     self.record_fault(format!("{} of {} byte(s) at {:#x}: below every mapped range", if executable { "fetch" } else if write { "write" } else { "read" }, width, address));
@@ -379,40 +556,52 @@ impl GuestMemory {
 
     pub fn read_u8(&self, address: u64) -> Result<u8, Arm64Error> {
         self.check_permission(address, 1, false, false)?;
-        Ok(self.bytes[self.range(address, 1)?.start])
+        match self.range(address, 1) {
+            Ok(r) => Ok(self.bytes[r.start]),
+            Err(_) => self.virtual_read(address, 1).map(|mut v| v.remove(0)).ok_or(Arm64Error::MemoryOutOfBounds),
+        }
     }
     pub fn read_u16(&self, address: u64) -> Result<u16, Arm64Error> {
         self.check_permission(address, 2, false, false)?;
-        let r = self.range(address, 2)?;
-        Ok(u16::from_le_bytes(self.bytes[r].try_into().map_err(|_| Arm64Error::MemoryOutOfBounds)?))
+        match self.range(address, 2) {
+            Ok(r) => Ok(u16::from_le_bytes(self.bytes[r].try_into().map_err(|_| Arm64Error::MemoryOutOfBounds)?)),
+            Err(_) => self.virtual_read(address, 2).map(|v| u16::from_le_bytes(v.try_into().unwrap())).ok_or(Arm64Error::MemoryOutOfBounds),
+        }
     }
     pub fn read_u32(&self, address: u64) -> Result<u32, Arm64Error> {
         self.check_permission(address, 4, false, false)?;
-        let r = self.range(address, 4)?;
-        Ok(u32::from_le_bytes(self.bytes[r].try_into().map_err(|_| Arm64Error::MemoryOutOfBounds)?))
+        match self.range(address, 4) {
+            Ok(r) => Ok(u32::from_le_bytes(self.bytes[r].try_into().map_err(|_| Arm64Error::MemoryOutOfBounds)?)),
+            Err(_) => self.virtual_read(address, 4).map(|v| u32::from_le_bytes(v.try_into().unwrap())).ok_or(Arm64Error::MemoryOutOfBounds),
+        }
     }
     pub fn read_u64(&self, address: u64) -> Result<u64, Arm64Error> {
         self.check_permission(address, 8, false, false)?;
-        let r = self.range(address, 8)?;
-        Ok(u64::from_le_bytes(self.bytes[r].try_into().map_err(|_| Arm64Error::MemoryOutOfBounds)?))
+        match self.range(address, 8) {
+            Ok(r) => Ok(u64::from_le_bytes(self.bytes[r].try_into().map_err(|_| Arm64Error::MemoryOutOfBounds)?)),
+            Err(_) => self.virtual_read(address, 8).map(|v| u64::from_le_bytes(v.try_into().unwrap())).ok_or(Arm64Error::MemoryOutOfBounds),
+        }
     }
     pub fn write_u8(&mut self, address: u64, value: u8) -> Result<(), Arm64Error> {
         self.check_permission(address, 1, false, true)?;
-        let i = self.range(address, 1)?.start;
-        self.bytes[i] = value;
-        Ok(())
+        match self.range(address, 1) {
+            Ok(r) => { self.bytes[r.start] = value; Ok(()) }
+            Err(_) => self.virtual_write(address, &[value]).ok_or(Arm64Error::MemoryOutOfBounds),
+        }
     }
     pub fn write_u16(&mut self, address: u64, value: u16) -> Result<(), Arm64Error> {
         self.check_permission(address, 2, false, true)?;
-        let r = self.range(address, 2)?;
-        self.bytes[r].copy_from_slice(&value.to_le_bytes());
-        Ok(())
+        match self.range(address, 2) {
+            Ok(r) => { self.bytes[r].copy_from_slice(&value.to_le_bytes()); Ok(()) }
+            Err(_) => self.virtual_write(address, &value.to_le_bytes()).ok_or(Arm64Error::MemoryOutOfBounds),
+        }
     }
     pub fn write_u32(&mut self, address: u64, value: u32) -> Result<(), Arm64Error> {
         self.check_permission(address, 4, false, true)?;
-        let r = self.range(address, 4)?;
-        self.bytes[r].copy_from_slice(&value.to_le_bytes());
-        Ok(())
+        match self.range(address, 4) {
+            Ok(r) => { self.bytes[r].copy_from_slice(&value.to_le_bytes()); Ok(()) }
+            Err(_) => self.virtual_write(address, &value.to_le_bytes()).ok_or(Arm64Error::MemoryOutOfBounds),
+        }
     }
     /// Read a bounded NUL-terminated guest string from a readable mapping.
     pub fn read_c_string(&self, address: u64, max_len: usize) -> Result<Vec<u8>, Arm64Error> {
@@ -429,9 +618,10 @@ impl GuestMemory {
     }
     pub fn write_u64(&mut self, address: u64, value: u64) -> Result<(), Arm64Error> {
         self.check_permission(address, 8, false, true)?;
-        let r = self.range(address, 8)?;
-        self.bytes[r].copy_from_slice(&value.to_le_bytes());
-        Ok(())
+        match self.range(address, 8) {
+            Ok(r) => { self.bytes[r].copy_from_slice(&value.to_le_bytes()); Ok(()) }
+            Err(_) => self.virtual_write(address, &value.to_le_bytes()).ok_or(Arm64Error::MemoryOutOfBounds),
+        }
     }
 
     /// Fill a complete guest range after validating its mapping and write permission.
@@ -439,25 +629,29 @@ impl GuestMemory {
     pub fn read_bytes(&self, address: u64, length: usize) -> Result<Vec<u8>, Arm64Error> {
         if length == 0 { return Ok(Vec::new()); }
         self.check_permission(address, length, false, false)?;
-        let range = self.range(address, length)?;
-        Ok(self.bytes[range].to_vec())
+        match self.range(address, length) {
+            Ok(range) => Ok(self.bytes[range].to_vec()),
+            Err(_) => self.virtual_read(address, length).ok_or(Arm64Error::MemoryOutOfBounds),
+        }
     }
 
     /// Copies `data` into guest memory. Fails if any byte is unmapped or unwritable.
     pub fn write_bytes(&mut self, address: u64, data: &[u8]) -> Result<(), Arm64Error> {
         if data.is_empty() { return Ok(()); }
         self.check_permission(address, data.len(), false, true)?;
-        let range = self.range(address, data.len())?;
-        self.bytes[range].copy_from_slice(data);
-        Ok(())
+        match self.range(address, data.len()) {
+            Ok(range) => { self.bytes[range].copy_from_slice(data); Ok(()) }
+            Err(_) => self.virtual_write(address, data).ok_or(Arm64Error::MemoryOutOfBounds),
+        }
     }
 
     pub fn fill(&mut self, address: u64, length: usize, value: u8) -> Result<(), Arm64Error> {
         if length == 0 { return Ok(()); }
         self.check_permission(address, length, false, true)?;
-        let range = self.range(address, length)?;
-        self.bytes[range].fill(value);
-        Ok(())
+        match self.range(address, length) {
+            Ok(range) => { self.bytes[range].fill(value); Ok(()) }
+            Err(_) => self.virtual_fill(address, length, value).ok_or(Arm64Error::MemoryOutOfBounds),
+        }
     }
 
     /// Copy between guest addresses. The operation is overlap-safe, matching memmove semantics.
@@ -465,10 +659,14 @@ impl GuestMemory {
         if length == 0 { return Ok(()); }
         self.check_permission(source, length, false, false)?;
         self.check_permission(destination, length, false, true)?;
-        let source_range = self.range(source, length)?;
-        let destination_range = self.range(destination, length)?;
-        self.bytes.copy_within(source_range, destination_range.start);
-        Ok(())
+        if let (Ok(source_range), Ok(destination_range)) = (self.range(source, length), self.range(destination, length)) {
+            self.bytes.copy_within(source_range, destination_range.start);
+            return Ok(());
+        }
+        // Either span is virtual: read the source fully (memmove semantics),
+        // then write it through the virtual-aware write path.
+        let data = self.read_bytes(source, length)?;
+        self.write_bytes(destination, &data)
     }
 
     /// Compare guest byte ranges and return the sign of the first differing byte.
@@ -476,9 +674,15 @@ impl GuestMemory {
         if length == 0 { return Ok(0); }
         self.check_permission(left, length, false, false)?;
         self.check_permission(right, length, false, false)?;
-        let left_range = self.range(left, length)?;
-        let right_range = self.range(right, length)?;
-        for (a, b) in self.bytes[left_range].iter().zip(self.bytes[right_range].iter()) {
+        if let (Ok(left_range), Ok(right_range)) = (self.range(left, length), self.range(right, length)) {
+            for (a, b) in self.bytes[left_range].iter().zip(self.bytes[right_range].iter()) {
+                if a != b { return Ok(if a < b { -1 } else { 1 }); }
+            }
+            return Ok(0);
+        }
+        let left_data = self.read_bytes(left, length)?;
+        let right_data = self.read_bytes(right, length)?;
+        for (a, b) in left_data.iter().zip(right_data.iter()) {
             if a != b { return Ok(if a < b { -1 } else { 1 }); }
         }
         Ok(0)
@@ -695,6 +899,76 @@ fn write_reg(cpu: &mut Arm64Cpu, index: u32, value: u64, is_64: bool, sp_allowed
     Ok(())
 }
 
+/// Optional watchpoint PC from STRIDE_WATCH_PC (hex, one-shot per interpreter run).
+fn watch_pc_setting() -> u64 {
+    static WATCH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *WATCH.get_or_init(|| {
+        std::env::var("STRIDE_WATCH_PC")
+            .ok()
+            .and_then(|value| u64::from_str_radix(value.trim().trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0)
+    })
+}
+
+/// One-shot diagnostic dump at the watchpoint: registers plus, when the call
+/// shape matches libunity's zone resolver (x0 = table root, x1 = query), a
+/// simulation of its two-level table walk so the fault report names every
+/// entry it consulted.
+fn watch_dump(memory: &mut GuestMemory, cpu: &Arm64Cpu, pc: u64, fire: u32) {
+    memory.record_native_call(&format!(
+        "watch#{fire}:pc={pc:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x9={:#x} x30={:#x}",
+        cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[8], cpu.x[9], cpu.x[30]
+    ));
+    // Dump the surrounding guest code words so runtime-vs-file drift (bad
+    // relocation patches into text) is visible directly.
+    let mut code_dump = String::new();
+    for offset in (0u32..8).rev() {
+        let at = pc.checked_sub(u64::from(offset) * 4).unwrap_or(pc);
+        match memory.read_u32(at) {
+            Ok(word) => code_dump.push_str(&format!(" {at:#x}:{word:08x}")),
+            Err(_) => code_dump.push_str(&format!(" {at:#x}:????????")),
+        }
+    }
+    memory.record_native_call(&format!("watch:code{code_dump}"));
+    let (root, query) = (cpu.x[0], cpu.x[1]);
+    if root == 0 || query == 0 { return; }
+    // libunity VMem zone resolver layout: L0 table at root+0x40 (idx = bits
+    // 40..55 of the query), L1 entries 32-bit (idx = bits 28..39), high byte
+    // = zones-down count, 0xFF = long jump (-255 zones) walk.
+    let zone = query & 0xFFFF_FFF0_0000_00;
+    let idx0 = (query >> 40) & 0xFFFF;
+    let Ok(l1) = memory.read_u64(root + 0x40 + idx0 * 8) else { return };
+    let idx1 = (query >> 28) & 0xFFF;
+    if l1 == 0 {
+        memory.record_native_call(&format!("watch:zone L0[{idx0:#x}]=null (zone={zone:#x})"));
+        return;
+    }
+    let entry = memory.read_u32(l1 + idx1 * 4).unwrap_or(0);
+    memory.record_native_call(&format!(
+        "watch:zone={zone:#x} L0[{idx0:#x}]={l1:#x} L1[{idx1:#x}]={entry:#010x} tag={:#x}",
+        entry >> 24
+    ));
+    if entry >> 24 != 0xFF { return; }
+    // Long-jump walk: w12 starts at bits 28..55 minus 0xFF; each step reads
+    // L0[w12>>12] + (w12&0xFFF)*4 and subtracts another 255 zones.
+    const STEP: u64 = 0xFFFF_FFF0_1000_0000; // -0xFF zones (256 MiB each)
+    let mut w12 = ((query >> 28) & 0xFFFFFFF).wrapping_sub(0xFF);
+    let mut zone_acc = zone.wrapping_add(STEP);
+    for _ in 0..16 {
+        let idx = w12 >> 12;
+        let sub = w12 & 0xFFF;
+        let l1p = memory.read_u64(root + 0x40 + idx * 8).unwrap_or(0);
+        let walked = if l1p == 0 { 0 } else { memory.read_u32(l1p + sub * 4).unwrap_or(0) };
+        memory.record_native_call(&format!(
+            "watch:walk L0[{idx:#x}]={l1p:#x} L1[{sub:#x}]={walked:#010x} tag={:#x} zone→{zone_acc:#x}",
+            walked >> 24
+        ));
+        if walked >> 24 != 0xFF { return; }
+        w12 = w12.wrapping_sub(0xFF);
+        zone_acc = zone_acc.wrapping_add(STEP);
+    }
+}
+
 /// Execute a bounded AArch64 subset from a guest code image.
 /// Supported: NOP, MOVZ/MOVK, ADD/SUB immediate, B/BL, B.cond,
 /// CBZ/CBNZ, BR/BLR/RET, and unsigned-offset LDR/STR (32/64-bit).
@@ -748,10 +1022,11 @@ fn report_fault(error: &Arm64Error, cpu: &Arm64Cpu, memory: &GuestMemory, trace:
         let (pc, word) = trace.ring[((trace.count - shown + i) & 15) as usize];
         history.push_str(&format!("{:#x}:{:08x} ", pc, word));
     }
+    let recent = memory.recent_native_calls().join(",");
     memory.record_fault(format!(
-        "{:?} [{}] last_insn_pc={:#x} insn={:#010x} region=[{}] next_pc={:#x} next_region=[{}] | {} | x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x29={:#x} lr={:#x} lr_region=[{}] sp={:#x} | last{}: {}",
+        "{:?} [{}] last_insn_pc={:#x} insn={:#010x} region=[{}] next_pc={:#x} next_region=[{}] | {} | x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x29={:#x} lr={:#x} lr_region=[{}] sp={:#x} | recent_native_calls=[{}] | last{}: {}",
         error, error.label(), last_pc, last_word, region_of(last_pc), cpu.pc, region_of(cpu.pc), detail,
-        cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[8], cpu.x[29], cpu.x[30], region_of(cpu.x[30]), cpu.sp, shown, history.trim_end()
+        cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[8], cpu.x[29], cpu.x[30], region_of(cpu.x[30]), cpu.sp, recent, shown, history.trim_end()
     ));
 }
 
@@ -824,6 +1099,11 @@ where
     }
     cpu.halted = false;
     let mut executed_this_run = 0u64;
+    // Optional one-shot PC watchpoint (STRIDE_WATCH_PC=0x...): when the guest
+    // reaches this PC, dump registers and (for the libunity zone resolver)
+    // simulate its table walk into the native-call ring. Debug-only tool.
+    let watch_pc = watch_pc_setting();
+    let mut watch_fires: u32 = 0;
     // Translated code is only entered at block heads (after a branch or a side exit).
     let use_jit = memory.has_jit();
     let mut at_block_head = use_jit;
@@ -853,6 +1133,10 @@ where
             head_after_next = false;
         }
         let current_pc = cpu.pc;
+        if watch_pc != 0 && watch_fires < 8 && current_pc == watch_pc {
+            watch_fires += 1;
+            watch_dump(memory, cpu, current_pc, watch_fires);
+        }
         trace.ring[(trace.count & 15) as usize] = (current_pc, instruction);
         trace.count += 1;
         let next_pc = current_pc.checked_add(4).ok_or(Arm64Error::AddressOverflow)?;
@@ -1041,26 +1325,39 @@ where
             continue;
         }
 
-        // Load/store pair (LDP/STP), signed-offset, pre-index and post-index.
+        // Load/store pair (LDP/STP and LDPSW), signed-offset, pre-index and post-index.
+        // opc (bits 31..30): 00 = 32-bit STP/LDP, 01 = LDPSW (two 32-bit values
+        // sign-extended into 64-bit registers, loads only), 10 = 64-bit STP/LDP.
         if instruction & 0x3A00_0000 == 0x2800_0000 && instruction & 0x0400_0000 == 0 {
-            let is_64 = instruction >> 31 != 0;
+            let opc = instruction >> 30;
             let load = instruction & 0x0040_0000 != 0;
             let mode = (instruction >> 23) & 0x3;
-            if mode == 0 { return Err(Arm64Error::UnsupportedInstruction(instruction)); }
-            let width = if is_64 { 8u64 } else { 4u64 };
+            if mode == 0 || opc == 3 || (opc == 1 && !load) {
+                return Err(Arm64Error::UnsupportedInstruction(instruction));
+            }
+            let is_64 = opc == 2;
+            let value_bytes = if is_64 { 8u64 } else { 4u64 };
             let immediate = sign_extend(((instruction >> 15) & 0x7F) as u64, 7)
-                .checked_mul(width as i64).ok_or(Arm64Error::AddressOverflow)?;
+                .checked_mul(value_bytes as i64).ok_or(Arm64Error::AddressOverflow)?;
             let rn = (instruction >> 5) & 0x1F;
             let rt2 = (instruction >> 10) & 0x1F;
             let rt = instruction & 0x1F;
             let base = read_reg(cpu, rn, true, true)?;
             let address = if mode != 1 { base.checked_add_signed(immediate).ok_or(Arm64Error::AddressOverflow)? } else { base };
-            let second = address.checked_add(width).ok_or(Arm64Error::AddressOverflow)?;
+            let second = address.checked_add(value_bytes).ok_or(Arm64Error::AddressOverflow)?;
             if load {
-                let first_value = if is_64 { memory.read_u64(address)? } else { memory.read_u32(address)? as u64 };
-                let second_value = if is_64 { memory.read_u64(second)? } else { memory.read_u32(second)? as u64 };
-                write_reg(cpu, rt, first_value, is_64, false)?;
-                write_reg(cpu, rt2, second_value, is_64, false)?;
+                let (first_value, second_value) = match opc {
+                    0 => (memory.read_u32(address)? as u64, memory.read_u32(second)? as u64),
+                    1 => (
+                        (memory.read_u32(address)? as i32 as i64) as u64,
+                        (memory.read_u32(second)? as i32 as i64) as u64,
+                    ),
+                    _ => (memory.read_u64(address)?, memory.read_u64(second)?),
+                };
+                // LDPSW (opc 1) writes full 64-bit registers.
+                let write_64 = opc != 0;
+                write_reg(cpu, rt, first_value, write_64, false)?;
+                write_reg(cpu, rt2, second_value, write_64, false)?;
             } else {
                 let first_value = read_reg(cpu, rt, is_64, false)?;
                 let second_value = read_reg(cpu, rt2, is_64, false)?;
@@ -1073,7 +1370,14 @@ where
             }
             continue;
         }
-        // Bitfield operations: SBFM, BFM and UBFM (including LSL/LSR/ASR aliases).
+        // Bitfield operations: SBFM, BFM and UBFM (including LSL/LSR/ASR/SXT/
+        // UXT/UBFX/BFI aliases). The moved field is src[r..=s] into dst[0..]
+        // when imms >= immr (extract), or src[0..=s] into dst[width-r..] when
+        // imms < immr (the LSL alias shape). SBFM sign-extends from the field's
+        // top bit; BFM merges into the old destination; UBFM zeroes the rest.
+        // (The previous rotate-into-high-bits implementation corrupted every
+        // UBFX/LSR whose source had low bits set — found via libunity's zone
+        // resolver, which read a wrong level-0 table slot because of it.)
         if instruction & 0x1F80_0000 == 0x1300_0000 {
             let is_64 = instruction >> 31 != 0;
             let width = if is_64 { 64u32 } else { 32u32 };
@@ -1089,32 +1393,30 @@ where
             let rn = (instruction >> 5) & 0x1F;
             let rd = instruction & 0x1F;
             let source = read_reg(cpu, rn, is_64, false)?;
-            let ones = if s == 63 { u64::MAX } else { (1u64 << (s + 1)) - 1 };
             let width_mask = if is_64 { u64::MAX } else { u32::MAX as u64 };
-            let write_mask = if r == 0 {
-                ones
+            let (field, field_mask) = if s >= r {
+                // Extract src[r..=s] into dst[0..=s-r].
+                let bits = s - r + 1;
+                let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                ((source >> r) & mask, mask)
             } else {
-                ((ones >> r) | (ones << (width - r))) & width_mask
+                // Move src[0..=s] up to dst[width-r..=width-r+s] (LSL shape).
+                let mask = (1u64 << (s + 1)) - 1;
+                (((source & mask) << (width - r)) & width_mask, (mask << (width - r)) & width_mask)
             };
-            let rotated = if r == 0 {
-                source & width_mask
-            } else {
-                ((source >> r) | (source << (width - r))) & width_mask
-            };
-            let mut result = rotated & write_mask;
-            match opc {
+            let result = match opc {
                 0 => {
-                    if s < width - 1 && ((source >> s) & 1) != 0 {
-                        result |= width_mask & !((1u64 << (s + 1)) - 1);
-                    }
+                    // SBFM: sign-extend from the moved field's top bit.
+                    let top_bit = if s >= r { s - r } else { width - r + s };
+                    if (field >> top_bit) & 1 == 1 { field | (width_mask & !field_mask) } else { field }
                 }
                 1 => {
+                    // BFM: merge the field into the old destination.
                     let old = read_reg(cpu, rd, is_64, false)?;
-                    result = (old & !write_mask) | result;
+                    (old & !field_mask) | field
                 }
-                2 => {}
-                _ => unreachable!(),
-            }
+                _ => field, // UBFM
+            };
             write_reg(cpu, rd, result, is_64, false)?;
             continue;
         }
@@ -1789,6 +2091,59 @@ mod tests {
     fn words(base: u64, code: &[u32]) -> GuestMemory {
         let bytes = code.iter().flat_map(|word| word.to_le_bytes()).collect();
         GuestMemory::from_bytes(base, bytes).unwrap()
+    }
+
+    #[test]
+    fn virtual_reservations_read_zero_materialize_on_write_and_fault_when_prot_none() {
+        let mut memory = GuestMemory::new(0x1000, 0x4000).unwrap();
+        memory.map_protection(0x1000, 0x4000, MemoryProtection { readable: true, writable: true, executable: false }).unwrap();
+        memory.enable_strict_protections();
+        let none = MemoryProtection { readable: false, writable: false, executable: false };
+        let base = memory.reserve_virtual(0x10000, none).unwrap();
+        assert!(base >= 0x1000 + 0x4000, "reservation must live above the byte buffer");
+        // PROT_NONE: any access faults.
+        assert!(memory.read_u8(base).is_err());
+        assert!(memory.write_u8(base, 1).is_err());
+        // Upgrade to RW (mprotect commit path).
+        let rw = MemoryProtection { readable: true, writable: true, executable: false };
+        assert!(memory.protect_virtual(base, 0x10000, rw));
+        // Unmaterialized pages read as zero.
+        assert_eq!(memory.read_u64(base + 0x80).unwrap(), 0);
+        // Writes materialize pages and read back; neighbours stay zero.
+        memory.write_u64(base + 0x80, 0xDEAD_BEEF_CAFE_F00D).unwrap();
+        assert_eq!(memory.read_u64(base + 0x80).unwrap(), 0xDEAD_BEEF_CAFE_F00D);
+        assert_eq!(memory.read_u64(base + 0x88).unwrap(), 0);
+        // fill materializes a whole span.
+        memory.fill(base + 0x2000, 0x10, 0xAB).unwrap();
+        assert_eq!(memory.read_u8(base + 0x2000).unwrap(), 0xAB);
+        assert_eq!(memory.read_u8(base + 0x200F).unwrap(), 0xAB);
+        assert_eq!(memory.read_u8(base + 0x2010).unwrap(), 0);
+        // copy between buffer and reservation (memmove path).
+        memory.write_u32(0x2000, 0x1122_3344).unwrap();
+        memory.copy(base + 0x3000, 0x2000, 4).unwrap();
+        assert_eq!(memory.read_u32(base + 0x3000).unwrap(), 0x1122_3344);
+        assert_eq!(memory.compare(0x2000, base + 0x3000, 4).unwrap(), 0);
+        // Beyond the reservation faults.
+        assert!(memory.read_u8(base + 0x10000).is_err());
+        // munmap splits: the first page goes away, the rest survives.
+        assert!(memory.unmap_virtual(base, 0x1000));
+        assert!(memory.read_u8(base).is_err());
+        assert!(memory.read_u8(base + 0x1080).is_ok());
+        // The fault reporter describes virtual reservations.
+        assert!(memory.describe_region_of(base + 0x1080).unwrap().contains("virtual"));
+    }
+
+    #[test]
+    fn map_fixed_anonymous_inside_a_reservation_remaps_fresh_pages() {
+        let mut memory = GuestMemory::new(0x1000, 0x4000).unwrap();
+        let rw = MemoryProtection { readable: true, writable: true, executable: false };
+        let base = memory.reserve_virtual(0x8000, rw).unwrap();
+        memory.write_u32(base + 0x2000, 42).unwrap();
+        assert!(memory.remap_virtual_anonymous(base + 0x2000, 0x1000, rw));
+        // The remapped span reads as fresh zeros.
+        assert_eq!(memory.read_u32(base + 0x2000).unwrap(), 0);
+        // Spans outside any reservation are refused (caller reports ENOTSUP).
+        assert!(!memory.remap_virtual_anonymous(0x9000_0000, 0x1000, rw));
     }
 
     #[test]

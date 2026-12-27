@@ -481,6 +481,11 @@ impl BionicEnvironment {
             132 | 133 | 134 | 135 | 167 | 233 | 98 | 101 | 124 => 0, // sigaltstack, sigsuspend, rt_sigaction, rt_sigprocmask, prctl, madvise, futex, nanosleep, sched_yield
             _ => ENOSYS,
         };
+        // Fault attribution: name every raw syscall (futex excluded — it can
+        // spin in tight loops and would flood the ring).
+        if number != 98 {
+            memory.record_native_call(&format!("raw:syscall({number})={result}"));
+        }
         cpu.x[0] = result as u64;
         Ok(())
     }
@@ -504,6 +509,14 @@ impl BionicEnvironment {
         if let Ok(mut state) = self.libc.lock() {
             if state.recent_abi.len() >= 16 { state.recent_abi.pop_front(); }
             state.recent_abi.push_back(name.clone());
+        }
+        // Guest-memory ring: lets any fault report (not just abort()) name the
+        // bionic ABI calls that preceded the failing instruction sequence.
+        guest_memory.record_native_call(&format!("abi:{name}"));
+        // Caller attribution for memory-shape calls: the SVC's lr names the
+        // guest code that made the call (fault triage).
+        if matches!(name.as_str(), "mmap" | "munmap" | "madvise" | "mprotect" | "brk" | "sbrk") {
+            guest_memory.record_native_call(&format!("abi:{name}@lr={:#x}", cpu.x[30]));
         }
         let raw_arguments = read_aapcs64_arguments(cpu, guest_memory, argument_types)
             .map_err(|error| format!("{} argument marshalling failed: {:?}", name, error))?;
