@@ -1312,7 +1312,7 @@ where
             let shift_type = (instruction >> 22) & 0x3;
             let amount = (instruction >> 10) & 0x3F;
             let width = if is_64 { 64 } else { 32 };
-            if amount >= width || shift_type == 3 { return Err(Arm64Error::UnsupportedInstruction(instruction)); }
+            if amount >= width { return Err(Arm64Error::UnsupportedInstruction(instruction)); }
             let rm = (instruction >> 16) & 0x1F;
             let rn = (instruction >> 5) & 0x1F;
             let rd = instruction & 0x1F;
@@ -1321,6 +1321,13 @@ where
                 0 => source.wrapping_shl(amount),
                 1 => source.wrapping_shr(amount),
                 2 => if is_64 { ((source as i64) >> amount) as u64 } else { ((source as u32 as i32) >> amount) as u32 as u64 },
+                // ROR: rotate right; il2cpp's string hash mixes use it heavily.
+                3 => if amount == 0 {
+                    source
+                } else {
+                    let rotated = (source >> amount) | (source << (width - amount));
+                    if is_64 { rotated } else { rotated & u32::MAX as u64 }
+                },
                 _ => unreachable!(),
             };
             if invert { rhs = !rhs; }

@@ -103,6 +103,15 @@ pub fn execute_neon(instruction: u32, cpu: &mut Arm64Cpu, memory: &mut GuestMemo
     if instruction & 0x9FE0_8400 == 0x0E00_0400 {
         return copy(instruction, cpu);
     }
+    // AdvSIMD widening add/sub (SADDW/UADDW/SSUBW/USUBW and the 2 forms)
+    // and FCVTL/FCVTL2 must be checked before the broader two-reg-misc group
+    // they fall inside (il2cpp's startup uses both).
+    if instruction & 0xBF3F_FC00 == 0x0E60_1000 {
+        return widening_add_sub(instruction, cpu);
+    }
+    if instruction & 0xBF3F_FC00 == 0x0E21_7800 {
+        return fcvtl(instruction, cpu);
+    }
     if instruction & 0x9F3E_0C00 == 0x0E20_0800 {
         return two_reg_misc(instruction, cpu);
     }
@@ -121,7 +130,71 @@ pub fn execute_neon(instruction: u32, cpu: &mut Arm64Cpu, memory: &mut GuestMemo
     if instruction & 0x9F00_0400 == 0x0F00_0000 {
         return by_element(instruction, cpu);
     }
+    // AdvSIMD widening add/sub (SADDW/UADDW/SSUBW/USUBW and the 2 forms):
+    // il2cpp's startup math widens halfword lanes into word accumulators.
+    if instruction & 0xBF3F_FC00 == 0x0E60_1000 {
+        return widening_add_sub(instruction, cpu);
+    }
     Ok(false)
+}
+
+/// SADDW/UADDW/SSUBW/USUBW (plus the Q=1 high-half forms): the destination
+/// lanes are double the source's; Vm's low (Q=0) or high (Q=1) half widens.
+fn widening_add_sub(instruction: u32, cpu: &mut Arm64Cpu) -> R<bool> {
+    let unsigned = bits(instruction, 29, 29) == 1;
+    let high_half = bits(instruction, 30, 30) == 1;
+    let subtract = bits(instruction, 13, 13) == 1;
+    let size = bits(instruction, 23, 22);
+    if size == 3 { return Ok(false); }
+    let narrow = 8u32 << size;
+    let wide = narrow * 2;
+    let lanes = 128 / wide;
+    let rm = bits(instruction, 20, 16) as usize;
+    let rn = bits(instruction, 9, 5) as usize;
+    let rd = bits(instruction, 4, 0) as usize;
+    let source_n = cpu.v[rn];
+    let source_m = cpu.v[rm];
+    let mut result: u128 = 0;
+    for index in 0..lanes {
+        let a = lane(source_n, wide, index);
+        let m_index = index + if high_half { lanes } else { 0 };
+        let raw = lane(source_m, narrow, m_index);
+        let b = if unsigned { raw } else { sx(raw, narrow) as u64 };
+        let value = if subtract { a.wrapping_sub(b) } else { a.wrapping_add(b) };
+        set_lane(&mut result, wide, index, value);
+    }
+    cpu.v[rd] = result;
+    Ok(true)
+}
+
+/// FCVTL/FCVTL2: widen float lanes (half->single at size 0, single->double at
+/// size 1). The Q form takes the high half of the source.
+fn fcvtl(instruction: u32, cpu: &mut Arm64Cpu) -> R<bool> {
+    let high_half = bits(instruction, 30, 30) == 1;
+    let size = bits(instruction, 23, 22);
+    let rn = bits(instruction, 9, 5) as usize;
+    let rd = bits(instruction, 4, 0) as usize;
+    let source = cpu.v[rn];
+    let mut result: u128 = 0;
+    if size == 0 {
+        // 4 halfs -> 4 singles; FCVTL2 takes halfs 4..8.
+        for index in 0..4u32 {
+            let m_index = index + if high_half { 4 } else { 0 };
+            let value = f32::from_bits(lane(source, 16, m_index) as u32) as f64;
+            set_lane(&mut result, 32, index, value.to_bits() as u64);
+        }
+    } else if size == 1 {
+        // 2 singles -> 2 doubles; FCVTL2 takes singles 2..4.
+        for index in 0..2u32 {
+            let m_index = index + if high_half { 2 } else { 0 };
+            let value = f32::from_bits(lane(source, 32, m_index) as u32) as f64;
+            set_lane(&mut result, 64, index, value.to_bits());
+        }
+    } else {
+        return Ok(false);
+    }
+    cpu.v[rd] = result;
+    Ok(true)
 }
 
 fn lane_mask_for(q: bool, value: u128) -> u128 {
