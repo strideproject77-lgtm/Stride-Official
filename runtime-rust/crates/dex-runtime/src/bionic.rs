@@ -19,6 +19,13 @@ use crate::arm64_guest::{
 
 pub type BionicFn = Arc<dyn Fn(&[Value]) -> Result<Value, String> + Send + Sync>;
 
+/// STRIDE_TRACE_NATIVE: unbounded stderr trace of every runtime-dispatched native
+/// (bionic ABI/SVC) call. Read once; an environment lookup per call is too slow.
+fn native_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("STRIDE_TRACE_NATIVE").is_some())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CxaExitCallback {
     function: u64,
@@ -319,6 +326,12 @@ impl BionicEnvironment {
         }
     }
 
+    /// Shared libc state handle: lets the native-process builder publish the
+    /// loaded-module registry that guest `dlopen`/`dlsym` resolve against.
+    pub fn libc_state(&self) -> &Arc<crate::libc_shim::SharedLibcState> {
+        &self.libc
+    }
+
     pub fn abi_call_id(&self, name: &str) -> Option<u16> {
         self.abi_call_names.get(name).copied()
     }
@@ -513,6 +526,13 @@ impl BionicEnvironment {
         // Guest-memory ring: lets any fault report (not just abort()) name the
         // bionic ABI calls that preceded the failing instruction sequence.
         guest_memory.record_native_call(&format!("abi:{name}"));
+        // STRIDE_TRACE_NATIVE: unbounded stderr trace of every runtime-dispatched
+        // native call with caller PC, for triage runs (never enabled in production).
+        if native_trace_enabled() {
+            let args_preview: Vec<String> = cpu.x.iter().take(4)
+                .map(|v| format!("{:#x}", v)).collect();
+            eprintln!("NATIVE abi:{} lr={:#x} args=[{}]", name, cpu.x[30], args_preview.join(","));
+        }
         // Caller attribution for memory-shape calls: the SVC's lr names the
         // guest code that made the call (fault triage).
         if matches!(name.as_str(), "mmap" | "munmap" | "madvise" | "mprotect" | "brk" | "sbrk") {

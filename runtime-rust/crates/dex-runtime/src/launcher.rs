@@ -1208,6 +1208,9 @@ impl AndroidRuntime {
         self.display_metrics.width_pixels = width;
         self.display_metrics.height_pixels = height;
         self.surface.resize(width, height);
+        // The EGL window surface / ANativeWindow layer must follow the display:
+        // Unity's render thread sizes its EGL surface from the host window.
+        crate::present::set_host_window_size(width, height);
         self.sync_display_metrics();
         Ok(())
     }

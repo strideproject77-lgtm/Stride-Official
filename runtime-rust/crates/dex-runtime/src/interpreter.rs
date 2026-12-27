@@ -5653,7 +5653,19 @@ impl<'a> ArtVm<'a> {
 
                     if target_method.is_none() {
                         if let Some(handler) = native_handler {
-                            if trace_calls_enabled() { eprintln!("CALL {}{}{} args={:?}", target_class, target_name, target_proto, args); }
+                            if trace_calls_enabled() {
+                                // Resolve java.lang.String arguments inline: the logcat-style
+                                // calls the triage needs most (Log.e tag/message, dialog text)
+                                // would otherwise be opaque heap ids.
+                                let rendered: Vec<String> = args.iter().map(|value| match value {
+                                    Value::Object(id) => match self.heap.get_string(*id) {
+                                        Ok(text) => format!("String({:?})", text),
+                                        Err(_) => format!("Object({})", id),
+                                    },
+                                    other => format!("{:?}", other),
+                                }).collect();
+                                eprintln!("CALL {}{}{} args=[{}]", target_class, target_name, target_proto, rendered.join(", "));
+                            }
                             let mut env = self.jni.env(self.heap);
                             let bridge_result = handler(&mut env, &args)
                                 .map_err(|e| format!("{}{}{} failed: {}", target_class, target_name, target_proto, e))?;

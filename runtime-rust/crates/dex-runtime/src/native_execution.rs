@@ -5,6 +5,7 @@
 //! full Android ABI/JNI support.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use stride_elf_inspector::{
     inspect_elf, inspect_elf_dynamic, DynamicSymbol, ElfArchitecture, ElfByteOrder,
     ElfProgramInfo,
@@ -262,7 +263,7 @@ pub struct NativeGuestProcess {
     pub memory: GuestMemory,
     pub stack_base: u64,
     pub stack_top: u64,
-    pub module_exports: HashMap<String, HashMap<String, u64>>,
+    pub module_exports: HashMap<String, Arc<HashMap<String, u64>>>,
     executable_ranges: Vec<(u64, u64)>,
     module_initializers: HashMap<String, (Option<u64>, Vec<u64>)>,
     initialized_modules: HashSet<String>,
@@ -543,12 +544,14 @@ impl NativeGuestProcess {
         // calloc-backed: the heap tail stays uncommitted until the guest touches it.
         let mut bytes = vec![0u8; total_len + SHARED_NATIVE_HEAP_SIZE];
 
-        let mut module_exports = HashMap::new();
+        let mut module_exports: HashMap<String, Arc<HashMap<String, u64>>> = HashMap::new();
+        let mut module_bases: HashMap<String, u64> = HashMap::new();
         let mut executable_ranges = Vec::new();
         for module in modules {
             let image_base = module.load_bias.checked_add(module.plan.image_virtual_start)
                 .ok_or(NativeExecutionError::EntryAddressOverflow)?;
-            module_exports.insert(module.name.clone(), module.exported_symbols.clone());
+            module_exports.insert(module.name.clone(), Arc::new(module.exported_symbols.clone()));
+            module_bases.insert(module.name.clone(), image_base);
 
             // mapped_image is a contiguous staging buffer. Its zero-filled gaps
             // are not PT_LOAD mappings and must not overwrite another DSO that
@@ -633,6 +636,21 @@ impl NativeGuestProcess {
                 &memory, image_base, &module.plan, module.load_bias, &module.dynamic_tags,
             )?;
             module_initializers.insert(module.name.clone(), (init_function, init_array));
+        }
+
+        // Publish the loaded-module registry for guest dlopen/dlsym. Unity's
+        // NativeLoader.load dlopens libunity.so/libil2cpp.so from Java after the
+        // runtime already linked them; without this every dlopen returns null and
+        // Unity shows "NativeLoader.load failure".
+        if let Ok(mut libc_state) = bionic.libc_state().lock() {
+            for (name, exports) in &module_exports {
+                if let Some(base) = module_bases.get(name) {
+                    libc_state.sys.dl_modules.insert(
+                        name.clone(),
+                        crate::libc_sys::DlModule { handle: *base, exports: exports.clone() },
+                    );
+                }
+            }
         }
 
         Ok(Self {
@@ -1014,6 +1032,13 @@ impl NativeGuestProcess {
         abi_arguments.push(receiver_or_class);
         abi_arguments.extend_from_slice(arguments);
         let report = self.run_address(target, &abi_arguments, cpu, instruction_budget)?;
+        if std::env::var_os("STRIDE_TRACE_NATIVE").is_some() {
+            eprintln!(
+                "NATIVE bridge:{}{}{} target={:#x} -> x0={:#x} steps={} stop={:?}",
+                class_descriptor, method_name, prototype, target, cpu.x[0],
+                report.instructions_executed, report.stop_reason
+            );
+        }
         Ok((report, cpu.x[0]))
     }
 

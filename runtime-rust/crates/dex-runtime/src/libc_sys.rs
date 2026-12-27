@@ -8,13 +8,17 @@
 //!   `ETIMEDOUT`, because nothing else can signal the condition.
 //! - `sem_wait` on a zero semaphore returns -1/`EINTR` instead of blocking forever.
 //! - `abort`, `exit` and `raise` stop the guest with an error; they never pretend to return.
-//! - `dlopen` fails with a `dlerror` message, `dlsym`/`dladdr` find nothing, and `dl_iterate_phdr`
+//! - `dlopen` resolves any library the runtime already linked (Unity's NativeLoader dlopens
+//!   libunity.so/libil2cpp.so a second time from Java); unknown names fail with `dlerror`.
+//!   `dlsym` resolves against that same module set; `dladdr` finds nothing and `dl_iterate_phdr`
 //!   visits no objects, so unwinders see no frame tables.
 //! - `getenv` reads the process environment kept by `libc_posix` (empty until the guest sets variables).
 
 use crate::arm64_guest::{Arm64AbiType as T, Arm64AbiValue, Arm64Cpu, GuestMemory};
 use crate::libc_extra::{err, read_cstr, write_bytes, Ret};
 use crate::libc_shim::{set_errno_pub, SharedLibcState};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 const EBUSY: u64 = 16;
 const EAGAIN: u64 = 11;
@@ -24,6 +28,15 @@ const ERANGE: u64 = 34;
 const ETIMEDOUT: u64 = 110;
 const NEG1: u64 = u64::MAX;
 
+/// One loaded native library visible to guest `dlopen`/`dlsym`.
+/// The handle is the module's guest image base: stable, unique, never null.
+#[derive(Debug, Clone)]
+pub struct DlModule {
+    pub handle: u64,
+    /// Exported dynamic symbols: name -> guest address (shared with the process exports).
+    pub exports: Arc<HashMap<String, u64>>,
+}
+
 /// Per-process state for these symbols.
 #[derive(Debug, Default)]
 pub struct SysState {
@@ -32,6 +45,8 @@ pub struct SysState {
     /// Guest-heap `dlerror` string and whether an error is pending.
     dl_error: u64,
     dl_error_pending: bool,
+    /// Libraries addressable through guest `dlopen`, keyed by soname ("libunity.so").
+    pub dl_modules: HashMap<String, DlModule>,
 }
 
 const P: T = T::Pointer;
@@ -283,26 +298,72 @@ pub fn call(
 
         // ---- dynamic loading ----
         "dlopen" => {
-            let message = {
-                let requested = if int(0) == 0 { "<main program>".to_owned() }
-                    else { String::from_utf8_lossy(&read_cstr(memory, int(0))?).into_owned() };
-                format!("dlopen failed: library \"{requested}\" is not available in the Stride sandbox\0")
-            };
-            let existing = libc.lock().map_err(|_| "libc lock poisoned")?.sys.dl_error;
-            let address = if existing != 0 { existing } else {
-                memory.heap_allocate(512).map_err(err("dlerror buffer"))?
-            };
-            write_bytes(memory, address, &message.as_bytes()[..message.len().min(511)])?;
+            let requested = if int(0) == 0 { "<main program>".to_owned() }
+                else { String::from_utf8_lossy(&read_cstr(memory, int(0))?).into_owned() };
+            // Android resolves dlopen by the final path component first; loaders
+            // built for it (Unity's NativeLoader) pass both full data paths and
+            // bare sonames for the same already-linked library.
+            let basename = requested.rsplit('/').next().unwrap_or(&requested).to_owned();
             let mut state = libc.lock().map_err(|_| "libc lock poisoned")?;
-            state.sys.dl_error = address;
-            state.sys.dl_error_pending = true;
-            ok(0)
+            let resolved = state.sys.dl_modules.get(&basename).cloned()
+                .or_else(|| {
+                    let alt = format!("lib{basename}.so");
+                    state.sys.dl_modules.get(&alt).cloned()
+                });
+            match resolved {
+                Some(module) => {
+                    // Android keeps one link-map per library; a second dlopen of an
+                    // already-loaded soname returns the same handle without re-running
+                    // initializers.
+                    state.sys.dl_error_pending = false;
+                    drop(state);
+                    ok(module.handle)
+                }
+                None => {
+                    let message = format!(
+                        "dlopen failed: library \"{requested}\" is not available in the Stride sandbox\0"
+                    );
+                    let existing = state.sys.dl_error;
+                    drop(state);
+                    let address = if existing != 0 { existing } else {
+                        memory.heap_allocate(512).map_err(err("dlerror buffer"))?
+                    };
+                    write_bytes(memory, address, &message.as_bytes()[..message.len().min(511)])?;
+                    let mut state = libc.lock().map_err(|_| "libc lock poisoned")?;
+                    state.sys.dl_error = address;
+                    state.sys.dl_error_pending = true;
+                    ok(0)
+                }
+            }
         }
         "dlerror" => {
             let mut state = libc.lock().map_err(|_| "libc lock poisoned")?;
             if state.sys.dl_error_pending { state.sys.dl_error_pending = false; ok(state.sys.dl_error) } else { ok(0) }
         }
-        "dlsym" | "dladdr" => ok(0),
+        "dlsym" => {
+            let handle = int(0);
+            if int(1) == 0 { return ok(0); }
+            let symbol = String::from_utf8_lossy(&read_cstr(memory, int(1))?).into_owned();
+            let state = libc.lock().map_err(|_| "libc lock poisoned")?;
+            // RTLD_DEFAULT (null handle) searches every loaded module, first match wins.
+            let found = if handle == 0 {
+                state.sys.dl_modules.values()
+                    .find_map(|module| module.exports.get(&symbol).copied())
+            } else {
+                state.sys.dl_modules.values()
+                    .find(|module| module.handle == handle)
+                    .and_then(|module| module.exports.get(&symbol).copied())
+            };
+            if let Some(address) = found {
+                if std::env::var_os("STRIDE_TRACE_NATIVE").is_some() {
+                    eprintln!("NATIVE dlsym({symbol}) -> {address:#x}");
+                }
+                ok(address)
+            } else {
+                ok(0)
+            }
+        }
+        "dladdr" => ok(0),
         "dlclose" => ok(0),
         "dl_iterate_phdr" => ok(0),
         "__register_atfork" => ok(0),

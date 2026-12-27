@@ -22,6 +22,13 @@
 use crate::arm64_guest::{Arm64Cpu, GuestMemory};
 use std::collections::HashMap;
 
+/// STRIDE_TRACE_NATIVE: shared with bionic.rs — one env var gates the whole
+/// native-side trace (bionic ABI calls + JNI boundary calls).
+fn jni_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("STRIDE_TRACE_NATIVE").is_some())
+}
+
 /// SVC dispatch IDs reserved for the JNI guest boundary. The Bionic
 /// environment allocates its ABI call IDs from a counter that starts at 1 and
 /// stays far below this range for every shipped package; `is_jni_svc` is the
@@ -352,6 +359,11 @@ impl JniGuestState {
             svc_name(svc)
         };
         memory.record_native_call(&entry);
+        if jni_trace_enabled() {
+            let args_preview: Vec<String> = cpu.x.iter().take(4)
+                .map(|v| format!("{:#x}", v)).collect();
+            eprintln!("NATIVE jni:{} lr={:#x} args=[{}]", svc_name(svc), cpu.x[30], args_preview.join(","));
+        }
         match svc {
             JNI_SVC_ZERO => {
                 // Generic benign completion: void completes with x0 zeroed.
