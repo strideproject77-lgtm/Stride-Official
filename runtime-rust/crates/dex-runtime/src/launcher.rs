@@ -175,7 +175,13 @@ impl<'a> crate::interpreter::GuestNativeBridge for DexNativeBridge<'a> {
                 let fault = self.process.memory.peek_fault()
                     .map(|detail| format!(" | guest fault: {}", detail))
                     .unwrap_or_default();
-                format!("native execution failed: {error:?}{}", fault)
+                let mut classes: std::collections::HashSet<&String> = std::collections::HashSet::new();
+                let mut methods = 0usize;
+                for (class, _, _) in self.process.jni_state.registered_natives.keys() {
+                    classes.insert(class);
+                    methods += 1;
+                }
+                format!("native execution failed: {error:?}{} | registered_natives: {} methods over {} classes", fault, methods, classes.len())
             })?;
         let returns = prototype.rsplit(')').next().unwrap_or("V");
         let value = match returns {

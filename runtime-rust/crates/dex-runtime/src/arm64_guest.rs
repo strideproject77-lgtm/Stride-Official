@@ -915,7 +915,11 @@ fn watch_pc_setting() -> u64 {
 /// simulation of its two-level table walk so the fault report names every
 /// entry it consulted.
 fn watch_dump(memory: &mut GuestMemory, cpu: &Arm64Cpu, pc: u64, fire: u32) {
-    memory.record_native_call(&format!(
+    eprintln!("[watch] {}", format!(
+        "watch#{fire}:pc={pc:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x9={:#x} x30={:#x}",
+        cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[8], cpu.x[9], cpu.x[30]
+    ));
+        memory.record_native_call(&format!(
         "watch#{fire}:pc={pc:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x9={:#x} x30={:#x}",
         cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[8], cpu.x[9], cpu.x[30]
     ));
@@ -929,7 +933,8 @@ fn watch_dump(memory: &mut GuestMemory, cpu: &Arm64Cpu, pc: u64, fire: u32) {
             Err(_) => code_dump.push_str(&format!(" {at:#x}:????????")),
         }
     }
-    memory.record_native_call(&format!("watch:code{code_dump}"));
+    eprintln!("[watch] {}", format!("watch:code{code_dump}"));
+        memory.record_native_call(&format!("watch:code{code_dump}"));
     let (root, query) = (cpu.x[0], cpu.x[1]);
     if root == 0 || query == 0 { return; }
     // libunity VMem zone resolver layout: L0 table at root+0x40 (idx = bits
@@ -940,11 +945,16 @@ fn watch_dump(memory: &mut GuestMemory, cpu: &Arm64Cpu, pc: u64, fire: u32) {
     let Ok(l1) = memory.read_u64(root + 0x40 + idx0 * 8) else { return };
     let idx1 = (query >> 28) & 0xFFF;
     if l1 == 0 {
+        eprintln!("[watch] {}", format!("watch:zone L0[{idx0:#x}]=null (zone={zone:#x})"));
         memory.record_native_call(&format!("watch:zone L0[{idx0:#x}]=null (zone={zone:#x})"));
         return;
     }
     let entry = memory.read_u32(l1 + idx1 * 4).unwrap_or(0);
-    memory.record_native_call(&format!(
+    eprintln!("[watch] {}", format!(
+        "watch:zone={zone:#x} L0[{idx0:#x}]={l1:#x} L1[{idx1:#x}]={entry:#010x} tag={:#x}",
+        entry >> 24
+    ));
+        memory.record_native_call(&format!(
         "watch:zone={zone:#x} L0[{idx0:#x}]={l1:#x} L1[{idx1:#x}]={entry:#010x} tag={:#x}",
         entry >> 24
     ));
@@ -959,6 +969,10 @@ fn watch_dump(memory: &mut GuestMemory, cpu: &Arm64Cpu, pc: u64, fire: u32) {
         let sub = w12 & 0xFFF;
         let l1p = memory.read_u64(root + 0x40 + idx * 8).unwrap_or(0);
         let walked = if l1p == 0 { 0 } else { memory.read_u32(l1p + sub * 4).unwrap_or(0) };
+        eprintln!("[watch] {}", format!(
+            "watch:walk L0[{idx:#x}]={l1p:#x} L1[{sub:#x}]={walked:#010x} tag={:#x} zone→{zone_acc:#x}",
+            walked >> 24
+        ));
         memory.record_native_call(&format!(
             "watch:walk L0[{idx:#x}]={l1p:#x} L1[{sub:#x}]={walked:#010x} tag={:#x} zone→{zone_acc:#x}",
             walked >> 24
@@ -1023,10 +1037,21 @@ fn report_fault(error: &Arm64Error, cpu: &Arm64Cpu, memory: &GuestMemory, trace:
         history.push_str(&format!("{:#x}:{:08x} ", pc, word));
     }
     let recent = memory.recent_native_calls().join(",");
+    // Frame-pointer walk (AAPCS64 x29 chains) for a compact native stack trace.
+    let mut frames = String::new();
+    let mut frame_pointer = cpu.x[29];
+    for _ in 0..16 {
+        if frame_pointer == 0 || frame_pointer & 7 != 0 { break; }
+        let (Ok(next), Ok(return_address)) = (memory.read_u64(frame_pointer), memory.read_u64(frame_pointer + 8)) else { break };
+        if frames.len() > 0 { frames.push(' '); }
+        frames.push_str(&format!("{:#x}", return_address));
+        if next <= frame_pointer { break; }
+        frame_pointer = next;
+    }
     memory.record_fault(format!(
-        "{:?} [{}] last_insn_pc={:#x} insn={:#010x} region=[{}] next_pc={:#x} next_region=[{}] | {} | x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x29={:#x} lr={:#x} lr_region=[{}] sp={:#x} | recent_native_calls=[{}] | last{}: {}",
+        "{:?} [{}] last_insn_pc={:#x} insn={:#010x} region=[{}] next_pc={:#x} next_region=[{}] | {} | x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x29={:#x} lr={:#x} lr_region=[{}] sp={:#x} | recent_native_calls=[{}] | frames=[{}] | last{}: {}",
         error, error.label(), last_pc, last_word, region_of(last_pc), cpu.pc, region_of(cpu.pc), detail,
-        cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[8], cpu.x[29], cpu.x[30], region_of(cpu.x[30]), cpu.sp, recent, shown, history.trim_end()
+        cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[8], cpu.x[29], cpu.x[30], region_of(cpu.x[30]), cpu.sp, recent, frames, shown, history.trim_end()
     ));
 }
 

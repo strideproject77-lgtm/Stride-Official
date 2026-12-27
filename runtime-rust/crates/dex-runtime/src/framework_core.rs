@@ -44,6 +44,8 @@ pub(crate) fn framework_static(class: &str, field: &str) -> Option<Value> {
 
 pub(crate) fn framework_superclass(class: &str) -> Option<&'static str> {
     Some(match class {
+        "Landroid/app/AlertDialog;" => "Landroid/app/Dialog;",
+        "Landroid/app/Dialog;" => "Ljava/lang/Object;",
         "Ljava/lang/Exception;" | "Ljava/lang/Error;" => "Ljava/lang/Throwable;",
         "Ljava/lang/RuntimeException;" | "Ljava/io/IOException;" | "Ljava/lang/InterruptedException;"
         | "Ljava/lang/ReflectiveOperationException;" | "Ljava/util/concurrent/TimeoutException;"
@@ -189,6 +191,139 @@ fn convert(value: Value, from: &str, to: &str) -> Value {
 fn receiver(args: &[Value], what: &str) -> Result<u32, String> {
     args.first().and_then(Value::as_object).filter(|id| *id != 0)
         .ok_or_else(|| format!("{what} receiver is null"))
+}
+
+/// AlertDialog/Builder: Unity's startup paths (Google Play services checks,
+/// terms dialogs) construct these before the first frame. The builder keeps
+/// managed state; the dialog itself never presents UI in the runtime, so
+/// show/dismiss are no-ops and isShowing stays false.
+/// android.os.Looper: Unity's startup Runnables prepare loopers on worker
+/// threads. One cooperative guest thread exists, so a single static looper
+/// slot is accurate for the managed side; loop() returns immediately (the
+/// cooperative scheduler drives everything from the pump instead).
+/// Managed-object ids of the two runtime Looper slots (0 = unset). Ids are
+/// validated against the heap on every read, so a runtime reset heals them.
+static LOOPER_SLOTS: std::sync::Mutex<[u32; 2]> = std::sync::Mutex::new([0, 0]);
+
+fn looper_slot(env: &mut crate::jni::JniEnv<'_>, slot: usize) -> Result<Value, String> {
+    let mut slots = LOOPER_SLOTS.lock().map_err(|_| "Looper slot lock poisoned".to_owned())?;
+    if slots[slot] != 0 && env.heap.get(slots[slot]).is_ok() {
+        return Ok(Value::Object(slots[slot]));
+    }
+    let instance = env.heap.allocate_instance("Landroid/os/Looper;")
+        .map_err(|error| format!("Looper allocation failed: {error:?}"))?;
+    slots[slot] = instance;
+    Ok(Value::Object(instance))
+}
+
+fn register_looper(jni: &mut JniNativeRegistry) {
+    let looper = "Landroid/os/Looper;";
+    jni.register(looper, "prepare", "()V", |env, _args| {
+        looper_slot(env, 1)?;
+        Ok(None)
+    });
+    jni.register(looper, "prepareMainLooper", "()V", |env, _args| {
+        looper_slot(env, 0)?;
+        looper_slot(env, 1)?;
+        Ok(None)
+    });
+    jni.register(looper, "myLooper", "()Landroid/os/Looper;", |env, _args| {
+        Ok(Some(looper_slot(env, 1)?))
+    });
+    jni.register(looper, "getMainLooper", "()Landroid/os/Looper;", |env, _args| {
+        Ok(Some(looper_slot(env, 0)?))
+    });
+    jni.register(looper, "loop", "()V", |_env, _args| Ok(None));
+    jni.register(looper, "quit", "()V", |_env, _args| Ok(None));
+    jni.register(looper, "quitSafely", "()V", |_env, _args| Ok(None));
+    jni.register(looper, "isCurrentThread", "()Z", |_env, _args| Ok(Some(Value::Int(1))));
+    let handler = "Landroid/os/Handler;";
+    jni.register(handler, "<init>", "()V", |_env, _args| Ok(None));
+    jni.register(handler, "<init>", "(Landroid/os/Looper;)V", |_env, _args| Ok(None));
+    jni.register(handler, "<init>", "(Landroid/os/Looper;Landroid/os/Handler$Callback;)V", |_env, _args| Ok(None));
+    jni.register(handler, "<init>", "(Landroid/os/Handler$Callback;)V", |_env, _args| Ok(None));
+    jni.register(handler, "getLooper", "()Landroid/os/Looper;", |env, _args| {
+        Ok(Some(looper_slot(env, 1)?))
+    });
+    jni.register(handler, "obtainMessage", "()Landroid/os/Message;", |env, _args| {
+        let message = env.heap.allocate_instance("Landroid/os/Message;")
+            .map_err(|error| format!("Message allocation failed: {error:?}"))?;
+        Ok(Some(Value::Object(message)))
+    });
+    jni.register(handler, "sendMessage", "(Landroid/os/Message;)Z", |_env, _args| Ok(Some(Value::Int(1))));
+    jni.register(handler, "dispatchMessage", "(Landroid/os/Message;)V", |_env, _args| Ok(None));
+}
+
+fn register_alert_dialog(jni: &mut JniNativeRegistry) {
+    let builder = "Landroid/app/AlertDialog$Builder;";
+    let dialog = "Landroid/app/AlertDialog;";
+    jni.register(builder, "<init>", "(Landroid/content/Context;)V", |_env, _args| Ok(None));
+    jni.register(builder, "<init>", "(Landroid/content/Context;I)V", |_env, _args| Ok(None));
+    let store_and_return_receiver = [
+        ("setTitle", "(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;", "title"),
+        ("setTitle", "(I)Landroid/app/AlertDialog$Builder;", "title"),
+        ("setMessage", "(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;", "message"),
+        ("setCancelable", "(Z)Landroid/app/AlertDialog$Builder;", "cancelable"),
+        ("setView", "(Landroid/view/View;)Landroid/app/AlertDialog$Builder;", "view"),
+        ("setItems", "([Ljava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)Landroid/app/AlertDialog$Builder;", "items"),
+        ("setOnCancelListener", "(Landroid/content/DialogInterface$OnCancelListener;)Landroid/app/AlertDialog$Builder;", "onCancel"),
+    ];
+    for (name, prototype, field) in store_and_return_receiver {
+        jni.register(builder, name, prototype, move |env, args| {
+            let instance = receiver(args, "AlertDialog.Builder setter")?;
+            env.set_object_field(instance, field, args.get(1).copied().unwrap_or(Value::Null))?;
+            Ok(Some(Value::Object(instance)))
+        });
+    }
+    // Button setters keep the caption; click listeners never fire (no UI).
+    for name in ["setPositiveButton", "setNegativeButton", "setNeutralButton"] {
+        for prototype in [
+            "(Ljava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)Landroid/app/AlertDialog$Builder;",
+            "(ILandroid/content/DialogInterface$OnClickListener;)Landroid/app/AlertDialog$Builder;",
+        ] {
+            jni.register(builder, name, prototype, |env, args| {
+                let instance = receiver(args, "AlertDialog.Builder button setter")?;
+                env.set_object_field(instance, "button", args.get(1).copied().unwrap_or(Value::Null))?;
+                Ok(Some(Value::Object(instance)))
+            });
+        }
+    }
+    jni.register(builder, "create", "()Landroid/app/AlertDialog;", |env, _args| {
+        let instance = env.heap.allocate_instance("Landroid/app/AlertDialog;").map_err(|error| format!("AlertDialog allocation failed: {error:?}"))?;
+        Ok(Some(Value::Object(instance)))
+    });
+    jni.register(builder, "show", "()Landroid/app/AlertDialog;", |env, _args| {
+        let instance = env.heap.allocate_instance("Landroid/app/AlertDialog;").map_err(|error| format!("AlertDialog allocation failed: {error:?}"))?;
+        Ok(Some(Value::Object(instance)))
+    });
+    jni.register(dialog, "show", "()V", |_env, _args| Ok(None));
+    jni.register(dialog, "dismiss", "()V", |_env, _args| Ok(None));
+    jni.register(dialog, "cancel", "()V", |_env, _args| Ok(None));
+    jni.register(dialog, "isShowing", "()Z", |_env, _args| Ok(Some(Value::Int(0))));
+    jni.register(dialog, "setCanceledOnTouchOutside", "(Z)V", |_env, _args| Ok(None));
+    // The Dialog base class carries the same lifecycle surface; Unity calls
+    // these on AlertDialog receivers through the superclass chain.
+    let base = "Landroid/app/Dialog;";
+    jni.register(base, "<init>", "(Landroid/content/Context;)V", |_env, _args| Ok(None));
+    jni.register(base, "<init>", "(Landroid/content/Context;I)V", |_env, _args| Ok(None));
+    jni.register(base, "setCancelable", "(Z)V", |env, args| {
+        let instance = receiver(args, "Dialog.setCancelable")?;
+        env.set_object_field(instance, "cancelable", args.get(1).copied().unwrap_or(Value::Int(0)))?;
+        Ok(None)
+    });
+    jni.register(base, "setCanceledOnTouchOutside", "(Z)V", |_env, _args| Ok(None));
+    jni.register(base, "setOnCancelListener", "(Landroid/content/DialogInterface$OnCancelListener;)V", |_env, _args| Ok(None));
+    jni.register(base, "setOnShowListener", "(Landroid/content/DialogInterface$OnShowListener;)V", |_env, _args| Ok(None));
+    jni.register(base, "setOnDismissListener", "(Landroid/content/DialogInterface$OnDismissListener;)V", |_env, _args| Ok(None));
+    jni.register(base, "setOnKeyListener", "(Landroid/content/DialogInterface$OnKeyListener;)V", |_env, _args| Ok(None));
+    jni.register(base, "show", "()V", |_env, _args| Ok(None));
+    jni.register(base, "dismiss", "()V", |_env, _args| Ok(None));
+    jni.register(base, "cancel", "()V", |_env, _args| Ok(None));
+    jni.register(base, "isShowing", "()Z", |_env, _args| Ok(Some(Value::Int(0))));
+    // Dialog.getWindow is intentionally NOT registered: Activity.getWindow
+    // owns the unique-signature fallback slot for "()Landroid/view/Window;",
+    // and the dialog never presents UI (callers guard on null).
+    jni.register(base, "setContentView", "(Landroid/view/View;)V", |_env, _args| Ok(None));
 }
 
 fn register_boxes(jni: &mut JniNativeRegistry) {
@@ -473,6 +608,8 @@ pub(crate) fn register_framework_core(jni: &mut JniNativeRegistry) {
     register_throwable(jni);
     crate::java_lang::register_java_lang(jni);
     register_context_services(jni);
+    register_alert_dialog(jni);
+    register_looper(jni);
     let string = "Ljava/lang/String;";
     jni.register(string, "format", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;", |env, args| {
         format_string(env, args.first().copied().unwrap_or(Value::Null),

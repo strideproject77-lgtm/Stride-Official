@@ -344,7 +344,14 @@ impl JniGuestState {
     /// Every dispatch is recorded into the guest memory's native-call ring so
     /// fault reports name the JNI calls that led into a failing sequence.
     pub fn dispatch(&mut self, svc: u16, cpu: &mut Arm64Cpu, memory: &mut GuestMemory) -> Result<(), String> {
-        memory.record_native_call(&svc_name(svc));
+        // Fault attribution: the registration trio names its guest caller (lr)
+        // so non-terminating registration loops are locatable in fault reports.
+        let entry = if matches!(svc, JNI_SVC_FIND_CLASS | JNI_SVC_REGISTER_NATIVES | JNI_SVC_GET_ENV) {
+            format!("{}@lr={:#x}", svc_name(svc), cpu.x[30])
+        } else {
+            svc_name(svc)
+        };
+        memory.record_native_call(&entry);
         match svc {
             JNI_SVC_ZERO => {
                 // Generic benign completion: void completes with x0 zeroed.
@@ -359,11 +366,13 @@ impl JniGuestState {
                 let name = read_c_string(memory, cpu.x[1])?;
                 if name.is_empty() {
                     cpu.x[0] = 0;
+                    memory.record_native_call("jni:FindClass→0(empty name)");
                     return Ok(());
                 }
                 let descriptor = Self::find_class_descriptor(&name);
                 let handle = self.allocate_class_handle(descriptor);
                 cpu.x[0] = handle;
+                memory.record_native_call(&format!("jni:FindClass({name})→{handle:#x}"));
                 Ok(())
             }
             JNI_SVC_GET_ENV => {
@@ -402,10 +411,12 @@ impl JniGuestState {
                 let Some(descriptor) = self.class_handles.get(&class_handle).cloned() else {
                     // Unknown class handle: report failure without crashing the guest.
                     cpu.x[0] = u64::from(!0u32);
+                    memory.record_native_call(&format!("jni:RegisterNatives(class={class_handle:#x}, n={count})→-1 unknown class"));
                     return Ok(());
                 };
                 if count > 4096 || (count > 0 && methods == 0) {
                     cpu.x[0] = u64::from(!0u32);
+                    memory.record_native_call(&format!("jni:RegisterNatives({descriptor}, n={count})→-1 bad table"));
                     return Ok(());
                 }
                 for index in 0..count {
@@ -428,6 +439,7 @@ impl JniGuestState {
                 }
                 self.registered_native_count = self.registered_natives.len();
                 cpu.x[0] = 0; // success
+                memory.record_native_call(&format!("jni:RegisterNatives({descriptor}, n={count})→0"));
                 Ok(())
             }
             JNI_SVC_NEW_STRING_UTF => {

@@ -286,6 +286,68 @@ pub struct NativeGuestProcess {
 }
 
 
+/// Run every runnable guest thread for one bounded cooperative slice. Called
+/// when the main guest blocks on a still-runnable thread (pthread_join), so
+/// spawn+join loaders (Unity's NativeLoader) complete instead of spinning on
+/// EBUSY forever. Worker threads share the process memory and the Bionic ABI;
+/// they have no JNIEnv, so JNI thunks from a thread fail closed.
+#[allow(clippy::too_many_arguments)]
+fn schedule_runnable_threads(
+    memory: &mut GuestMemory,
+    bionic: &BionicEnvironment,
+    threads: &mut HashMap<u64, NativeGuestThread>,
+    next_thread_id: &mut u64,
+    executable_ranges: &[(u64, u64)],
+    tls_total_size: u64,
+    tls_template_image: &[u8],
+) {
+    const SLICE_BUDGET: u64 = 500_000;
+    let ids: Vec<u64> = threads.iter()
+        .filter(|(_, thread)| matches!(thread.state, NativeGuestThreadState::Runnable | NativeGuestThreadState::Detached))
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        let Some(mut thread) = threads.remove(&id) else { continue };
+        let start_pc = thread.cpu.pc;
+        let result = run_aarch64_with_trap_handler(
+            &mut thread.cpu, memory, start_pc, SLICE_BUDGET,
+            |nested_id, nested_cpu, nested_memory| {
+                if crate::jni_guest::is_jni_svc(nested_id) {
+                    nested_memory.record_fault(format!(
+                        "guest thread {id} called a JNI thunk; worker threads have no JNIEnv"));
+                    return Err(Arm64Error::ProcessAbiCallFailed { call_id: nested_id });
+                }
+                if dispatch_process_pthread(
+                    nested_id, bionic, nested_cpu, nested_memory,
+                    threads, next_thread_id, executable_ranges,
+                    tls_total_size, tls_template_image,
+                ).map_err(|error| {
+                    nested_memory.record_fault(format!("process ABI call {} failed: {:?}", nested_id, error));
+                    Arm64Error::ProcessAbiCallFailed { call_id: nested_id }
+                })? {
+                    return Ok(());
+                }
+                bionic.invoke_abi(nested_id, nested_cpu, nested_memory).map_err(|reason| {
+                    nested_memory.record_fault(format!("Bionic ABI call {} failed: {}", nested_id, reason));
+                    Arm64Error::ProcessAbiCallFailed { call_id: nested_id }
+                })
+            },
+        );
+        match result {
+            Ok(report) if report.stop_reason == crate::arm64_guest::Arm64StopReason::Halted => {
+                if thread.state == NativeGuestThreadState::Detached {
+                    let _ = memory.heap_free(thread.tls_base);
+                    let _ = memory.heap_free(thread.stack_base);
+                } else {
+                    thread.state = NativeGuestThreadState::Exited(thread.cpu.x[0]);
+                    threads.insert(id, thread);
+                }
+            }
+            _ => { threads.insert(id, thread); }
+        }
+    }
+}
+
 /// Dispatch the pthread subset implemented by the cooperative process scheduler.
 /// pthread_create uses default attributes only; join is non-blocking and reports
 /// EBUSY while the target still needs a scheduler slice.
@@ -370,9 +432,21 @@ fn dispatch_process_pthread(
         let id = cpu.x[0];
         let result_out = cpu.x[1];
         let Some(thread) = threads.get(&id) else { cpu.x[0] = 3; return Ok(true); }; // ESRCH
-        match &thread.state {
+        let mut state = thread.state.clone();
+        drop(thread);
+        // Cooperative scheduling: joining a still-runnable thread first runs
+        // pending guest threads (bounded slices) so the join can complete —
+        // spawn+join loaders otherwise spin on EBUSY forever.
+        if matches!(state, NativeGuestThreadState::Runnable | NativeGuestThreadState::Detached) {
+            schedule_runnable_threads(
+                memory, bionic, threads, next_thread_id,
+                executable_ranges, tls_total_size, tls_template_image,
+            );
+            if let Some(thread) = threads.get(&id) { state = thread.state.clone(); }
+        }
+        match state {
             NativeGuestThreadState::Exited(result) => {
-                if result_out != 0 && memory.write_u64(result_out, *result).is_err() {
+                if result_out != 0 && memory.write_u64(result_out, result).is_err() {
                     cpu.x[0] = 14; // EFAULT
                     return Ok(true);
                 }
@@ -385,7 +459,7 @@ fn dispatch_process_pthread(
                 }
                 cpu.x[0] = 0;
             }
-            NativeGuestThreadState::Runnable => cpu.x[0] = 16, // EBUSY; caller must yield and retry
+            NativeGuestThreadState::Runnable => cpu.x[0] = 16, // EBUSY; slices exhausted
             NativeGuestThreadState::Failed(_) => cpu.x[0] = 3,
             NativeGuestThreadState::Joined | NativeGuestThreadState::Detached => cpu.x[0] = 22,
         }
@@ -976,39 +1050,77 @@ impl NativeGuestProcess {
             .ok_or(NativeExecutionError::EntryAddressOverflow)?;
         cpu.x[30] = return_address;
         NativeGuestImage::prepare_aapcs64_arguments(cpu, arguments)?;
-        let bionic = self.bionic.clone();
-        let executable_ranges = self.executable_ranges.clone();
-        let tls_total_size = self.tls_total_size;
-        let tls_template_image = self.tls_template_image.clone();
-        let threads = &mut self.guest_threads;
-        let next_thread_id = &mut self.next_guest_thread_id;
-        let jni_state = &mut self.jni_state;
-        run_aarch64_with_return_trap(
-            cpu, &mut self.memory, target, return_address, instruction_budget,
-            |call_id, guest_cpu, guest_memory| {
-                if crate::jni_guest::is_jni_svc(call_id) {
-                    jni_state.dispatch(call_id, guest_cpu, guest_memory).map_err(|reason| {
-                        guest_memory.record_fault(format!("guest JNI call {:#06x} failed: {}", call_id, reason));
+        // Chunked execution with cooperative scheduling between chunks: a main
+        // thread that spins on a memory flag without any libc call still lets
+        // pthread-created worker threads run every chunk, so spawn+flag-wait
+        // loaders (Unity's NativeLoader) complete instead of dead-locking.
+        const CHUNK: u64 = 1_000_000;
+        let mut remaining = instruction_budget;
+        let mut total_executed: u64 = 0;
+        let mut completed: Option<Arm64RunReport> = None;
+        while remaining > 0 {
+            let slice = remaining.min(CHUNK);
+            remaining -= slice;
+            let bionic = self.bionic.clone();
+            let executable_ranges = self.executable_ranges.clone();
+            let tls_total_size = self.tls_total_size;
+            let tls_template_image = self.tls_template_image.clone();
+            let threads = &mut self.guest_threads;
+            let next_thread_id = &mut self.next_guest_thread_id;
+            let jni_state = &mut self.jni_state;
+            let resume_pc = cpu.pc;
+            let result = run_aarch64_with_return_trap(
+                cpu, &mut self.memory, resume_pc, return_address, slice,
+                |call_id, guest_cpu, guest_memory| {
+                    if crate::jni_guest::is_jni_svc(call_id) {
+                        jni_state.dispatch(call_id, guest_cpu, guest_memory).map_err(|reason| {
+                            guest_memory.record_fault(format!("guest JNI call {:#06x} failed: {}", call_id, reason));
+                            Arm64Error::ProcessAbiCallFailed { call_id }
+                        })?;
+                        return Ok(());
+                    }
+                    if dispatch_process_pthread(
+                        call_id, &bionic, guest_cpu, guest_memory,
+                        threads, next_thread_id, &executable_ranges,
+                        tls_total_size, &tls_template_image,
+                    ).map_err(|error| {
+                        guest_memory.record_fault(format!("process ABI call {} failed: {:?}", call_id, error));
                         Arm64Error::ProcessAbiCallFailed { call_id }
-                    })?;
-                    return Ok(());
+                    })? {
+                        return Ok(());
+                    }
+                    bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|reason| {
+                        guest_memory.record_fault(format!("Bionic ABI call {} failed: {}", call_id, reason));
+                        Arm64Error::ProcessAbiCallFailed { call_id }
+                    })
+                },
+            );
+            match result {
+                Ok(report) => {
+                    total_executed = total_executed.saturating_add(report.instructions_executed);
+                    completed = Some(report);
+                    break;
                 }
-                if dispatch_process_pthread(
-                    call_id, &bionic, guest_cpu, guest_memory,
-                    threads, next_thread_id, &executable_ranges,
-                    tls_total_size, &tls_template_image,
-                ).map_err(|error| {
-                    guest_memory.record_fault(format!("process ABI call {} failed: {:?}", call_id, error));
-                    Arm64Error::ProcessAbiCallFailed { call_id }
-                })? {
-                    return Ok(());
+                Err(Arm64Error::InstructionLimit) => {
+                    total_executed = total_executed.saturating_add(slice);
+                    // The main thread's slice is exhausted: run pending guest
+                    // threads before resuming it (cooperative scheduling).
+                    schedule_runnable_threads(
+                        &mut self.memory, &self.bionic, &mut self.guest_threads,
+                        &mut self.next_guest_thread_id, &self.executable_ranges,
+                        self.tls_total_size, &self.tls_template_image,
+                    );
                 }
-                bionic.invoke_abi(call_id, guest_cpu, guest_memory).map_err(|reason| {
-                    guest_memory.record_fault(format!("Bionic ABI call {} failed: {}", call_id, reason));
-                    Arm64Error::ProcessAbiCallFailed { call_id }
-                })
-            },
-        ).map_err(NativeExecutionError::GuestMemory)
+                Err(other) => return Err(NativeExecutionError::GuestMemory(other)),
+            }
+        }
+        match completed {
+            Some(mut report) => {
+                report.instructions_executed = total_executed;
+                Ok(report)
+            }
+            None => Err(NativeExecutionError::GuestMemory(Arm64Error::InstructionLimit)),
+        }
     }
 
     pub fn run_export(

@@ -61,6 +61,21 @@ fn register_view_constructor(
 }
 
 fn register_view_framework(jni: &mut JniNativeRegistry) {
+    // Focus plumbing: Unity dialogs and the player view request focus during
+    // startup. Grant it optimistically (no real focus stack exists yet).
+    jni.register("Landroid/view/View;", "requestFocus", "()Z", |env, args| {
+        if let Some(id) = args.first().and_then(Value::as_object).filter(|id| *id != 0) {
+            let _ = env.set_object_field(id, "__stride_focused", Value::Int(1));
+        }
+        Ok(Some(Value::Int(1)))
+    });
+    jni.register("Landroid/view/View;", "requestFocus", "()V", |env, args| {
+        if let Some(id) = args.first().and_then(Value::as_object).filter(|id| *id != 0) {
+            let _ = env.set_object_field(id, "__stride_focused", Value::Int(1));
+        }
+        Ok(None)
+    });
+
     // Android framework constructors are invoked on the concrete DEX owner.
     // Register TextView explicitly as well as View so ordinary
     // new TextView(context) applications do not fail before setContentView.
