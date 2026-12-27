@@ -37,6 +37,12 @@ struct StrideApp: App {
                     // from the bottom is delivered to Stride and makes iOS reveal its real indicator; only a
                     // second swipe performs the system Home gesture (same behaviour as full-screen games).
                     ContentView()
+                        .fullScreenCover(isPresented: Binding(
+                            get: { StrideDiagnostics.shared.recoveryAvailable },
+                            set: { if !$0 { StrideDiagnostics.shared.dismissRecovery() } }
+                        )) {
+                            CrashRecoveryCenter()
+                        }
                         .persistentSystemOverlays(.hidden)
                         .defersSystemGestures(on: .bottom)
                 } else {

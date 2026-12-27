@@ -528,6 +528,8 @@ struct ContentView: View {
                         }.pickerStyle(.menu).tint(muted)
                     }.padding(.horizontal, 14).padding(.vertical, 8)
                     settingsDivider
+                    JitStatusSettingsRow()
+                    settingsDivider
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 14) {
                             settingsIcon("rectangle.on.rectangle", tint: .orange)
@@ -1947,6 +1949,7 @@ private struct APKDetailSheet: View {
     }
 
     private func closeExecutionSession() {
+        if activeExecutionMode != .jitless { appendSessionLog(JitAvailabilityProbe.engineStatsLine()) }
         launchTask?.cancel()
         launchTask = nil
         frameScheduler?.stop()
@@ -2045,7 +2048,7 @@ private struct APKDetailSheet: View {
                         let allowFallback = jitlessFallbackOnce
                         jitlessFallbackOnce = false
                         var jitProbe: JitAvailabilityProbe.Result?
-                        if mode == .jit || mode == .auto {
+                        if mode != .jitless {
                             jitProbe = await Task.detached(priority: .userInitiated) { JitAvailabilityProbe.run() }.value
                         }
                         if mode == .jit, jitProbe?.available != true, !allowFallback {
@@ -2055,7 +2058,7 @@ private struct APKDetailSheet: View {
                             showingJitUnavailableAlert = true
                             return
                         }
-                        activeExecutionMode = (mode == .jit && jitProbe?.available != true) ? .jitless : mode
+                        activeExecutionMode = (mode != .jitless && jitProbe?.available != true) ? .jitless : mode
                         slowRunMonitor.reset()
                         slowRunAlert = nil
                         showingExecutionScreen = true
@@ -2087,8 +2090,15 @@ private struct APKDetailSheet: View {
                             if let jitProbe {
                                 appendSessionLog("[MODE] JIT probe: \(jitProbe.available ? "available" : "unavailable") — \(jitProbe.detail)")
                                 if !jitProbe.eventLine.isEmpty { appendSessionLog(jitProbe.eventLine) }
-                            } else if mode == .jitless {
-                                appendSessionLog(JitAvailabilityProbe.reportDisabledByMode(log: { _ in }))
+                            } else {
+                                appendSessionLog(JitAvailabilityProbe.reportDisabledByMode())
+                            }
+                            // Must happen before the runtime creates any guest memory.
+                            if jitProbe?.available == true {
+                                appendSessionLog(JitAvailabilityProbe.enableEngine())
+                                appendSessionLog(JitAvailabilityProbe.benchmarkLine())
+                            } else {
+                                JitAvailabilityProbe.disableEngine()
                             }
                             appendSessionLog("[SESSION] Started: \(Date().formatted(date: .abbreviated, time: .standard))")
                             do {
@@ -2115,6 +2125,7 @@ private struct APKDetailSheet: View {
                                 ) { line in
                                     Task { @MainActor in appendSessionLog(line) }
                                 }
+                                appendSessionLog(JitAvailabilityProbe.engineStatsLine())
                                 guard !Task.isCancelled else {
                                     res.session.close()
                                     return

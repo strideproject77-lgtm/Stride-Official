@@ -1,5 +1,5 @@
-//! Pluggable native execution boundary. The current implementation is the
-//! bounded AArch64 interpreter; a block-JIT backend is deliberately unavailable.
+//! Pluggable native execution boundary: the bounded AArch64 interpreter, which hands hot
+//! blocks to `jit_engine` when the device enabled it.
 use crate::arm64_guest::{run_aarch64_with_trap_handler, Arm64Cpu, Arm64Error, Arm64RunReport, GuestMemory};
 use crate::mode::{ExecutionPlan, NativeExecutionBackend};
 
@@ -23,7 +23,8 @@ pub fn default_executor() -> InterpreterExecutor { InterpreterExecutor }
 pub fn executor_for(plan: ExecutionPlan) -> Result<InterpreterExecutor, String> {
     match plan.native {
         NativeExecutionBackend::Interpreter => Ok(InterpreterExecutor),
-        NativeExecutionBackend::BlockJit => Err("Block JIT backend is not implemented".into()),
+        // Translation happens inside the interpreter loop (see `jit_engine`).
+        NativeExecutionBackend::BlockJit => Ok(InterpreterExecutor),
         NativeExecutionBackend::Unavailable { reason } => Err(reason.to_string()),
     }
 }

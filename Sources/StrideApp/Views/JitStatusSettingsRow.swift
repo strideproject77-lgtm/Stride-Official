@@ -80,9 +80,16 @@ struct JitStatusSettingsRow: View {
             // core and logs the canonical [EVENT] JIT_CAPABILITY line (NSLog here).
             let result = JitAvailabilityProbe.run(manualRetry: true, log: { _ in })
             let summary = Self.summarize(result)
+            var report = summary.detail
+            if result.available {
+                // Proof for the tester: the engine status and a measured speed comparison.
+                report += "\n" + JitAvailabilityProbe.enableEngine()
+                report += "\n" + JitAvailabilityProbe.benchmarkLine()
+            }
+            let text = report
             await MainActor.run {
                 headline = summary.headline
-                detail = summary.detail
+                detail = text
                 available = result.available
                 checking = false
             }
@@ -91,7 +98,7 @@ struct JitStatusSettingsRow: View {
 
     /// Per-method help text (docs/JIT_ENVIRONMENTS.md section 7). Pure static
     /// copy only, safe to call from a detached task.
-    private static func summarize(_ result: JitAvailabilityProbe.Result) -> (headline: String, detail: String) {
+    private nonisolated static func summarize(_ result: JitAvailabilityProbe.Result) -> (headline: String, detail: String) {
         if result.available {
             switch result.method {
             case "debugger_attached":

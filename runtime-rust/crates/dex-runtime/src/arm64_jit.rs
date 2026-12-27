@@ -472,7 +472,16 @@ pub const STATE_OFF_NZCV: usize = 0x108;
 pub const STATE_OFF_EXIT: usize = 0x110;
 pub const STATE_OFF_FAULT_INSN: usize = 0x118;
 pub const STATE_OFF_BUDGET: usize = 0x120;
-pub const STATE_SIZE_BYTES: usize = 0x128;
+/// Host address of guest byte 0, the guest base address, the number of 4 KiB pages in the
+/// permission table and the table itself. All zero means "no memory access from native code".
+pub const STATE_OFF_HOST_BASE: usize = 0x128;
+pub const STATE_OFF_GUEST_BASE: usize = 0x130;
+pub const STATE_OFF_PAGES: usize = 0x138;
+pub const STATE_OFF_TABLE: usize = 0x140;
+pub const STATE_SIZE_BYTES: usize = 0x148;
+/// Page-table bits.
+pub const PAGE_READ: u8 = 1;
+pub const PAGE_WRITE: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Arm64BlockState {
@@ -687,6 +696,270 @@ fn emit_conditional_exit(
     emit_save_exit(code, fall_pc, BlockExitReason::NormalBranch, 0, insns_executed);
 }
 
+/// Emits the address check for a `bytes`-wide access at guest address X15 and leaves the host
+/// address in X13. A failing check leaves the block *before* the instruction, so the interpreter
+/// re-executes it and produces exactly the same result or fault it always would.
+fn emit_memory_check(code: &mut Vec<u8>, bytes: u32, write: bool, pc: u64, word: u32, insns_before: u64) {
+    emit_ldr_u64_imm(code, 13, 9, STATE_OFF_GUEST_BASE);
+    emit(code, 0xCB0D_01EC); // SUB X12, X15, X13   (guest offset)
+    emit(code, 0xD34C_FD8D); // LSR X13, X12, #12   (page index)
+    emit_ldr_u64_imm(code, 14, 9, STATE_OFF_PAGES);
+    emit(code, 0xEB0E_01BF); // CMP X13, X14
+    let out_of_range = code.len();
+    emit(code, 0); // B.HS fail
+    emit_ldr_u64_imm(code, 14, 9, STATE_OFF_TABLE);
+    emit(code, 0x386D_69CD); // LDRB W13, [X14, X13]
+    let denied = code.len();
+    emit(code, 0); // TBZ W13, #bit, fail
+    emit(code, 0x9240_2D8D); // AND X13, X12, #0xFFF
+    emit(code, 0xF100_001F | ((0x1000 - bytes) << 10) | (13 << 5)); // CMP X13, #(4096 - bytes)
+    let crosses = code.len();
+    emit(code, 0); // B.HI fail
+    let pass = code.len();
+    emit(code, 0); // B ok
+    let fail = code.len();
+    emit_save_exit(code, pc, BlockExitReason::DeoptUnsupported, word, insns_before);
+    let ok = code.len();
+    let words_to = |from: usize, to: usize| ((to - from) / 4) as u32;
+    let mut patch = |at: usize, insn: u32| code[at..at + 4].copy_from_slice(&insn.to_le_bytes());
+    patch(out_of_range, 0x5400_0002 | (words_to(out_of_range, fail) << 5));
+    let bit = if write { 1 } else { 0 };
+    patch(denied, 0x3600_000D | (bit << 19) | (words_to(denied, fail) << 5));
+    patch(crosses, 0x5400_0008 | (words_to(crosses, fail) << 5));
+    patch(pass, 0x1400_0000 | words_to(pass, ok));
+    emit_ldr_u64_imm(code, 13, 9, STATE_OFF_HOST_BASE);
+    emit(code, 0x8B0C_01AD); // ADD X13, X13, X12
+}
+
+/// X15 += imm (two's complement).
+fn emit_add_address_imm(code: &mut Vec<u8>, imm: i64) {
+    if imm != 0 {
+        emit_mov_u64(code, 14, imm as u64);
+        emit(code, 0x8B0E_01EF); // ADD X15, X15, X14
+    }
+}
+
+/// Integer (non-SIMD) loads and stores: unsigned offset, unscaled, pre/post-indexed, register
+/// offset and register pairs. Returns false (emitting nothing) for every other word.
+fn try_emit_memory(code: &mut Vec<u8>, word: u32, pc: u64, insns_before: u64) -> bool {
+    let rt = word & 0x1F;
+    let rn = (word >> 5) & 0x1F;
+
+    // Register pair: LDP/STP/LDPSW.
+    if word & 0x3E00_0000 == 0x2800_0000 {
+        let opc = word >> 30;
+        let mode = (word >> 23) & 7; // 1 post, 2 offset, 3 pre
+        let load = (word >> 22) & 1 == 1;
+        if !(1..=3).contains(&mode) || opc == 3 || (opc == 1 && !load) {
+            return false;
+        }
+        let size_log2: u32 = if opc == 2 { 3 } else { 2 };
+        let size = 1u32 << size_log2;
+        let imm = sign_extend(((word >> 15) & 0x7F) as u64, 7) << size_log2;
+        let rt2 = (word >> 10) & 0x1F;
+        if load && rt == rt2 {
+            return false;
+        }
+        if mode != 2 && rn != 31 && (rn == rt || rn == rt2) {
+            return false;
+        }
+        emit_load_guest_reg(code, 15, rn, true);
+        if mode != 1 {
+            emit_add_address_imm(code, imm);
+        }
+        emit_memory_check(code, size * 2, !load, pc, word, insns_before);
+        // LDRSW (opc 2) for LDPSW, otherwise plain zero-extending LDR / STR.
+        let access_opc: u32 = if !load { 0 } else if opc == 1 { 2 } else { 1 };
+        let access = |reg: u32, slot: u32| {
+            0x3900_0000 | (size_log2 << 30) | (access_opc << 22) | (slot << 10) | (13 << 5) | reg
+        };
+        if !load {
+            emit_load_guest_reg(code, 10, rt, false);
+            emit_load_guest_reg(code, 11, rt2, false);
+        }
+        emit(code, access(10, 0));
+        emit(code, access(11, 1));
+        if load {
+            emit_store_guest_reg(code, 10, rt, false);
+            emit_store_guest_reg(code, 11, rt2, false);
+        }
+        if mode == 1 {
+            emit_add_address_imm(code, imm);
+        }
+        if mode != 2 {
+            emit_store_guest_reg(code, 15, rn, true);
+        }
+        return true;
+    }
+
+    // Single register. V (bit 26) set means SIMD/FP: left to the interpreter.
+    if word & 0x3A00_0000 != 0x3800_0000 || word & (1 << 26) != 0 {
+        return false;
+    }
+    let size_log2 = word >> 30;
+    let opc = (word >> 22) & 3;
+    // 10/11 are sign-extending loads; reserved combinations (and PRFM) are not translated.
+    if (size_log2 == 3 && opc >= 2) || (size_log2 == 2 && opc == 3) {
+        return false;
+    }
+    let load = opc != 0;
+    let (mut pre_imm, mut post_imm, mut writeback) = (0i64, 0i64, false);
+    let mut register_offset = None;
+    if word & 0x0100_0000 != 0 {
+        pre_imm = (((word >> 10) & 0xFFF) as i64) << size_log2;
+    } else if word & (1 << 21) == 0 {
+        let imm9 = sign_extend(((word >> 12) & 0x1FF) as u64, 9);
+        match (word >> 10) & 3 {
+            0 => pre_imm = imm9,
+            1 => { post_imm = imm9; writeback = true; }
+            3 => { pre_imm = imm9; writeback = true; }
+            _ => return false,
+        }
+    } else {
+        if (word >> 10) & 3 != 2 {
+            return false;
+        }
+        let option = (word >> 13) & 7;
+        if !matches!(option, 2 | 3 | 6 | 7) {
+            return false;
+        }
+        let shift = if (word >> 12) & 1 == 1 { size_log2 } else { 0 };
+        register_offset = Some(((word >> 16) & 0x1F, option, shift));
+    }
+    if writeback && rn != 31 && rn == rt {
+        return false;
+    }
+    emit_load_guest_reg(code, 15, rn, true);
+    if let Some((rm, option, shift)) = register_offset {
+        emit_load_guest_reg(code, 14, rm, false);
+        match option {
+            2 => emit(code, 0x2A0E_03EE), // MOV W14, W14 (UXTW)
+            6 => emit(code, 0x9340_7DCE), // SXTW X14, W14
+            _ => {}
+        }
+        if shift != 0 {
+            // LSL X14, X14, #shift
+            emit(code, 0xD340_0000 | ((64 - shift) << 16) | ((63 - shift) << 10) | (14 << 5) | 14);
+        }
+        emit(code, 0x8B0E_01EF); // ADD X15, X15, X14
+    } else {
+        emit_add_address_imm(code, pre_imm);
+    }
+    emit_memory_check(code, 1 << size_log2, !load, pc, word, insns_before);
+    if !load {
+        emit_load_guest_reg(code, 10, rt, false);
+    }
+    emit(code, 0x3900_0000 | (size_log2 << 30) | (opc << 22) | (13 << 5) | 10);
+    if load {
+        emit_store_guest_reg(code, 10, rt, false);
+    }
+    if writeback {
+        emit_add_address_imm(code, post_imm);
+        emit_store_guest_reg(code, 15, rn, true);
+    }
+    true
+}
+
+/// Words that are unallocated in the architecture would raise SIGILL if copied into host code,
+/// whereas the interpreter reports them. Only well-formed encodings are translated.
+fn is_allocated_data_processing(word: u32) -> bool {
+    let sf = word >> 31;
+    let imm6 = (word >> 10) & 0x3F;
+    // Logical immediate.
+    if word & 0x1F80_0000 == 0x1200_0000 {
+        let n = (word >> 22) & 1;
+        let imms = (word >> 10) & 0x3F;
+        if sf == 0 && n == 1 {
+            return false;
+        }
+        let combined = (n << 6) | (!imms & 0x3F);
+        if combined < 2 {
+            return false;
+        }
+        let levels = (1u32 << (31 - combined.leading_zeros())) - 1;
+        return imms & levels != levels;
+    }
+    // Move wide: opc 01 is unallocated; 32-bit forms only take hw 0/1.
+    if word & 0x1F80_0000 == 0x1280_0000 {
+        return (word >> 29) & 3 != 1 && (sf == 1 || (word >> 22) & 1 == 0);
+    }
+    // Bitfield: N must equal sf; 32-bit immediates stay below 32.
+    if word & 0x1F80_0000 == 0x1300_0000 {
+        return (word >> 29) & 3 != 3
+            && (word >> 22) & 1 == sf
+            && (sf == 1 || ((word >> 16) & 0x3F < 32 && imm6 < 32));
+    }
+    // Add/sub and logical shifted register: 32-bit shift amounts stay below 32.
+    if word & 0x1F20_0000 == 0x0B00_0000 {
+        return (word >> 22) & 3 != 3 && (sf == 1 || imm6 < 32);
+    }
+    if word & 0x1F00_0000 == 0x0A00_0000 {
+        return sf == 1 || imm6 < 32;
+    }
+    // Data-processing (3 source).
+    if word & 0x1F00_0000 == 0x1B00_0000 {
+        let op31 = (word >> 21) & 7;
+        let o0 = (word >> 15) & 1;
+        return (word >> 29) & 3 == 0
+            && match op31 {
+                0 => true,
+                1 | 5 => sf == 1,
+                2 | 6 => sf == 1 && o0 == 0,
+                _ => false,
+            };
+    }
+    // Data-processing (2 source): UDIV, SDIV, LSLV, LSRV, ASRV, RORV.
+    if word & 0x7FE0_0000 == 0x1AC0_0000 {
+        return matches!(imm6, 2 | 3 | 8..=11);
+    }
+    // Data-processing (1 source): RBIT, REV16, REV/REV32, REV (64), CLZ, CLS.
+    if word & 0x5FE0_0000 == 0x5AC0_0000 {
+        return (word >> 16) & 0x1F == 0
+            && (word >> 29) & 1 == 0
+            && (imm6 < 3 || imm6 == 4 || imm6 == 5 || (imm6 == 3 && sf == 1));
+    }
+    true
+}
+
+/// ADD/SUB (extended register), EXTR and CCMP/CCMN.
+fn try_emit_more_data_processing(code: &mut Vec<u8>, word: u32) -> bool {
+    let sf = word >> 31;
+    let (rm, rn, rd) = ((word >> 16) & 0x1F, (word >> 5) & 0x1F, word & 0x1F);
+    if word & 0x1FE0_0000 == 0x0B20_0000 {
+        if (word >> 10) & 7 > 4 {
+            return false;
+        }
+        let set_flags = (word >> 29) & 1 == 1;
+        emit_load_guest_reg(code, 10, rn, true);
+        emit_load_guest_reg(code, 11, rm, false);
+        emit(code, remap_regs(word, Some(10), Some(10), None, Some(11)));
+        if set_flags { emit_flags_store(code); }
+        emit_store_guest_reg(code, 10, rd, !set_flags);
+        return true;
+    }
+    if word & 0x7FA0_0000 == 0x1380_0000 {
+        if (word >> 22) & 1 != sf || (sf == 0 && (word >> 10) & 0x3F >= 32) {
+            return false;
+        }
+        emit_load_guest_reg(code, 10, rn, false);
+        emit_load_guest_reg(code, 11, rm, false);
+        emit(code, remap_regs(word, Some(10), Some(10), None, Some(11)));
+        emit_store_guest_reg(code, 10, rd, false);
+        return true;
+    }
+    if word & 0x3FE0_0410 == 0x3A40_0000 {
+        let immediate = (word >> 11) & 1 == 1;
+        emit_load_guest_reg(code, 10, rn, false);
+        if !immediate { emit_load_guest_reg(code, 11, rm, false); }
+        emit_flags_load(code);
+        let remapped = remap_regs(word, None, Some(10), None, if immediate { None } else { Some(11) });
+        emit(code, remapped);
+        emit_flags_store(code);
+        return true;
+    }
+    false
+}
+
 fn sign_extend(val: u64, bits: u32) -> i64 {
     let shift = 64 - bits;
     ((val << shift) as i64) >> shift
@@ -717,6 +990,19 @@ pub fn compile_arm64_block(guest_pc: u64, words: &[u32]) -> CompiledArm64Block {
             insns_executed += 1;
             pc = next_pc;
             continue;
+        }
+
+        if try_emit_memory(&mut code, word, pc, insns_executed)
+            || try_emit_more_data_processing(&mut code, word)
+        {
+            insns_executed += 1;
+            pc = next_pc;
+            continue;
+        }
+        if !is_allocated_data_processing(word) {
+            terminates_with_deopt = true;
+            emit_save_exit(&mut code, pc, BlockExitReason::DeoptUnsupported, word, insns_executed);
+            return CompiledArm64Block { guest_pc, guest_instructions: insns_executed as usize, code, terminates_with_deopt, exit_target_pc };
         }
 
         // MOVZ / MOVK / MOVN (32/64-bit)

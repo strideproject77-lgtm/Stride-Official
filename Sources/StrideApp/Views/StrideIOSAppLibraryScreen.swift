@@ -45,39 +45,28 @@ struct StrideIOSAppLibraryScreen: View {
     // MARK: Data
 
     private var categories: [LibraryCategory] {
-        let rules: [(String, String, [String])] = [
-            ("Utilities", "wrench.and.screwdriver.fill", ["tool", "file", "calculator", "clock", "settings", "browser", "vpn"]),
-            ("Creativity", "paintpalette.fill", ["camera", "photo", "draw", "editor", "design", "paint"]),
-            ("Social", "person.2.fill", ["chat", "social", "message", "telegram", "discord", "whatsapp", "instagram", "facebook"]),
-            ("Entertainment", "play.rectangle.fill", ["video", "music", "player", "stream", "movie", "tv", "media"]),
-            ("Productivity", "briefcase.fill", ["office", "document", "sheet", "finance", "bank", "wallet", "pay"]),
-            ("Information", "book.fill", ["book", "news", "reader", "wiki"]),
-            ("Games", "gamecontroller.fill", ["game", "racing", "surfer", "hill", "driving", "2048", "pool", "clash", "subway", "angry", "car", "football", "soccer"])
-        ]
-        var assigned = Set<String>()
-        var output: [LibraryCategory] = []
-        let sorted = packages.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
-        let recent = Array(packages.sorted {
-            Self.creationDate(of: $0) > Self.creationDate(of: $1)
-        }.prefix(8))
+        let sorted = packages.sorted {
+            $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+        }
         let suggested = Array(packages.sorted {
-            let a = UserDefaults.standard.object(forKey: lastPlayedKey(for: $0)) as? Date ?? .distantPast
-            let b = UserDefaults.standard.object(forKey: lastPlayedKey(for: $1)) as? Date ?? .distantPast
-            return a > b
+            let lhsPlayed = UserDefaults.standard.object(forKey: lastPlayedKey(for: $0)) as? Date ?? .distantPast
+            let rhsPlayed = UserDefaults.standard.object(forKey: lastPlayedKey(for: $1)) as? Date ?? .distantPast
+            if lhsPlayed != rhsPlayed { return lhsPlayed > rhsPlayed }
+            return Self.creationDate(of: $0) > Self.creationDate(of: $1)
         }.prefix(8))
+        let recent = Array(packages.sorted { Self.creationDate(of: $0) > Self.creationDate(of: $1) }.prefix(8))
+        var output: [LibraryCategory] = []
         if !suggested.isEmpty { output.append(LibraryCategory(title: "Suggestions", symbol: "sparkles", apps: suggested)) }
         if !recent.isEmpty { output.append(LibraryCategory(title: "Recently Added", symbol: "clock", apps: recent)) }
-        for (name, symbol, terms) in rules {
-            let matches = sorted.filter { item in
-                let key = item.packageDirectoryURL.standardizedFileURL.path
-                guard !assigned.contains(key), terms.contains(where: { item.displayName.localizedCaseInsensitiveContains($0) }) else { return false }
-                assigned.insert(key)
-                return true
-            }
-            if !matches.isEmpty { output.append(LibraryCategory(title: name, symbol: symbol, apps: matches)) }
+        let groups = Dictionary(grouping: sorted) { item in
+            StrideAppLibraryCategorizer.group(for: item.displayName, sourceName: item.packageDirectoryURL.deletingPathExtension().lastPathComponent)
         }
-        let others = sorted.filter { !assigned.contains($0.packageDirectoryURL.standardizedFileURL.path) }
-        if !others.isEmpty { output.append(LibraryCategory(title: "Other", symbol: "square.grid.2x2.fill", apps: others)) }
+        let orderedGroups: [StrideAppLibraryGroup] = [.utilities, .creativity, .social, .entertainment, .productivityFinance, .informationReading, .games, .other]
+        for group in orderedGroups {
+            let apps = groups[group, default: []]
+            guard !apps.isEmpty else { continue }
+            output.append(LibraryCategory(title: group.title, symbol: group.symbol, apps: apps))
+        }
         return output
     }
 
@@ -113,44 +102,60 @@ struct StrideIOSAppLibraryScreen: View {
     // MARK: Body
 
     var body: some View {
-        ZStack {
-            // The Home Screen wallpaper stays visible behind this page; blur and dim it the way
-            // iOS does for the App Library.
-            Rectangle().fill(.ultraThinMaterial).ignoresSafeArea()
-
-            ScrollViewReader { proxy in
-                ZStack(alignment: .trailing) {
-                    ScrollView(showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 17) {
-                            appLibraryHeading
-                            topBar
-                            if isSearching {
-                                searchResults
-                            } else if packages.isEmpty {
-                                emptyState
-                            } else {
-                                categoryGrid
-                            }
-                        }
-                        .padding(.horizontal, 18)
-                        .padding(.top, 10)
-                        .padding(.bottom, 40)
-                    }
-                    if isSearching && !alphabetSections.isEmpty {
-                        indexRail(proxy: proxy)
-                            .padding(.trailing, 3)
-                    }
+        GlassScene(material: .regular, appearance: .dark, motion: .full) {
+            GlassContent {
+                ZStack {
+                    LinearGradient(
+                        colors: [Color(red: 0.025, green: 0.035, blue: 0.075),
+                                 Color(red: 0.075, green: 0.085, blue: 0.15),
+                                 Color(red: 0.025, green: 0.03, blue: 0.065)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    )
+                    RadialGradient(colors: [Color.white.opacity(0.18), .clear],
+                                   center: .topLeading, startRadius: 2, endRadius: 470)
+                    RadialGradient(colors: [accent.opacity(0.26), .clear],
+                                   center: .bottomTrailing, startRadius: 8, endRadius: 390)
+                    RadialGradient(colors: [Color.blue.opacity(0.12), .clear],
+                                   center: .center, startRadius: 4, endRadius: 300)
                 }
             }
+            .ignoresSafeArea()
 
-            if let category = selectedCategory {
-                categoryOverlay(category)
-                    .transition(.opacity)
+            ZStack {
+                ScrollViewReader { proxy in
+                    ZStack(alignment: .trailing) {
+                        ScrollView(showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 19) {
+                                appLibraryHeading
+                                topBar
+                                if isSearching {
+                                    searchResults
+                                } else if packages.isEmpty {
+                                    emptyState
+                                } else {
+                                    categoryGrid
+                                }
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.top, 10)
+                            .padding(.bottom, 40)
+                        }
+                        if isSearching && !alphabetSections.isEmpty {
+                            indexRail(proxy: proxy).padding(.trailing, 3)
+                        }
+                    }
+                }
+
+                if let category = selectedCategory {
+                    categoryOverlay(category)
+                        .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                        .zIndex(2)
+                }
             }
         }
         .preferredColorScheme(.dark)
-        .animation(.easeInOut(duration: 0.2), value: selectedCategory?.id)
-        .animation(.easeInOut(duration: 0.18), value: isSearching)
+        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: selectedCategory?.id)
+        .animation(.easeInOut(duration: 0.2), value: isSearching)
     }
 
     // MARK: Top bar
@@ -159,7 +164,7 @@ struct StrideIOSAppLibraryScreen: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {
                 Text("App Library")
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .font(.system(size: 31, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
                 Spacer()
                 Text("\(packages.count) APPS")
@@ -168,8 +173,8 @@ struct StrideIOSAppLibraryScreen: View {
                     .foregroundStyle(.white.opacity(0.7))
             }
             Text(isSearching ? "Search all imported apps" : "Everything you have installed in Stride")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white.opacity(0.68))
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(.white.opacity(0.74))
         }
         .padding(.top, 8)
     }
@@ -197,8 +202,18 @@ struct StrideIOSAppLibraryScreen: View {
             .font(.system(size: 16))
             .padding(.horizontal, 14)
             .frame(height: 44)
-            .background(.regularMaterial, in: Capsule())
-            .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.7))
+            .background {
+                libraryGlass(Capsule())
+                    .overlay(Capsule().fill(
+                        LinearGradient(colors: [.white.opacity(0.075), .clear, .black.opacity(0.08)],
+                                       startPoint: .top, endPoint: .bottom)
+                    ))
+            }
+            .overlay(Capsule().strokeBorder(
+                LinearGradient(colors: [.white.opacity(0.34), .white.opacity(0.10), .black.opacity(0.12)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8
+            ))
+            .shadow(color: .black.opacity(0.13), radius: 14, y: 6)
 
             if isSearching {
                 Button("Cancel") {
@@ -208,16 +223,30 @@ struct StrideIOSAppLibraryScreen: View {
                 .font(.system(size: 16))
                 .foregroundStyle(.white)
             } else {
-                Button(action: onImport) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 15, weight: .semibold))
+                Menu {
+                    Button(action: onImport) {
+                        Label("Import App", systemImage: "plus")
+                    }
+                    Button {
+                        if let recent = categories.first(where: { $0.title == "Recently Added" }) {
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) { selectedCategory = recent }
+                        }
+                    } label: { Label("Recently Added", systemImage: "clock") }
+                    Button {
+                        if let games = categories.first(where: { $0.title == "Games" }) {
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) { selectedCategory = games }
+                        }
+                    } label: { Label("Games", systemImage: "gamecontroller") }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .background(.regularMaterial, in: Circle())
-                        .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 0.7))
+                        .background { libraryGlass(Circle()) }
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8))
+                        .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Add app")
+                .accessibilityLabel("App Library options")
             }
         }
     }
@@ -225,7 +254,7 @@ struct StrideIOSAppLibraryScreen: View {
     // MARK: Category tiles
 
     private var categoryGrid: some View {
-        StrideAppIconGrid(columns: 2, columnSpacing: 16, rowSpacing: 18) {
+        StrideAppIconGrid(columns: 2, columnSpacing: 12, rowSpacing: 17) {
             ForEach(categories) { category in categoryTile(category) }
         }
     }
@@ -233,19 +262,38 @@ struct StrideIOSAppLibraryScreen: View {
     private func categoryTile(_ category: LibraryCategory) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             GeometryReader { geometry in
-                let gap: CGFloat = 12
-                let pad: CGFloat = 13
-                let icon = max(30, (geometry.size.width - pad * 2 - gap) / 2)
+                let gap: CGFloat = 10
+                let pad: CGFloat = 12
+                let icon = min(54, max(30, (geometry.size.height - pad * 2 - gap) / 2))
                 let apps = category.apps
                 let direct = apps.count > 4 ? Array(apps.prefix(3)) : Array(apps.prefix(4))
                 let overflow = apps.count > 4 ? Array(apps.dropFirst(3).prefix(4)) : []
                 let slots = direct.count + (overflow.isEmpty ? 0 : 1)
                 ZStack {
-                    RoundedRectangle(cornerRadius: 26, style: .continuous)
-                        .fill(.regularMaterial)
-                    RoundedRectangle(cornerRadius: 26, style: .continuous)
-                        .stroke(LinearGradient(colors: [.white.opacity(0.26), .white.opacity(0.05)],
-                                               startPoint: .top, endPoint: .bottom), lineWidth: 0.8)
+                    libraryGlass(RoundedRectangle(cornerRadius: 23, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 23, style: .continuous))
+                        .onTapGesture {
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                                selectedCategory = category
+                            }
+                        }
+                    RoundedRectangle(cornerRadius: 23, style: .continuous)
+                        .fill(LinearGradient(
+                            colors: [.white.opacity(0.075), .clear, .black.opacity(0.10)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        ))
+                        .allowsHitTesting(false)
+                    RoundedRectangle(cornerRadius: 23, style: .continuous)
+                        .strokeBorder(LinearGradient(
+                            colors: [.white.opacity(0.34), .white.opacity(0.13), .black.opacity(0.12)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        ), lineWidth: 0.85)
+                        .allowsHitTesting(false)
+                    RoundedRectangle(cornerRadius: 23, style: .continuous)
+                        .trim(from: 0.02, to: 0.43)
+                        .stroke(.white.opacity(0.20), style: StrokeStyle(lineWidth: 0.65, lineCap: .round))
+                        .padding(1)
+                        .allowsHitTesting(false)
                     VStack(spacing: gap) {
                         HStack(spacing: gap) {
                             tileSlot(index: 0, direct: direct, overflow: overflow, category: category, size: icon)
@@ -260,11 +308,11 @@ struct StrideIOSAppLibraryScreen: View {
                     .opacity(slots == 0 ? 0 : 1)
                 }
             }
-            .aspectRatio(1, contentMode: .fit)
+            .aspectRatio(1.28, contentMode: .fit)
 
             Text(category.title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white.opacity(0.92))
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.white.opacity(0.96))
                 .lineLimit(1)
                 .padding(.leading, 4)
         }
@@ -280,7 +328,7 @@ struct StrideIOSAppLibraryScreen: View {
                 StrideLauncherIcon(data: item.iconData, accent: accent, size: size)
                     .shadow(color: .black.opacity(0.22), radius: 3, y: 1)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(StrideIconPressStyle())
             .contextMenu {
                 Button { onQuickLaunch(item) } label: { Label("Open", systemImage: "play.fill") }
                 Button(role: .destructive) { onDelete(item) } label: { Label("Delete", systemImage: "trash") }
@@ -295,7 +343,7 @@ struct StrideIOSAppLibraryScreen: View {
                 }
                 .frame(width: size, height: size)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(StrideIconPressStyle())
             .accessibilityLabel("\(category.title), \(category.apps.count) apps")
         } else {
             Color.clear.frame(width: size, height: size)
@@ -349,7 +397,7 @@ struct StrideIOSAppLibraryScreen: View {
                                 }
                                 .frame(maxWidth: .infinity)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(StrideIconPressStyle())
                             .contextMenu {
                                 Button { onQuickLaunch(item) } label: { Label("Open", systemImage: "play.fill") }
                                 Button(role: .destructive) { onDelete(item) } label: { Label("Delete", systemImage: "trash") }
@@ -361,10 +409,19 @@ struct StrideIOSAppLibraryScreen: View {
                 .frame(maxHeight: 420)
             }
             .padding(18)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 34, style: .continuous))
+            .background {
+                let panel = RoundedRectangle(cornerRadius: 34, style: .continuous)
+                libraryGlass(panel)
+                panel.fill(LinearGradient(
+                    colors: [.white.opacity(0.075), .clear, .black.opacity(0.12)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                ))
+            }
             .overlay(RoundedRectangle(cornerRadius: 34, style: .continuous)
-                .stroke(LinearGradient(colors: [.white.opacity(0.30), .white.opacity(0.06)],
-                                       startPoint: .top, endPoint: .bottom), lineWidth: 0.9))
+                .strokeBorder(LinearGradient(
+                    colors: [.white.opacity(0.38), .white.opacity(0.12), .black.opacity(0.12)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                ), lineWidth: 0.9))
             .padding(.horizontal, 22)
             .shadow(color: .black.opacity(0.3), radius: 24, y: 10)
         }
@@ -397,7 +454,7 @@ struct StrideIOSAppLibraryScreen: View {
                             .padding(.horizontal, 12)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(StrideIconPressStyle())
                         .contextMenu {
                             Button { onQuickLaunch(item) } label: { Label("Open", systemImage: "play.fill") }
                             Button(role: .destructive) { onDelete(item) } label: { Label("Delete", systemImage: "trash") }
@@ -407,7 +464,12 @@ struct StrideIOSAppLibraryScreen: View {
                         }
                     }
                 }
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .background {
+                    let rowShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    libraryGlass(rowShape)
+                }
+                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(.white.opacity(0.16), lineWidth: 0.7))
                 .padding(.trailing, 14)
             }
             if matchingApps.isEmpty {
@@ -460,5 +522,39 @@ struct StrideIOSAppLibraryScreen: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 55)
+    }
+}
+
+
+/// Glass renderer: the Metal package powers iOS 17–25; iOS 26+ uses
+/// Apple's native glass material while preserving the same shape and layout.
+@ViewBuilder
+private func libraryGlass<S: InsettableShape>(_ shape: S) -> some View {
+    if #available(iOS 26.0, *) {
+        Color.clear
+            .glassEffect(.regular, in: shape)
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(0.30), .white.opacity(0.09), .black.opacity(0.12)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.7
+                )
+            }
+    } else {
+        GlassSurface(material: .regular, appearance: .dark, radius: 23, interactive: true) {
+            Color.clear
+        }
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [.white.opacity(0.34), .white.opacity(0.12), .black.opacity(0.12)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                ),
+                lineWidth: 0.8
+            )
+        }
     }
 }

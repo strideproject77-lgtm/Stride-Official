@@ -734,7 +734,7 @@ pub mod apple_arm64 {
         fn execution_test_gate_reports_the_truth() {
             let outcome = run_execution_test();
             let attribution = collect_attribution();
-            let state = resolve(outcome, &attribution);
+            let state = resolve(Some(outcome), &attribution);
             match state {
                 JitState::Available(method) => {
                     assert!(matches!(
