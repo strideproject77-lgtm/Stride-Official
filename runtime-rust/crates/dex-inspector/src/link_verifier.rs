@@ -1,6 +1,6 @@
-use crate::classes::{ClassInventory, MethodDefinition};
+use crate::classes::{ClassDefinition, ClassInventory, MethodDefinition};
 use crate::{decode_instructions, DecodedInstruction, InstructionKind};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkVerifyError {
@@ -107,14 +107,35 @@ fn invoke_register_count(units: &[u16], instruction: &DecodedInstruction) -> Opt
     }
 }
 
-fn method_target<'a>(
+/// Descriptor -> class lookup over one inventory. Build it once per DEX: a
+/// linear scan per invoke/field instruction is quadratic on real packages.
+pub struct LinkIndex<'a> {
     inventory: &'a ClassInventory,
+    classes: HashMap<&'a str, usize>,
+}
+
+impl<'a> LinkIndex<'a> {
+    pub fn new(inventory: &'a ClassInventory) -> Self {
+        let mut classes = HashMap::with_capacity(inventory.classes.len());
+        for (position, class) in inventory.classes.iter().enumerate() {
+            classes.entry(class.descriptor.as_str()).or_insert(position);
+        }
+        Self { inventory, classes }
+    }
+
+    fn class(&self, descriptor: &str) -> Option<&'a ClassDefinition> {
+        let inventory = self.inventory;
+        self.classes.get(descriptor).map(|&position| &inventory.classes[position])
+    }
+}
+
+fn method_target<'a>(
+    index: &LinkIndex<'a>,
     class_descriptor: &str,
     name: &str,
     prototype: &str,
 ) -> Option<&'a MethodDefinition> {
-    inventory.classes.iter()
-        .find(|class| class.descriptor == class_descriptor)?
+    index.class(class_descriptor)?
         .methods.iter()
         .find(|method| method.name == name && method.prototype == prototype)
 }
@@ -122,8 +143,9 @@ fn method_target<'a>(
 fn verify_invoke(
     units: &[u16],
     instruction: &DecodedInstruction,
-    inventory: &ClassInventory,
+    link: &LinkIndex<'_>,
 ) -> Result<(), LinkVerifyError> {
+    let inventory = link.inventory;
     let pc = instruction.code_unit_offset;
     let index = usize::from(unit(units, pc + 1)
         .ok_or(LinkVerifyError::InvalidMethodReference { pc, index: usize::MAX })?);
@@ -136,7 +158,7 @@ fn verify_invoke(
     let opcode = instruction.opcode;
     let is_polymorphic = matches!(opcode, 0xfa | 0xfb);
     let is_static = matches!(opcode, 0x71 | 0x77);
-    let target = format!("{}->{}{}", reference.class_descriptor, reference.name, reference.prototype);
+    let target = || format!("{}->{}{}", reference.class_descriptor, reference.name, reference.prototype);
 
     // invoke-polymorphic carries a separate call-site proto_id in its final code unit.
     // ClassInventory currently does not expose proto_ids, so its word count must not
@@ -147,11 +169,11 @@ fn verify_invoke(
         let expected = expected_argument_words(&reference.prototype, is_static)
             .ok_or(LinkVerifyError::InvalidPrototype { prototype: reference.prototype.clone() })?;
         if actual != expected {
-            return Err(LinkVerifyError::InvalidInvokeWords { pc, expected, actual, target });
+            return Err(LinkVerifyError::InvalidInvokeWords { pc, expected, actual, target: target() });
         }
     }
 
-    if let Some(method) = method_target(inventory, &reference.class_descriptor, &reference.name, &reference.prototype) {
+    if let Some(method) = method_target(link, &reference.class_descriptor, &reference.name, &reference.prototype) {
         let target_static = method.access_flags & 0x0008 != 0;
         let target_private = method.access_flags & 0x0002 != 0;
         let constructor = reference.name == "<init>";
@@ -165,17 +187,17 @@ fn verify_invoke(
         };
         if invalid {
             return Err(LinkVerifyError::InvalidInvokeKind {
-                pc, target,
+                pc, target: target(),
                 reason: format!("opcode=0x{opcode:02x}, access_flags=0x{:04x}, direct={}", method.access_flags, method.is_direct),
             });
         }
     }
 
-    if let Some(class) = inventory.classes.iter().find(|class| class.descriptor == reference.class_descriptor) {
+    if let Some(class) = link.class(&reference.class_descriptor) {
         let interface = class.access_flags & 0x0200 != 0;
         if matches!(opcode, 0x72 | 0x78) && !interface {
             return Err(LinkVerifyError::InvalidInvokeKind {
-                pc, target, reason: "invoke-interface targets a non-interface class".into(),
+                pc, target: target(), reason: "invoke-interface targets a non-interface class".into(),
             });
         }
         if matches!(opcode, 0x6e | 0x74) && interface {
@@ -183,11 +205,11 @@ fn verify_invoke(
             // Only reject when the linked declaration is abstract, i.e. no default
             // body exists; real Android accepts the default-method call form.
             let abstract_declaration = method_target(
-                inventory, &reference.class_descriptor, &reference.name, &reference.prototype,
+                link, &reference.class_descriptor, &reference.name, &reference.prototype,
             ).map(|method| method.access_flags & 0x0400 != 0).unwrap_or(false);
             if abstract_declaration {
                 return Err(LinkVerifyError::InvalidInvokeKind {
-                    pc, target, reason: "invoke-virtual targets an abstract interface method".into(),
+                    pc, target: target(), reason: "invoke-virtual targets an abstract interface method".into(),
                 });
             }
         }
@@ -211,24 +233,25 @@ fn field_type_matches(opcode: u8, descriptor: &str) -> bool {
 fn verify_field(
     units: &[u16],
     instruction: &DecodedInstruction,
-    inventory: &ClassInventory,
+    link: &LinkIndex<'_>,
 ) -> Result<(), LinkVerifyError> {
+    let inventory = link.inventory;
     let pc = instruction.code_unit_offset;
     let index = usize::from(unit(units, pc + 1)
         .ok_or(LinkVerifyError::InvalidFieldReference { pc, index: usize::MAX })?);
     let field = inventory.field_references.get(index)
         .ok_or(LinkVerifyError::InvalidFieldReference { pc, index })?;
-    let target = format!("{}->{}:{}", field.class_descriptor, field.name, field.field_type);
+    let target = || format!("{}->{}:{}", field.class_descriptor, field.name, field.field_type);
     if !field_type_matches(instruction.opcode, &field.field_type) {
-        return Err(LinkVerifyError::InvalidFieldKind { pc, target, opcode: instruction.opcode });
+        return Err(LinkVerifyError::InvalidFieldKind { pc, target: target(), opcode: instruction.opcode });
     }
     let expected_static = instruction.opcode >= 0x60;
-    if let Some(class) = inventory.classes.iter().find(|class| class.descriptor == field.class_descriptor) {
+    if let Some(class) = link.class(&field.class_descriptor) {
         if let Some(definition) = class.fields.iter().find(|definition| {
             definition.name == field.name && definition.field_type == field.field_type
         }) {
             if definition.is_static != expected_static {
-                return Err(LinkVerifyError::InvalidFieldStaticness { pc, target });
+                return Err(LinkVerifyError::InvalidFieldStaticness { pc, target: target() });
             }
         }
     }
@@ -263,6 +286,15 @@ pub fn verify_method_links(
     code_units: &[u16],
     inventory: &ClassInventory,
 ) -> Result<LinkVerificationReport, LinkVerifyError> {
+    verify_method_links_indexed(code_units, &LinkIndex::new(inventory))
+}
+
+/// [`verify_method_links`] against a prebuilt index, for whole-DEX loading.
+pub fn verify_method_links_indexed(
+    code_units: &[u16],
+    link: &LinkIndex<'_>,
+) -> Result<LinkVerificationReport, LinkVerifyError> {
+    let inventory = link.inventory;
     if code_units.is_empty() {
         return Ok(LinkVerificationReport {
             instructions_checked: 0, method_references_checked: 0,
@@ -285,10 +317,10 @@ pub fn verify_method_links(
         report.instructions_checked += 1;
         let opcode = instruction.opcode;
         if matches!(opcode, 0x6e..=0x72 | 0x74..=0x78 | 0xfa..=0xfb) {
-            verify_invoke(code_units, &instruction, inventory)?;
+            verify_invoke(code_units, &instruction, link)?;
             report.method_references_checked += 1;
         } else if matches!(opcode, 0x52..=0x6d) {
-            verify_field(code_units, &instruction, inventory)?;
+            verify_field(code_units, &instruction, link)?;
             report.field_references_checked += 1;
         } else if matches!(opcode, 0x1c | 0x1f | 0x20 | 0x22..=0x25) {
             verify_type_reference(code_units, &instruction, inventory)?;

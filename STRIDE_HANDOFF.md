@@ -2541,3 +2541,18 @@ Status: no native app verified. Swift/iOS builds not run locally.
 - **Headless Subway Surfers state (JIT-less, 278 MB APK)**: the launch pipeline now completes with **zero runtime errors** — every native module's constructors and JNI_OnLoad execute (libil2cpp's 433-ctor chain included), `LAUNCH_PIPELINE_RETURNED` reports the resumed lifecycle with 65,032 classes, 997 launch instructions, the DEX→native bridge runs NativeLoader.load inside libunity, and the 120-frame pump delivers taps (VIEW_TOUCH_TARGET_MISSED is expected: Unity consumes input natively, not through Android Views). Frame capture produces correctly-sized 1170×2532 PPMs that are still **black** — the Unity render loop has not been entered (no eglCreateContext / render-thread tick observed yet).
 - COMPATIBILITY.md: Subway Surfers `broken` → `launches` (headless evidence; device re-measurement pending).
 - Next (in order): (1) trace why Unity's render loop never starts — expect eglGetDisplay/eglCreateContext/eglCreateWindowSurface calls through the guest's libEGL imports during/on-after resume; our `egl_api.rs`/`gles_api.rs` software stack must serve them and Unity's render thread must get pump slices (the cooperative scheduler already runs pthread'd threads); (2) the remaining libil2cpp unsupported encodings (53 classes left in the preflight sweep after SADDW/FCVTL: top now 0x4ac17df1-style ROR is fixed, then SABAL/SQDMLAL widening families); (3) device verification pass — the sandbox has no Swift/iOS build, CI (ios-build.yml) covers compile.
+
+## Update 61 — Device log A795646D: Subway process died during loading; load time and memory (2026-12-28)
+
+Evidence (iPhone11,6, 3.67 GB, iOS 18.7.10): JIT engine enabled on device (benchmark 2.22x,
+results match). DEX loading took 49 s; a host memory warning arrived while loading libil2cpp,
+and the log stops after the last library was materialized, with no clean end marker. No guest
+code ran. The termination reason was not reported by iOS; memory is the likely cause, unproven.
+
+Changes: link verification uses a per-DEX class index (was a linear class scan per invoke/field
+instruction); the app releases each asset/DEX/.so buffer once the runtime has copied it; the DEX
+API preflight is skipped above 32 MB of DEX. Host measurement on four real DEX files (29 MB,
+x86): 9.8 s before, 3.1 s after. Device effect not yet measured.
+
+Still open: the DEX loader holds roughly 15-18x the DEX size (duplicated String names in loader,
+hierarchy and inventory); from_modules holds staging images and the process image together.

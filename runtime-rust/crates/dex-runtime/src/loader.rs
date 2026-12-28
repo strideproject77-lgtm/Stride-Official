@@ -175,6 +175,7 @@ impl AppClassLoader {
         let mut pending_method_lookup = HashMap::new();
         let mut pending_method_dex_indices = HashMap::new();
 
+        let link_index = stride_dex_inspector::link_verifier::LinkIndex::new(&inventory);
         for class_def in &inventory.classes {
             let descriptor = class_def.descriptor.clone();
             // First definition wins: skip classes already provided by an earlier
@@ -248,9 +249,9 @@ impl AppClassLoader {
                                 .map_err(|error| format!("DEX structural verification: {:?}", error))
                             })
                             .and_then(|_| {
-                                stride_dex_inspector::link_verifier::verify_method_links(
+                                stride_dex_inspector::link_verifier::verify_method_links_indexed(
                                     &code_units,
-                                    &inventory,
+                                    &link_index,
                                 )
                                 .map(|_| ())
                                 .map_err(|error| format!("DEX linkage verification: {:?}", error))

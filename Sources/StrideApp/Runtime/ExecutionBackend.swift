@@ -644,8 +644,12 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
         onLog("[INFO] Package-isolated app data ready: \(packageName) (\(storageStatus) preference file(s) restored)")
         try Task.checkCancellation()
         var registeredAssets = 0
-        for (index, asset) in assetDataList.enumerated() {
+        for index in assetDataList.indices {
             try Task.checkCancellation()
+            let asset = assetDataList[index]
+            // The runtime keeps its own copy; holding the extracted bytes too
+            // doubles hundreds of MB and gets large games jetsammed.
+            defer { assetDataList[index].data = Data() }
             let status = asset.path.withCString { pathPointer in
                 asset.data.withUnsafeBytes { raw in
                     stride_runtime_add_asset(
@@ -755,8 +759,10 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
         }
 
         // Load every DEX and stop immediately if the runtime rejects one.
-        for (index, dexEntry) in dexDataList.enumerated() {
+        for index in dexDataList.indices {
             try Task.checkCancellation()
+            let dexEntry = dexDataList[index]
+            defer { dexDataList[index].data = Data() }
             let dex = dexEntry.data
             let dexLabel = "\(dexEntry.source)!\(dexEntry.path)"
             onLog("[INFO] Loading DEX file \(index + 1)/\(dexDataList.count): \(dexLabel) (\(dex.count) bytes)")
@@ -795,8 +801,10 @@ struct StrideArtExecutionBackend: AndroidExecutionBackend {
         }
 
         // Load native shared libraries (.so) into the Bionic/ELF linker
-        for nativeEntry in soDataList {
+        for index in soDataList.indices {
             try Task.checkCancellation()
+            let nativeEntry = soDataList[index]
+            defer { soDataList[index].data = Data() }
             let soName = nativeEntry.name
             let soData = nativeEntry.data
             let nativeLabel = "\(nativeEntry.source)!lib/arm64-v8a/\(soName)"

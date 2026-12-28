@@ -312,6 +312,8 @@ pub struct AndroidRuntime {
     manifest_bytes: Vec<u8>,
 }
 
+const PREFLIGHT_DEX_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
 impl AndroidRuntime {
     /// Adds one package-backed native library to the process linker. ELF segments
     /// are materialized and dependency/relocation metadata is retained, but guest
@@ -1993,11 +1995,7 @@ impl AndroidRuntime {
                 return Err(error);
             }
         };
-        // Keep a copy for the launch-time preflight, bounded so huge packages cannot add much memory.
-        if self.preflight_dex_bytes + dex_data.len() <= 96 * 1024 * 1024 {
-            self.preflight_dex_bytes += dex_data.len();
-            self.preflight_dex.push(dex_data.to_vec());
-        }
+        self.retain_for_preflight(dex_data);
         self.seed_loaded_static_fields();
         self.class_loader.link_hierarchy(&mut self.hierarchy);
         self.diagnostics.record(
@@ -2005,6 +2003,27 @@ impl AndroidRuntime {
             &format!("DEX load completed ({} classes)", count), None,
         );
         Ok(count)
+    }
+
+    /// Keeps DEX bytes for the launch-time preflight. The scan re-parses every
+    /// retained DEX at once (several times its size), which large multidex
+    /// games cannot afford on a phone, so past the budget it is skipped whole:
+    /// a partial set would report the app's own classes as missing APIs.
+    fn retain_for_preflight(&mut self, dex_data: &[u8]) {
+        if self.preflight_dex_bytes == usize::MAX {
+            return;
+        }
+        if self.preflight_dex_bytes.saturating_add(dex_data.len()) <= PREFLIGHT_DEX_BUDGET_BYTES {
+            self.preflight_dex_bytes += dex_data.len();
+            self.preflight_dex.push(dex_data.to_vec());
+            return;
+        }
+        self.preflight_dex = Vec::new();
+        self.preflight_dex_bytes = usize::MAX;
+        self.diagnostics.record(
+            DiagnosticSeverity::Info, "Preflight",
+            "DEX API preflight skipped to protect memory (package DEX exceeds the scan budget)", None,
+        );
     }
 
     /// Copies DEX-encoded static constants into the interpreter's shared sget/sput store.
