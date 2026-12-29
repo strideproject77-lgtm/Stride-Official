@@ -41,7 +41,7 @@ jobs:
   jit-execution-tests:
     name: JIT capability ladder (arm64 MAP_JIT execution)
     needs: rust-tests
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 20
     steps:
       - name: Checkout Stride source
