@@ -5671,7 +5671,9 @@ impl<'a> ArtVm<'a> {
                                 .map_err(|e| format!("{}{}{} failed: {}", target_class, target_name, target_proto, e))?;
                             drop(env);
                             if target_class == "Landroid/view/MotionEvent;"
-                                && matches!(target_name, "getAction" | "getActionMasked" | "getX" | "getY" | "getRawX" | "getRawY" | "getPressure")
+                                && matches!(target_name, "getAction" | "getActionMasked")
+                                // MOVE (2) arrives dozens of times a second; logging it cost frames.
+                                && !matches!(bridge_result, Some(Value::Int(2)))
                             {
                                 if let Some(diagnostics) = self.diagnostics {
                                     diagnostics.record_detailed(

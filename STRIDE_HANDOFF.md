@@ -2556,3 +2556,10 @@ x86): 9.8 s before, 3.1 s after. Device effect not yet measured.
 
 Still open: the DEX loader holds roughly 15-18x the DEX size (duplicated String names in loader,
 hierarchy and inventory); from_modules holds staging images and the process image together.
+
+## Update 62 — launch delay and 2048 frame cost (device log bc0df496)
+- Canvas: unscaled opaque blits copy/skip whole rows; CGFont parsed once per font instead of per draw.
+- MOVE touches no longer write per-event Rust/session logs; [PERF]/[INPUT] lines are summarised once a second; diagnostic delta poll every ~10 s.
+- Framebuffer presented with .low interpolation.
+- DEX API preflight runs after launch, only when the launch failed or classes/methods are missing; native instruction sweep budget 12 s -> 3 s.
+- NOT verified on device: 60 fps is unmeasured. iOS-only code (font cache, Swift) is checked only by CI. Guest canvas commands are still stored as heap fields (next candidate if the log still shows pump > 16 ms).

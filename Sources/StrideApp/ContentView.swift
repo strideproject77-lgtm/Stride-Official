@@ -2159,9 +2159,12 @@ private struct APKDetailSheet: View {
                                 var windowFrameCostSamples = 0      // guest frames actually PRESENTED this window
                                 var windowPumpCycles = 0            // pump cycles completed (presented or not)
                                 var lastSeenGuestFrameCount: UInt64 = 0
+                                var windowSlowFrames = 0
+                                var windowWorstFrameMilliseconds: Float = 0
+                                var windowDeliveredTouches = 0
                                 let scheduler = GuestFrameScheduler { _ in
                                     guestDiagnosticPollTicks += 1
-                                    if guestDiagnosticPollTicks >= 120 {
+                                    if guestDiagnosticPollTicks >= 600 {
                                         guestDiagnosticPollTicks = 0
                                         captureRuntimeDiagnosticDeltaAsync(res.session)
                                     }
@@ -2178,6 +2181,16 @@ private struct APKDetailSheet: View {
                                         liveGuestFPS = measuredFPS
                                         liveFrameMilliseconds = windowFrameCostSamples > 0
                                             ? Float(windowFrameCostMilliseconds / Double(windowFrameCostSamples)) : nil
+                                        if windowSlowFrames > 0 {
+                                            appendSessionLog(String(format: "[PERF] Frame budget exceeded: %d frame(s) in the last %.1f s, worst %.2f ms, presented %d",
+                                                                    windowSlowFrames, elapsed, windowWorstFrameMilliseconds, windowFrameCostSamples))
+                                        }
+                                        if windowDeliveredTouches > 0 {
+                                            appendSessionLog("[INPUT] Delivered \(windowDeliveredTouches) Android touch event(s) to the guest Activity")
+                                        }
+                                        windowSlowFrames = 0
+                                        windowWorstFrameMilliseconds = 0
+                                        windowDeliveredTouches = 0
                                         windowFrameCostMilliseconds = 0
                                         windowFrameCostSamples = 0
                                         windowPumpCycles = 0
@@ -2219,9 +2232,7 @@ private struct APKDetailSheet: View {
                                                 windowFrameCostSamples += Int(presented)
                                                 windowFrameCostMilliseconds += Double(update.totalMilliseconds)
                                             }
-                                            if update.delivered > 0 {
-                                                appendSessionLog("[INPUT] Delivered \(update.delivered) Android touch event(s) to the guest Activity")
-                                            }
+                                            windowDeliveredTouches += Int(update.delivered)
                                             if let measured = update.touchMilliseconds {
                                                 touchResponseMilliseconds = Double(measured)
                                             }
@@ -2230,15 +2241,11 @@ private struct APKDetailSheet: View {
                                                 guestFramebufferWidth = frame.width
                                                 guestFramebufferHeight = frame.height
                                             }
-                                            // Record only budget violations to keep normal session logs compact.
-                                            if update.totalMilliseconds > 15.0 {
-                                                appendSessionLog(String(
-                                                    format: "[PERF] Frame budget exceeded: pump=%.2fms framebuffer_copy=%.2fms total=%.2fms guest_frames=%llu",
-                                                    update.pumpMilliseconds,
-                                                    update.framebufferCopyMilliseconds,
-                                                    update.totalMilliseconds,
-                                                    update.frameCount
-                                                ))
+                                            // Budget violations are summarised once a second: logging each slow
+                                            // frame re-rendered the view and made the next frame slow too.
+                                            if update.totalMilliseconds > 16.7 {
+                                                windowSlowFrames += 1
+                                                windowWorstFrameMilliseconds = max(windowWorstFrameMilliseconds, update.totalMilliseconds)
                                             }
                                         } else {
                                             appendSessionLog("[ERROR] Guest input pump failed with status \(update.status)")
@@ -2284,7 +2291,7 @@ private struct APKDetailSheet: View {
                     // The guest framebuffer is scaled from Android's logical surface
                     // to the iPhone display. Nearest-neighbour scaling made every
                     // glyph look like block pixels even when rendered by CoreGraphics.
-                    Image(uiImage: UIImage(cgImage: cg)).resizable().interpolation(.high)
+                    Image(uiImage: UIImage(cgImage: cg)).resizable().interpolation(.low)
                         .frame(width: geometry.size.width, height: geometry.size.height)
                 } else { Color.black }
             }.frame(width: geometry.size.width, height: geometry.size.height).background(Color.black)
@@ -2581,8 +2588,10 @@ private struct APKDetailSheet: View {
         }
     }
 
+    private static let logStampFormatter = ISO8601DateFormatter()
+
     private func appendSessionLog(_ message: String) {
-        let stamp = ISO8601DateFormatter().string(from: Date())
+        let stamp = Self.logStampFormatter.string(from: Date())
         sessionLogLines.append("[\(stamp)] \(message)")
         if sessionLogLines.count > 32_768 {
             sessionLogLines.removeFirst(sessionLogLines.count - 32_768)

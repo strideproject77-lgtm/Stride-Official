@@ -43,7 +43,6 @@ extern "C" {
     fn CGDataProviderCreateWithCFData(data: *const c_void) -> *mut c_void;
     fn CGDataProviderRelease(provider: *mut c_void);
     fn CGFontCreateWithDataProvider(provider: *mut c_void) -> *mut c_void;
-    fn CGFontRelease(font: *mut c_void);
     fn CGContextSetFont(context: *mut c_void, font: *mut c_void);
     fn CGContextSetFontSize(context: *mut c_void, size: f64);
 }
@@ -537,18 +536,10 @@ impl<'a> Canvas<'a> {
                     let (draw_x, draw_baseline) = self.apply_transform(x, baseline);
                     let effective_text_size = paint.text_size.max(1.0)
                         * self.transform.scale_y.abs().max(f32::EPSILON);
-                    let mut custom_font = std::ptr::null_mut();
-                    if let Some(data) = font_data.filter(|data| !data.is_empty()) {
-                        let cf_data = CFDataCreate(std::ptr::null(), data.as_ptr(), data.len() as isize);
-                        if !cf_data.is_null() {
-                            let provider = CGDataProviderCreateWithCFData(cf_data);
-                            if !provider.is_null() {
-                                custom_font = CGFontCreateWithDataProvider(provider);
-                                CGDataProviderRelease(provider);
-                            }
-                            CFRelease(cf_data);
-                        }
-                    }
+                    // Parsing the font file on every draw dominated text cost;
+                    // the CGFont is created once per distinct font and kept.
+                    let custom_font = font_data.filter(|data| !data.is_empty())
+                        .map_or(std::ptr::null_mut(), |data| cached_native_font(data));
                     if !custom_font.is_null() {
                         CGContextSetFont(context, custom_font);
                         CGContextSetFontSize(context, effective_text_size as f64);
@@ -572,9 +563,6 @@ impl<'a> Canvas<'a> {
                     let before = if verify { self.copy_region(region) } else { Vec::new() };
                     CGContextShowTextAtPoint(context, draw_x as f64, draw_baseline as f64, bytes.as_ptr().cast(), bytes.len());
                     CGContextFlush(context);
-                    if !custom_font.is_null() {
-                        CGFontRelease(custom_font);
-                    }
                     if verify {
                         let after = self.copy_region(region);
                         if !before.is_empty() && before == after {
@@ -668,6 +656,34 @@ impl<'a> Canvas<'a> {
         let min_y = top.max(0);
         let max_y = bottom.min(self.surface.height as i32);
         if min_x >= max_x || min_y >= max_y { return; }
+        // Unscaled opaque-modulation blits (full-screen backgrounds, tiles) copy
+        // or skip whole rows; only rows that need blending go pixel by pixel.
+        if alpha == 255 && dst_width == width as u64 && dst_height == height as u64 {
+            let surface_width = self.surface.width as usize;
+            let span = (max_x - min_x) as usize;
+            let src_x = (min_x as i64 - left as i64) as usize;
+            for dy in min_y..max_y {
+                let sy = (dy as i64 - top as i64) as usize;
+                let src_start = sy * width as usize + src_x;
+                let src = &pixels[src_start..src_start + span];
+                let dst_start = dy as usize * surface_width + min_x as usize;
+                let Some(dst) = self.surface.pixels.get_mut(dst_start..dst_start + span) else { continue };
+                let (all, any) = src.iter().fold((u32::MAX, 0u32), |(all, any), &p| (all & p, any | p));
+                if all >> 24 == 255 {
+                    dst.copy_from_slice(src);
+                } else if any >> 24 != 0 {
+                    for (dst, &src) in dst.iter_mut().zip(src) {
+                        let a = src >> 24;
+                        if a == 255 {
+                            *dst = src;
+                        } else if a > 0 {
+                            *dst = Self::blend_argb_over(src, a, *dst);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         // Per-column source indices are computed once (not one 64-bit division per pixel), and rows are
         // written through direct slices. Sampling is bit-for-bit identical to the previous per-pixel code.
         let columns: Vec<u32> = (min_x..max_x).map(|dx| {
@@ -738,6 +754,38 @@ impl<'a> Canvas<'a> {
             }
         }
     }
+}
+
+/// Process-wide CGFont cache keyed by the font file's length and content hash.
+/// Entries live for the process (bounded), so callers must not release them.
+#[cfg(target_os = "ios")]
+unsafe fn cached_native_font(data: &[u8]) -> *mut std::ffi::c_void {
+    use std::hash::{Hash, Hasher};
+    static FONTS: std::sync::Mutex<Vec<(usize, u64, usize)>> = std::sync::Mutex::new(Vec::new());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // Head and tail identify a font file without hashing megabytes per draw.
+    data[..data.len().min(4096)].hash(&mut hasher);
+    data[data.len().saturating_sub(4096)..].hash(&mut hasher);
+    let key = (data.len(), hasher.finish());
+    let Ok(mut fonts) = FONTS.lock() else { return std::ptr::null_mut() };
+    if let Some(entry) = fonts.iter().find(|entry| (entry.0, entry.1) == key) {
+        return entry.2 as *mut std::ffi::c_void;
+    }
+    if fonts.len() >= 32 {
+        return std::ptr::null_mut();
+    }
+    let mut font = std::ptr::null_mut();
+    let cf_data = CFDataCreate(std::ptr::null(), data.as_ptr(), data.len() as isize);
+    if !cf_data.is_null() {
+        let provider = CGDataProviderCreateWithCFData(cf_data);
+        if !provider.is_null() {
+            font = CGFontCreateWithDataProvider(provider);
+            CGDataProviderRelease(provider);
+        }
+        CFRelease(cf_data);
+    }
+    fonts.push((key.0, key.1, font as usize));
+    font
 }
 
 fn glyph5x7(ch: char) -> [u8; 7] {
@@ -1000,5 +1048,38 @@ mod tests {
             Canvas::new(&mut surface).draw_image_argb_scaled_alpha(&pixels, w, h, 38, 700, 38 + 1166, 700 + 1166, 255);
         }
         eprintln!("1166x1166 blit: {:.2} ms each", start.elapsed().as_secs_f64() * 1000.0 / 20.0);
+    }
+}
+
+#[cfg(test)]
+mod blit_tests {
+    use super::*;
+
+    #[test]
+    fn unscaled_fast_path_matches_per_pixel_blending() {
+        // Rows: fully opaque, fully transparent, and mixed; clipped on both axes.
+        let pixels = [
+            0xff102030, 0xff405060, 0xff708090,
+            0x00ffffff, 0x00123456, 0x00000000,
+            0xff0000ff, 0x80ff0000, 0x00000000,
+        ];
+        let mut surface = Surface::new(4, 4);
+        surface.clear(0xff00ff00);
+        {
+            let mut canvas = Canvas::new(&mut surface);
+            canvas.draw_image_argb(&pixels, 3, 3, -1, 1);
+        }
+        let mut expected = vec![0xff00ff00u32; 16];
+        for y in 0..3usize {
+            for x in 1..3usize {
+                let src = pixels[y * 3 + x];
+                let a = src >> 24;
+                if a > 0 {
+                    let at = (y + 1) * 4 + x - 1;
+                    expected[at] = if a == 255 { src } else { Canvas::blend_argb_over(src, a, expected[at]) };
+                }
+            }
+        }
+        assert_eq!(surface.pixels, expected);
     }
 }

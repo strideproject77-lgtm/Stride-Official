@@ -465,7 +465,7 @@ impl AndroidRuntime {
             // Preflight: list every ARM64 encoding the interpreter cannot execute, once, up front.
             let results = crate::preflight::sweep_modules(
                 self.native_linker.loaded_order.iter().filter_map(|name| self.native_linker.modules.get(name)),
-                std::time::Duration::from_secs(12),
+                std::time::Duration::from_secs(3),
             );
             let classes: usize = results.iter().map(|(_, sweep)| sweep.classes.len()).sum();
             self.diagnostics.record_detailed(
@@ -2070,18 +2070,32 @@ impl AndroidRuntime {
         manifest_bytes: &[u8],
         step_budget: usize,
     ) -> LaunchReport {
-        if !self.preflight_dex.is_empty() {
-            let dexes = std::mem::take(&mut self.preflight_dex);
-            self.preflight_dex_bytes = 0;
-            let (report, missing) = crate::preflight::render_dex_preflight(dexes, &self.jni, 80);
+        let report = self.launch_application_unscanned(manifest_bytes, step_budget);
+        let dexes = std::mem::take(&mut self.preflight_dex);
+        self.preflight_dex_bytes = 0;
+        // The whole-package scan delays the first frame, so a clean launch skips
+        // it; it runs when there is something to diagnose.
+        let clean = matches!(report.status, LaunchStatus::LifecycleReady | LaunchStatus::FinishedNormally)
+            && self.diagnostics.missing_class_count() == 0
+            && self.diagnostics.missing_method_count() == 0;
+        if !clean && !dexes.is_empty() {
+            let (text, missing) = crate::preflight::render_dex_preflight(dexes, &self.jni, 80);
             self.diagnostics.record_detailed(
                 if missing == 0 { DiagnosticSeverity::Info } else { DiagnosticSeverity::MissingApi },
                 "Preflight", "PREFLIGHT_DEX_API",
                 &format!("Static DEX scan: {} framework method(s) called by the package are not served by this runtime", missing),
-                Some(&report),
+                Some(&text),
                 Some("Static call-site scan; unreachable code (ads/analytics SDKs) is included, so rank by call sites and by what the launch path needs"),
             );
         }
+        report
+    }
+
+    fn launch_application_unscanned(
+        &mut self,
+        manifest_bytes: &[u8],
+        step_budget: usize,
+    ) -> LaunchReport {
         self.diagnostics.record(DiagnosticSeverity::Info, "Launcher", "APK launch started", Some(&format!("manifest bytes={}, step budget={}", manifest_bytes.len(), step_budget)));
         let manifest = match parse_manifest(manifest_bytes) {
             Ok(m) => m,
@@ -3746,7 +3760,8 @@ impl AndroidRuntime {
         let args = [Value::Object(listener_id), Value::Object(view_id), Value::Object(event_id)];
         let report = vm.execute_method(method_id, &args, step_budget.max(1))
             .map_err(|error| format!("View touch listener interpreter error: {}", error))?;
-        self.diagnostics.record_detailed(
+        // MOVE (2) arrives dozens of times a second; logging it cost frames.
+        if action != 2 { self.diagnostics.record_detailed(
             DiagnosticSeverity::Info, "Input", "VIEW_TOUCH_CALLBACK_EXECUTED",
             "Guest View.OnTouchListener callback executed",
             Some(&format!(
@@ -3754,7 +3769,7 @@ impl AndroidRuntime {
                 view_class, listener_class, action, local_x, local_y, report.steps_executed, report.stop_reason
             )),
             None,
-        );
+        ); }
         self.dispatch_caches = vm.take_dispatch_caches();
         match report.stop_reason {
             ExecutionStopReason::ReturnedValue(value) => Ok(value.as_int() != 0),
